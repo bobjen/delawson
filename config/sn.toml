@@ -24,6 +24,8 @@ capped_free_space = 1.0
 subtract_fraction_average_free = 0.05
 # Maximum duplicate-disk draws to retry while placing one extent's instances.
 placement_retries = 10
+# Prefer a coarser failure domain when at least this many domains are available per instance.
+placement_slack = 1.333
 
 # Raft consensus for this SN. With no members listed, this process is a singleton.
 # To replicate the SN group, configure the same ring and member map on every member.

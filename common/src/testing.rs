@@ -189,6 +189,7 @@ pub fn sn_config() -> SNConfig {
         capped_free_space: 1.0,
         subtract_fraction_average_free: 0.05,
         placement_retries: 10,
+        placement_slack: 1.333,
     }
 }
 

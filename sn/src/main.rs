@@ -423,6 +423,127 @@ struct DiskUsage {
     cumulative_adjusted_free_space: f64,
 }
 
+/// Failure-domain levels supported by SN. Their effective ranking is derived
+/// from the current number of unique domains, not from this enum's declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FailureDomainLevel {
+    Disk,
+    En,
+}
+
+impl FailureDomainLevel {
+    /// Stable tie order, preferring the coarser level when domain counts match.
+    const ALL: [Self; 2] = [Self::En, Self::Disk];
+
+    fn code(self) -> u64 {
+        match self {
+            Self::Disk => 0,
+            Self::En => 1,
+        }
+    }
+
+    fn from_code(code: u64) -> Result<Self> {
+        match code {
+            0 => Ok(Self::Disk),
+            1 => Ok(Self::En),
+            _ => Err(Error::new(format!("unknown SN placement failure-domain level {code}"))),
+        }
+    }
+
+    fn id(self, disk: SnEnDiskId) -> FailureDomainId {
+        match self {
+            Self::Disk => FailureDomainId::Disk(disk),
+            Self::En => FailureDomainId::En(disk.en()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FailureDomainId {
+    Disk(SnEnDiskId),
+    En(EnId),
+}
+
+/// Unique domains represented by the current disk-usage table. Disk count comes
+/// directly from that table, avoiding a redundant set of disk IDs.
+#[derive(Default)]
+struct FailureDomainMap {
+    domains: HashMap<FailureDomainLevel, HashSet<FailureDomainId>>,
+    coarse_to_fine: Vec<FailureDomainLevel>,
+}
+
+impl FailureDomainMap {
+    fn from_disk_usage(disk_usage: &[DiskUsage]) -> Self {
+        let mut map = Self::default();
+        let ens = map.domains.entry(FailureDomainLevel::En).or_default();
+        for row in disk_usage {
+            ens.insert(FailureDomainId::En(row.id.en()));
+        }
+        let disk_count = disk_usage.len();
+        let en_count = map
+            .domains
+            .get(&FailureDomainLevel::En)
+            .map_or(0, HashSet::len);
+        let mut levels = FailureDomainLevel::ALL
+            .into_iter()
+            .map(|level| {
+                let count = match level {
+                    FailureDomainLevel::Disk => disk_count,
+                    FailureDomainLevel::En => en_count,
+                };
+                (count, level)
+            })
+            .collect::<Vec<_>>();
+        levels.sort_by_key(|(count, _)| *count);
+        map.coarse_to_fine = levels.into_iter().map(|(_, level)| level).collect();
+        map
+    }
+
+    fn count(&self, level: FailureDomainLevel, disk_count: usize) -> usize {
+        match level {
+            FailureDomainLevel::Disk => disk_count,
+            _ => self.domains.get(&level).map_or(0, HashSet::len),
+        }
+    }
+
+    fn level_for_placement(
+        &self,
+        disk_count: usize,
+        instances: usize,
+        placement_slack: f64,
+    ) -> FailureDomainLevel {
+        let required_domains = placement_slack * instances as f64;
+        self.coarse_to_fine
+            .iter()
+            .copied()
+            .find(|&level| self.count(level, disk_count) as f64 >= required_domains)
+            .unwrap_or(FailureDomainLevel::Disk)
+    }
+
+    fn level_rank(&self, level: FailureDomainLevel) -> usize {
+        self.coarse_to_fine
+            .iter()
+            .position(|&candidate| candidate == level)
+            .expect("SN has failure-domain level")
+    }
+
+    fn unique_level_rank(
+        &self,
+        candidate: SnEnDiskId,
+        selected: &[SnEnDiskId],
+    ) -> Option<usize> {
+        // Scan from coarsest to finest. A candidate that is unique at an earlier
+        // level is preferable; collisions there may still be distinct at a finer level.
+        for (rank, &level) in self.coarse_to_fine.iter().enumerate() {
+            let candidate_id = level.id(candidate);
+            if !selected.iter().any(|disk| level.id(*disk) == candidate_id) {
+                return Some(rank);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct EnInfo {
     last_disk_sync: Option<TimeSec>,
@@ -450,8 +571,10 @@ struct EnDiskSyncCmd {
 struct BuildDiskUsageCmd {
     capped_free_space_bits: u64,
     subtract_fraction_average_free_bits: u64,
+    placement_slack_bits: u64,
+    initial_instances: u64,
 }
-raft::wire_struct!(BuildDiskUsageCmd, SnBuildDiskUsage, { capped_free_space_bits, subtract_fraction_average_free_bits });
+raft::wire_struct!(BuildDiskUsageCmd, SnBuildDiskUsage, { capped_free_space_bits, subtract_fraction_average_free_bits, placement_slack_bits, initial_instances });
 
 #[derive(Clone, Copy)]
 enum EnSyncKind {
@@ -1411,11 +1534,35 @@ fn random_below(upper: f64) -> f64 {
     RNG.with(|rng| rng.borrow_mut().next_double(upper))
 }
 
+#[cfg(test)]
 fn pick_from_disk_usage(
     disk_usage: &[DiskUsage],
     available: usize,
     disk_ids: &HashMap<SnEnDiskId, SnDiskId>,
     want: usize,
+    retries_allowed: u32,
+    draw_below: impl FnMut(f64) -> f64,
+) -> Result<Vec<SnDiskId>> {
+    let failure_domains = FailureDomainMap::from_disk_usage(disk_usage);
+    pick_from_disk_usage_with_domains(
+        disk_usage,
+        available,
+        &failure_domains,
+        disk_ids,
+        want,
+        failure_domains.level_for_placement(disk_usage.len(), want, 1.333),
+        retries_allowed,
+        draw_below,
+    )
+}
+
+fn pick_from_disk_usage_with_domains(
+    disk_usage: &[DiskUsage],
+    available: usize,
+    failure_domains: &FailureDomainMap,
+    disk_ids: &HashMap<SnEnDiskId, SnDiskId>,
+    want: usize,
+    initial_placement_level: FailureDomainLevel,
     retries_allowed: u32,
     mut draw_below: impl FnMut(f64) -> f64,
 ) -> Result<Vec<SnDiskId>> {
@@ -1448,32 +1595,47 @@ fn pick_from_disk_usage(
         return Ok(picked);
     }
 
+    let required_rank = failure_domains.level_rank(initial_placement_level);
     let total = disk_usage.last().map_or(0.0, |row| row.cumulative_adjusted_free_space);
     if total <= 0.0 || !total.is_finite() {
         return Err(Error::new("SN has no adjusted free space"));
     }
+
+    let mut selected = Vec::with_capacity(want);
     while picked.len() < want {
-        let mut retries = 0;
-        loop {
+        let mut best: Option<(SnEnDiskId, usize)> = None;
+        let mut accepted = None;
+        // Include the initial draw plus the configured number of retries.
+        for _ in 0..=retries_allowed {
             let byte = draw_below(total);
             let at = disk_usage.partition_point(|row| row.cumulative_adjusted_free_space <= byte);
             let row = disk_usage
                 .get(at)
                 .ok_or_else(|| Error::new("SN disk usage cumulative total is invalid"))?;
-            let disk = *disk_ids
-                .get(&row.id)
-                .ok_or_else(|| Error::new("SN disk usage names an unknown disk"))?;
-            if !picked.contains(&disk) {
-                picked.push(disk);
+            let Some(rank) = failure_domains.unique_level_rank(row.id, &selected) else {
+                continue;
+            };
+            if best.map_or(true, |(_, best_rank)| rank < best_rank) {
+                best = Some((row.id, rank));
+            }
+            if rank <= required_rank {
+                accepted = Some((row.id, rank));
                 break;
             }
-            if retries >= retries_allowed {
-                return Err(Error::new(format!(
-                    "SN could not choose a distinct disk after {retries_allowed} retries"
-                )));
-            }
-            retries += 1;
         }
+
+        // If retries did not find the requested domain, use the best candidate
+        // seen, provided it is still on a distinct disk.
+        let (stable_disk, _) = accepted.or(best).ok_or_else(|| {
+            Error::new(format!(
+                "SN could not choose a distinct disk after {retries_allowed} retries"
+            ))
+        })?;
+        let disk = *disk_ids
+            .get(&stable_disk)
+            .ok_or_else(|| Error::new("SN disk usage names an unknown disk"))?;
+        selected.push(stable_disk);
+        picked.push(disk);
     }
     Ok(picked)
 }
@@ -1493,6 +1655,8 @@ struct SNState {
     /// Cumulative disk usage/space, ordered by stable `(EnId, DiskId)` identity.
     disk_usage: Vec<DiskUsage>,
     disk_usage_available_disks: usize,
+    failure_domains: FailureDomainMap,
+    initial_placement_level: FailureDomainLevel,
     disk_usage_built_at: Option<TimeSec>,
     /// Side metadata whose lifetime follows its owning stream or extent.
     retired_streams: std::collections::HashSet<StreamName>,
@@ -1530,6 +1694,8 @@ impl SNState {
             ens: HashMap::new(),
             disk_usage: Vec::new(),
             disk_usage_available_disks: 0,
+            failure_domains: FailureDomainMap::default(),
+            initial_placement_level: FailureDomainLevel::Disk,
             disk_usage_built_at: None,
             retired_streams: std::collections::HashSet::new(),
             stream_extras: Extras::default(),
@@ -1842,12 +2008,20 @@ fn rebuild_disk_usage(
     now: TimeSec,
     capped_free_space: f64,
     subtract_fraction_average_free: f64,
+    placement_slack: f64,
+    initial_instances: usize,
 ) -> Result<()> {
     if !capped_free_space.is_finite() || capped_free_space < 0.0 {
         return Err(Error::new("SN capped free space must be finite and nonnegative"));
     }
     if !subtract_fraction_average_free.is_finite() || subtract_fraction_average_free < 0.0 {
         return Err(Error::new("SN subtract fraction average free must be finite and nonnegative"));
+    }
+    if !placement_slack.is_finite() || placement_slack <= 0.0 {
+        return Err(Error::new("SN placement_slack must be finite and positive"));
+    }
+    if initial_instances == 0 {
+        return Err(Error::new("SN initial extent instance count must be positive"));
     }
     let mut disks: Vec<_> = state
         .ens
@@ -1897,6 +2071,12 @@ fn rebuild_disk_usage(
     }
     state.disk_usage = table;
     state.disk_usage_available_disks = available_disks;
+    state.failure_domains = FailureDomainMap::from_disk_usage(&state.disk_usage);
+    state.initial_placement_level = state.failure_domains.level_for_placement(
+        state.disk_usage.len(),
+        initial_instances,
+        placement_slack,
+    );
     state.disk_usage_built_at = Some(now);
     let (used, total_space, adjusted_free) =
         state.disk_usage.last().map_or((0.0, 0.0, 0.0), |last| {
@@ -1934,6 +2114,9 @@ fn apply_sn_slot(
                 now,
                 f64::from_bits(command.capped_free_space_bits),
                 f64::from_bits(command.subtract_fraction_average_free_bits),
+                f64::from_bits(command.placement_slack_bits),
+                usize::try_from(command.initial_instances)
+                    .map_err(|_| Error::new("SN initial extent instance count is out of range"))?,
             )
         }
         Op::SnEnDiskSync => {
@@ -2356,6 +2539,8 @@ impl raft::execution::Application for SNState {
         self.ens.clear();
         self.disk_usage.clear();
         self.disk_usage_available_disks = 0;
+        self.failure_domains = FailureDomainMap::default();
+        self.initial_placement_level = FailureDomainLevel::Disk;
         self.disk_usage_built_at = None;
         self.retired_streams.clear();
         self.stream_extras = Extras::default();
@@ -2813,6 +2998,8 @@ impl SN {
                         .config
                         .subtract_fraction_average_free
                         .to_bits(),
+                    placement_slack_bits: self.config.placement_slack.to_bits(),
+                    initial_instances: process.cluster.extents.instances as u64,
                 },
             ) {
                 Ok(action) => action,
@@ -2918,11 +3105,13 @@ impl SN {
         let state = self.global_lock.read();
         let disk_ids =
             self.disk_ids.lock().map_err(|_| Error::new("SN disk index lock poisoned"))?;
-        pick_from_disk_usage(
+        pick_from_disk_usage_with_domains(
             &state.disk_usage,
             state.disk_usage_available_disks,
+            &state.failure_domains,
             &disk_ids,
             want,
+            state.initial_placement_level,
             self.config.placement_retries,
             random_below,
         )
@@ -3509,6 +3698,8 @@ impl SN {
                 TimeSec::now(),
                 capped_free_space,
                 subtract_fraction_average_free,
+                sn.config.placement_slack,
+                common::testing::extents().instances,
             )?;
         }
         sn._test_dir = Some(directory);
@@ -5676,6 +5867,8 @@ mod tests {
                 TimeSec::new(123),
                 config.capped_free_space,
                 config.subtract_fraction_average_free,
+                config.placement_slack,
+                testing::extents().instances,
             )
             .unwrap();
         }
@@ -6409,7 +6602,15 @@ mod tests {
                 },
             );
         }
-        rebuild_disk_usage(&mut state, TimeSec::new(123), 1.0, 0.05).unwrap();
+        rebuild_disk_usage(
+            &mut state,
+            TimeSec::new(123),
+            1.0,
+            0.05,
+            1.333,
+            testing::extents().instances,
+        )
+        .unwrap();
         state
     }
 

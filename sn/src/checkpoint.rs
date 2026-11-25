@@ -2,7 +2,7 @@
 use super::extent_tree::DiskExtentTree;
 use super::{
     DeleteTask, DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
-    MAX_STREAMS, PendingDelete, SNState, Stream,
+    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, PendingDelete, SNState, Stream,
 };
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StreamId};
@@ -42,6 +42,7 @@ struct Footer {
     en_states: Range,
     disk_usage: Range,
     disk_usage_built_at: Option<u64>,
+    initial_placement_level: u64,
     disk_extent_entries: u64,
     disk_extent_rows: Range,
     disk_extent_chunks: Vec<raft::checkpoint::ChunkPos>,
@@ -66,6 +67,7 @@ impl codec::Wire for Footer {
             self.en_states.write(writer);
             self.disk_usage.write(writer);
             self.disk_usage_built_at.write(writer);
+            self.initial_placement_level.write(writer);
             self.disk_extent_entries.write(writer);
             self.disk_extent_rows.write(writer);
             self.disk_extent_chunks.write(writer);
@@ -92,6 +94,7 @@ impl codec::Wire for Footer {
                 en_states: codec::Wire::read(reader)?,
                 disk_usage: codec::Wire::read(reader)?,
                 disk_usage_built_at: codec::Wire::read(reader)?,
+                initial_placement_level: codec::Wire::read(reader)?,
                 disk_extent_entries: codec::Wire::read(reader)?,
                 disk_extent_rows: codec::Wire::read(reader)?,
                 disk_extent_chunks: codec::Wire::read(reader)?,
@@ -986,6 +989,7 @@ pub(super) fn write(
         en_states,
         disk_usage,
         disk_usage_built_at: state.disk_usage_built_at.map(TimeSec::number),
+        initial_placement_level: state.initial_placement_level.code(),
         disk_extent_entries,
         disk_extent_rows,
         disk_extent_chunks,
@@ -1232,6 +1236,7 @@ fn read_disk_usage(
     built_at: Option<u64>,
     state: &mut SNState,
     disk_roster: &[(EnId, DiskId)],
+    initial_placement_level: u64,
 ) -> Result<()> {
     let mut section = read_section(file, range, Op::SnCkDiskUsage)?;
     if built_at.is_none() && section.count != 0 {
@@ -1308,6 +1313,8 @@ fn read_disk_usage(
     }
     state.disk_usage_built_at = built_at.map(TimeSec::new);
     state.disk_usage_available_disks = available_disks;
+    state.failure_domains = FailureDomainMap::from_disk_usage(&state.disk_usage);
+    state.initial_placement_level = FailureDomainLevel::from_code(initial_placement_level)?;
     Ok(())
 }
 
@@ -1976,7 +1983,14 @@ pub(super) fn read_state_with_workers(
     }
     let mut state = SNState::with_stream_buckets(max_extents, stream_buckets)?;
     read_en_states(&mut file, footer.en_states, &mut state, &disks)?;
-    read_disk_usage(&mut file, footer.disk_usage, footer.disk_usage_built_at, &mut state, &disks)?;
+    read_disk_usage(
+        &mut file,
+        footer.disk_usage,
+        footer.disk_usage_built_at,
+        &mut state,
+        &disks,
+        footer.initial_placement_level,
+    )?;
     let extent_slots = usize::try_from(footer.extent_slots.get())
         .map_err(|_| Error::new("SN checkpoint extent table is too large"))?;
     if extent_slots == 0 || extent_slots > max_extents as usize {

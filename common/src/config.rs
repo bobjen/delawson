@@ -899,6 +899,9 @@ pub struct SNConfig {
     /// Maximum duplicate-disk draws to retry while placing one extent's instances.
     #[serde(default = "default_placement_retries")]
     pub placement_retries: u32,
+    /// Prefer coarser failure domains when at least this many are available per instance.
+    #[serde(default = "default_placement_slack")]
+    pub placement_slack: f64,
 }
 
 fn default_sync_loop_interval_sec() -> u64 {
@@ -925,6 +928,10 @@ fn default_placement_retries() -> u32 {
     10
 }
 
+fn default_placement_slack() -> f64 {
+    1.333
+}
+
 impl SNConfig {
     pub fn validate(&self) -> Result<()> {
         if self.sync_loop_interval_sec == 0 {
@@ -945,6 +952,9 @@ impl SNConfig {
             return Err(Error::new(
                 "SN subtract_fraction_average_free must be finite and nonnegative",
             ));
+        }
+        if !self.placement_slack.is_finite() || self.placement_slack <= 0.0 {
+            return Err(Error::new("SN placement_slack must be finite and positive"));
         }
         Ok(())
     }
