@@ -483,7 +483,9 @@ impl EnDiskInfo {
         scn: Scn,
     ) -> Self {
         let (warm, cold) = if status == EnDiskStatus::Ready {
-            (initial_instance_sync_cursor(now, scn), initial_instance_sync_cursor(now, scn))
+            // A newly discovered disk has no trusted warm cursor yet. Establish
+            // its inventory with cold sync, then begin the warm cadence.
+            (inactive_instance_sync_cursor(scn), initial_instance_sync_cursor(now, scn))
         } else {
             (inactive_instance_sync_cursor(scn), inactive_instance_sync_cursor(scn))
         };
@@ -495,12 +497,11 @@ impl EnDiskInfo {
 struct EnInstanceSyncCursor {
     next_sync: TimeSec,
     scn: Scn,
-    /// Inclusive timestamp lower bound for warm-sync scanning. Cold sync uses
-    /// the extent ID cursor and leaves this at the epoch.
-    start_timestamp: TimeSec,
-    /// Lower bound for the next full pass. This carries the timeout-sized
-    /// overlap through any immediate continuation pages.
-    replay_timestamp: Option<TimeSec>,
+    nonce: [u8; 16],
+    // Inclusive next key. (u64::MAX, ExtentId::NONE) means every legal key
+    // was read; ExtentId::NONE cannot occur in a journal-index key.
+    start_frame: u64,
+    scan_until: Option<u64>,
     start_extent: ExtentId,
 }
 
@@ -510,8 +511,9 @@ fn initial_instance_sync_cursor(now: TimeSec, scn: Scn) -> EnInstanceSyncCursor 
     EnInstanceSyncCursor {
         next_sync: now,
         scn,
-        start_timestamp: TimeSec::EPOCH,
-        replay_timestamp: None,
+        nonce: [0; 16],
+        start_frame: 0,
+        scan_until: None,
         start_extent: ExtentId::FIRST,
     }
 }
@@ -520,16 +522,11 @@ fn inactive_instance_sync_cursor(scn: Scn) -> EnInstanceSyncCursor {
     EnInstanceSyncCursor {
         next_sync: SYNC_NEVER,
         scn,
-        start_timestamp: TimeSec::EPOCH,
-        replay_timestamp: None,
+        nonce: [0; 16],
+        start_frame: 0,
+        scan_until: None,
         start_extent: ExtentId::FIRST,
     }
-}
-
-fn warm_sync_replay_start(sync_time: TimeSec) -> TimeSec {
-    // Replay changes whose journal write-and-sync may still have been running
-    // when the previous sync scanned the extent.
-    TimeSec::new(sync_time.number().saturating_sub(common::EN_JOURNAL_IO_TIMEOUT_SECS))
 }
 
 #[derive(Clone, Copy)]
@@ -811,13 +808,22 @@ struct EnInstanceSyncCmd {
     disks: Vec<DiskId>,
     cold_sync_required: Vec<DiskId>,
     requested: Vec<EnInstanceSyncDisk>,
-    partial: Option<(DiskId, TimeSec, ExtentId)>,
+    statuses: Vec<EnSyncDiskStatus>,
+    partial: Option<(DiskId, u64, u64, ExtentId)>,
     extents: Vec<EnSyncExtent>,
+}
+
+#[derive(Clone, Copy)]
+struct EnSyncDiskStatus {
+    disk: DiskId,
+    nonce: [u8; 16],
+    highwater: u64,
 }
 
 #[derive(Clone, Copy)]
 struct EnSyncExtent {
     disk: DiskId,
+    frame: u64,
     updated: TimeSec,
     id: ExtentId,
     created: TimeSec,
@@ -832,8 +838,10 @@ struct EnSyncExtent {
 struct EnInstanceSyncResult {
     completed: Vec<DiskId>,
     cold_sync_required: Vec<DiskId>,
-    partial: Option<(DiskId, TimeSec, ExtentId)>,
+    /// (disk, next frame, fixed scan highwater, next extent ID).
+    partial: Option<(DiskId, u64, u64, ExtentId)>,
     requested: Vec<EnInstanceSyncDisk>,
+    statuses: Vec<EnSyncDiskStatus>,
     extents: Vec<EnSyncExtent>,
 }
 
@@ -844,10 +852,10 @@ enum EnInstanceSyncPlan {
 
 fn plan_en_instance_sync(en: Option<&EnInfo>, now: TimeSec) -> EnInstanceSyncPlan {
     let Some(en) = en else { return EnInstanceSyncPlan::None };
-    let kind = if en.next_cold_sync.is_some_and(|due| due.past(now)) {
-        Some(EnSyncKind::Cold)
-    } else if en.next_warm_sync.is_some_and(|due| due.past(now)) {
+    let kind = if en.next_warm_sync.is_some_and(|due| due.past(now)) {
         Some(EnSyncKind::Warm)
+    } else if en.next_cold_sync.is_some_and(|due| due.past(now)) {
+        Some(EnSyncKind::Cold)
     } else {
         None
     };
@@ -1634,12 +1642,30 @@ fn en_instance_sync_request(
     for disk in disks {
         payload.nested(Op::EnInstanceSyncDisk, |writer| {
             writer.disk_id(disk.disk);
-            writer.time_sec(disk.cursor.start_timestamp);
-            writer.scn(disk.cursor.scn);
+            write_nonce(writer, disk.cursor.nonce);
+            writer.number_u64(disk.cursor.start_frame);
+            writer.flag(disk.cursor.scan_until.is_some());
+            if let Some(frame) = disk.cursor.scan_until {
+                writer.number_u64(frame);
+            }
             writer.extent_id(disk.cursor.start_extent);
         });
     }
     Req::new(Op::EnSyncExtents).structure(payload)
+}
+
+fn write_nonce(writer: &mut StructWriter, nonce: [u8; 16]) {
+    writer.number_u64(u64::from_le_bytes(nonce[..8].try_into().unwrap()));
+    writer.number_u64(u64::from_le_bytes(nonce[8..].try_into().unwrap()));
+}
+
+fn read_nonce(reader: &mut StructReader<'_>) -> Result<[u8; 16]> {
+    let low = reader.number_u64()?.to_le_bytes();
+    let high = reader.number_u64()?.to_le_bytes();
+    let mut nonce = [0; 16];
+    nonce[..8].copy_from_slice(&low);
+    nonce[8..].copy_from_slice(&high);
+    Ok(nonce)
 }
 
 fn read_en_instance_sync_response(
@@ -1655,182 +1681,33 @@ fn read_en_instance_sync_response(
     if response.status != Status::Ok {
         return Err(Error::new(format!("EN returned {}", response.status)));
     }
-    let args = response.args();
-    if kind == EnSyncKind::Cold {
-        let mut result = EnInstanceSyncResult {
-            completed: Vec::new(),
-            cold_sync_required: Vec::new(),
-            partial: None,
-            requested: requested.to_vec(),
-            extents: Vec::new(),
-        };
-        let mut done = Vec::new();
-        let mut terminal = false;
-        for arg in args {
-            match arg.op {
-                Op::EnInstanceSyncExtent => {
-                    if terminal {
-                        return Err(Error::new("EN returned extents after stopping its cold sync"));
-                    }
-                    let (mut row, rest) = structure(
-                        std::slice::from_ref(arg),
-                        Op::EnInstanceSyncExtent,
-                        "an EN cold-sync extent",
-                    )?;
-                    if !rest.is_empty() {
-                        return Err(Error::new("EN cold-sync extent has trailing arguments"));
-                    }
-                    let disk = row.disk_id()?;
-                    let updated = row.time_sec()?;
-                    let id = row.extent_id()?;
-                    let created = row.time_sec()?;
-                    let deletion = Flags::from_bits(row.number_u8()?)?;
-                    let sealed = row.flag()?;
-                    let logical = row.eloff()?;
-                    let compressed = row.ecoff()?;
-                    let records = row.eroff()?;
-                    let instance_flags = row.number_u8()?;
-                    row.done()?;
-                    if disk.is_none()
-                        || id.is_none()
-                        || instance_flags & !common::instance::ALL != 0
-                    {
-                        return Err(Error::new(
-                            "EN cold-sync extent has invalid identity or flags",
-                        ));
-                    }
-                    if result
-                        .extents
-                        .last()
-                        .is_some_and(|previous| (previous.disk, previous.id) >= (disk, id))
-                    {
-                        return Err(Error::new(
-                            "EN cold-sync extent rows are not strictly ordered",
-                        ));
-                    }
-                    result.extents.push(EnSyncExtent {
-                        disk,
-                        updated,
-                        id,
-                        created,
-                        deletion,
-                        sealed,
-                        logical,
-                        compressed,
-                        records,
-                        instance_flags,
-                    });
-                }
-                Op::EnInstanceSyncDiskDone => {
-                    if terminal {
-                        return Err(Error::new(
-                            "EN returned disk status after stopping its cold sync",
-                        ));
-                    }
-                    let (mut row, rest) = structure(
-                        std::slice::from_ref(arg),
-                        Op::EnInstanceSyncDiskDone,
-                        "an EN cold-sync disk result",
-                    )?;
-                    if !rest.is_empty() {
-                        return Err(Error::new("EN cold-sync disk result has trailing arguments"));
-                    }
-                    let disk = row.disk_id()?;
-                    let complete = row.flag()?;
-                    let next = if complete { None } else { Some(row.extent_id()?) };
-                    let cold_required = row.flag()?;
-                    let acknowledged_time = row.time_sec()?;
-                    let acknowledged_scn = row.scn()?;
-                    row.done()?;
-                    if disk.is_none()
-                        || next.is_some_and(ExtentId::is_none)
-                        || (complete && cold_required)
-                        || acknowledged_time != sync_time
-                        || acknowledged_scn != sync_scn
-                    {
-                        return Err(Error::new("EN cold-sync disk result is invalid"));
-                    }
-                    if done.last().is_some_and(|previous: &DiskId| *previous >= disk) {
-                        return Err(Error::new("EN cold-sync disk results are not ordered"));
-                    }
-                    if !requested.is_empty() {
-                        let expected = requested
-                            .get(done.len())
-                            .ok_or_else(|| Error::new("EN cold-sync returned an extra disk"))?;
-                        if expected.disk != disk {
-                            return Err(Error::new(
-                                "EN cold-sync disk results are not a request prefix",
-                            ));
-                        }
-                    } else {
-                        result.requested.push(EnInstanceSyncDisk {
-                            disk,
-                            cursor: initial_instance_sync_cursor(sync_time, sync_scn),
-                        });
-                    }
-                    done.push(disk);
-                    if complete {
-                        result.completed.push(disk);
-                    } else if cold_required {
-                        result.cold_sync_required.push(disk);
-                        terminal = true;
-                    } else {
-                        let request = result
-                            .requested
-                            .iter()
-                            .find(|request| request.disk == disk)
-                            .expect("partial disk was requested");
-                        result.partial = Some((
-                            disk,
-                            request.cursor.start_timestamp,
-                            next.expect("partial cursor"),
-                        ));
-                        terminal = true;
-                    }
-                }
-                _ => return Err(Error::new("invalid EN cold-sync response row")),
-            }
-        }
-        if !requested.is_empty() && done.len() > requested.len() {
-            return Err(Error::new("EN cold-sync returned too many disk results"));
-        }
-        if !requested.is_empty() && !terminal && done.len() != requested.len() {
-            return Err(Error::new("EN cold-sync omitted requested disk results"));
-        }
-        let scanned: HashSet<_> = done.iter().copied().collect();
-        if result.extents.iter().any(|extent| !scanned.contains(&extent.disk)) {
-            return Err(Error::new("EN cold-sync extent has no disk completion row"));
-        }
-        if result.extents.iter().any(|extent| result.cold_sync_required.contains(&extent.disk)) {
-            return Err(Error::new("EN returned extents for a disk requiring cold sync"));
-        }
-        return Ok(result);
-    }
-
     let mut result = EnInstanceSyncResult {
         completed: Vec::new(),
         cold_sync_required: Vec::new(),
         partial: None,
         requested: requested.to_vec(),
+        statuses: Vec::new(),
         extents: Vec::new(),
     };
+    let args = response.args();
     let mut done = Vec::new();
     let mut terminal = false;
     for arg in args {
         match arg.op {
             Op::EnInstanceSyncExtent => {
                 if terminal {
-                    return Err(Error::new("EN returned warm-sync extents after stopping"));
+                    return Err(Error::new("EN returned extents after stopping its sync"));
                 }
                 let (mut row, rest) = structure(
                     std::slice::from_ref(arg),
                     Op::EnInstanceSyncExtent,
-                    "an EN warm-sync extent",
+                    "an EN instance-sync extent",
                 )?;
                 if !rest.is_empty() {
-                    return Err(Error::new("EN warm-sync extent has trailing arguments"));
+                    return Err(Error::new("EN instance-sync extent has trailing arguments"));
                 }
                 let disk = row.disk_id()?;
+                let frame = row.number_u64()?;
                 let updated = row.time_sec()?;
                 let id = row.extent_id()?;
                 let created = row.time_sec()?;
@@ -1841,20 +1718,23 @@ fn read_en_instance_sync_response(
                 let records = row.eroff()?;
                 let instance_flags = row.number_u8()?;
                 row.done()?;
-                if disk.is_none()
-                    || id.is_none()
-                    || updated > sync_time
-                    || instance_flags & !common::instance::ALL != 0
-                {
-                    return Err(Error::new("EN warm-sync extent has invalid metadata"));
+                if disk.is_none() || id.is_none() || instance_flags & !common::instance::ALL != 0 {
+                    return Err(Error::new("EN instance-sync extent has invalid metadata"));
                 }
                 if result.extents.last().is_some_and(|previous| {
-                    (previous.disk, previous.updated, previous.id) >= (disk, updated, id)
+                    if kind == EnSyncKind::Cold {
+                        (previous.disk, previous.id) >= (disk, id)
+                    } else {
+                        (previous.disk, previous.frame, previous.id) >= (disk, frame, id)
+                    }
                 }) {
-                    return Err(Error::new("EN warm-sync extent rows are not strictly ordered"));
+                    return Err(Error::new(
+                        "EN instance-sync extent rows are not strictly ordered",
+                    ));
                 }
                 result.extents.push(EnSyncExtent {
                     disk,
+                    frame,
                     updated,
                     id,
                     created,
@@ -1868,34 +1748,48 @@ fn read_en_instance_sync_response(
             }
             Op::EnInstanceSyncDiskDone => {
                 if terminal {
-                    return Err(Error::new("EN returned warm-sync status after stopping"));
+                    return Err(Error::new("EN returned disk status after stopping its sync"));
                 }
                 let (mut row, rest) = structure(
                     std::slice::from_ref(arg),
                     Op::EnInstanceSyncDiskDone,
-                    "an EN warm-sync disk result",
+                    "an EN instance-sync disk result",
                 )?;
                 if !rest.is_empty() {
-                    return Err(Error::new("EN warm-sync disk result has trailing arguments"));
+                    return Err(Error::new("EN instance-sync disk result has trailing arguments"));
                 }
                 let disk = row.disk_id()?;
                 let complete = row.flag()?;
-                let next = if complete { None } else { Some((row.time_sec()?, row.extent_id()?)) };
+                let has_next = row.flag()?;
+                let next = if has_next || complete {
+                    Some((row.number_u64()?, row.number_u64()?, row.extent_id()?))
+                } else {
+                    None
+                };
                 let cold_required = row.flag()?;
+                let nonce = read_nonce(&mut row)?;
+                let highwater = row.number_u64()?;
                 let acknowledged_time = row.time_sec()?;
                 let acknowledged_scn = row.scn()?;
                 row.done()?;
+                let invalid_cursor = next.is_some_and(|(frame, _, extent)| {
+                    if extent.is_none() { !complete || frame != u64::MAX } else { complete }
+                });
                 if disk.is_none()
-                    || next.is_some_and(|(_, extent)| extent.is_none())
-                    || (complete && cold_required)
-                    || cold_required
-                    || acknowledged_time != sync_time
-                    || acknowledged_scn != sync_scn
+                    || invalid_cursor
+                    || complete && next.is_none()
+                    || next.is_some_and(|(_, target_frame, _)| target_frame > highwater)
+                    || (complete && (has_next || cold_required))
+                    || (!complete && !has_next && !cold_required)
+                    || cold_required && has_next
                 {
-                    return Err(Error::new("EN warm-sync disk result is invalid"));
+                    return Err(Error::new("EN instance-sync disk result is invalid"));
+                }
+                if acknowledged_time != sync_time || acknowledged_scn != sync_scn {
+                    return Err(Error::new("EN instance-sync disk result has the wrong watermark"));
                 }
                 if done.last().is_some_and(|previous: &DiskId| *previous >= disk) {
-                    return Err(Error::new("EN warm-sync disk results are not ordered"));
+                    return Err(Error::new("EN instance-sync disk results are not ordered"));
                 }
                 let request = if requested.is_empty() {
                     let request = EnInstanceSyncDisk {
@@ -1908,79 +1802,61 @@ fn read_en_instance_sync_response(
                     let request = requested
                         .get(done.len())
                         .copied()
-                        .ok_or_else(|| Error::new("EN warm sync returned an extra disk"))?;
+                        .ok_or_else(|| Error::new("EN instance sync returned an extra disk"))?;
                     if request.disk != disk {
-                        return Err(Error::new("EN warm-sync results are not a request prefix"));
+                        return Err(Error::new(
+                            "EN instance-sync results are not a request prefix",
+                        ));
                     }
                     request
                 };
-                let marker = (request.cursor.start_timestamp, request.cursor.start_extent);
-                if next.is_some_and(|next| next < marker)
-                    || next.is_some_and(|next| {
-                        next == marker && result.extents.iter().any(|extent| extent.disk == disk)
-                    })
-                {
-                    return Err(Error::new("EN warm-sync cursor did not advance"));
+                if kind == EnSyncKind::Warm && !cold_required && nonce != request.cursor.nonce {
+                    return Err(Error::new(
+                        "EN warm-sync nonce does not match the requested history",
+                    ));
                 }
                 done.push(disk);
-                if let Some((timestamp, extent)) = next {
-                    result.partial = Some((disk, timestamp, extent));
-                    terminal = true;
-                } else {
+                result.statuses.push(EnSyncDiskStatus { disk, nonce, highwater });
+                if complete {
                     result.completed.push(disk);
+                } else if let Some((next_frame, target_frame, next_extent)) = next {
+                    if kind == EnSyncKind::Warm {
+                        let position = (next_frame, next_extent);
+                        let start = (request.cursor.start_frame, request.cursor.start_extent);
+                        let target = (target_frame, ExtentId::MAX);
+                        if position < start
+                            || position == start
+                                && result.extents.iter().any(|extent| extent.disk == disk)
+                            || position > target
+                        {
+                            return Err(Error::new(
+                                "EN warm-sync cursor did not advance within its highwater",
+                            ));
+                        }
+                    } else if next_extent < request.cursor.start_extent
+                        || next_extent == request.cursor.start_extent
+                            && result.extents.iter().any(|extent| extent.disk == disk)
+                    {
+                        return Err(Error::new("EN cold-sync cursor did not advance"));
+                    }
+                    result.partial = Some((disk, next_frame, target_frame, next_extent));
+                    terminal = true;
+                } else if cold_required {
+                    result.cold_sync_required.push(disk);
                 }
             }
-            Op::EnInstanceSyncReply => {
-                if terminal {
-                    return Err(Error::new("EN returned warm-sync status after stopping"));
-                }
-                let (mut row, rest) = structure(
-                    std::slice::from_ref(arg),
-                    Op::EnInstanceSyncReply,
-                    "an EN warm-sync fallback result",
-                )?;
-                if !rest.is_empty() {
-                    return Err(Error::new("EN warm-sync fallback has trailing arguments"));
-                }
-                let disk = row.disk_id()?;
-                let has_payload = row.flag()?;
-                let timestamp = row.time_sec()?;
-                let scn = row.scn()?;
-                if timestamp != sync_time || scn != sync_scn {
-                    return Err(Error::new("EN warm-sync fallback has the wrong watermark"));
-                }
-                let needs_cold_sync = row.flag()?;
-                row.done()?;
-                if disk.is_none()
-                    || has_payload
-                    || !needs_cold_sync
-                    || done.last().is_some_and(|previous: &DiskId| *previous >= disk)
-                {
-                    return Err(Error::new("EN warm-sync fallback result is invalid"));
-                }
-                if requested.is_empty() {
-                    result.requested.push(EnInstanceSyncDisk {
-                        disk,
-                        cursor: initial_instance_sync_cursor(sync_time, sync_scn),
-                    });
-                } else if requested.get(done.len()).map(|request| request.disk) != Some(disk) {
-                    return Err(Error::new("EN warm-sync fallback is not a request prefix"));
-                }
-                done.push(disk);
-                result.cold_sync_required.push(disk);
-            }
-            _ => return Err(Error::new("invalid EN warm-sync response row")),
+            _ => return Err(Error::new("invalid EN instance-sync response row")),
         }
     }
     if !requested.is_empty() && !terminal && done.len() != requested.len() {
-        return Err(Error::new("EN warm sync omitted a requested disk"));
+        return Err(Error::new("EN instance sync omitted a requested disk"));
     }
     let served: HashSet<_> = done.iter().copied().collect();
     if result.extents.iter().any(|extent| !served.contains(&extent.disk)) {
-        return Err(Error::new("EN warm-sync extent has no disk result"));
+        return Err(Error::new("EN instance-sync extent has no disk result"));
     }
     if result.extents.iter().any(|extent| result.cold_sync_required.contains(&extent.disk)) {
-        return Err(Error::new("EN returned warm-sync extents for a disk requiring cold sync"));
+        return Err(Error::new("EN returned extents for a disk requiring cold sync"));
     }
     Ok(result)
 }
@@ -2044,25 +1920,34 @@ sn_wire!(
         for request in &v.requested {
             w.nested(Op::EnInstanceSyncDisk, |w| {
                 w.disk_id(request.disk);
-                w.time_sec(request.cursor.start_timestamp);
                 w.scn(request.cursor.scn);
-                w.flag(request.cursor.replay_timestamp.is_some());
-                if let Some(timestamp) = request.cursor.replay_timestamp {
-                    w.time_sec(timestamp);
+                write_nonce(w, request.cursor.nonce);
+                w.number_u64(request.cursor.start_frame);
+                w.flag(request.cursor.scan_until.is_some());
+                if let Some(frame) = request.cursor.scan_until {
+                    w.number_u64(frame);
                 }
                 w.extent_id(request.cursor.start_extent);
             });
         }
+        w.number_u64(v.statuses.len() as u64);
+        for status in &v.statuses {
+            w.disk_id(status.disk);
+            write_nonce(w, status.nonce);
+            w.number_u64(status.highwater);
+        }
         w.flag(v.partial.is_some());
-        if let Some((disk, timestamp, extent)) = v.partial {
+        if let Some((disk, next_frame, highwater, extent)) = v.partial {
             w.disk_id(disk);
-            w.time_sec(timestamp);
+            w.number_u64(next_frame);
+            w.number_u64(highwater);
             w.extent_id(extent);
         }
         w.number_u64(v.extents.len() as u64);
         for extent in &v.extents {
             w.nested(Op::EnInstanceSyncExtent, |w| {
                 w.disk_id(extent.disk);
+                w.number_u64(extent.frame);
                 w.time_sec(extent.updated);
                 w.extent_id(extent.id);
                 w.time_sec(extent.created);
@@ -2112,11 +1997,18 @@ sn_wire!(
         for _ in 0..requested_count {
             requested.push(r.nested(Op::EnInstanceSyncDisk, "an instance-sync request", |r| {
                 let disk = r.disk_id()?;
-                let start_timestamp = r.time_sec()?;
                 let scn = r.scn()?;
-                let replay_timestamp = if r.flag()? { Some(r.time_sec()?) } else { None };
+                let nonce = read_nonce(r)?;
+                let start_frame = r.number_u64()?;
+                let scan_until = if r.flag()? { Some(r.number_u64()?) } else { None };
                 let start_extent = r.extent_id()?;
-                if disk.is_none() || start_extent.is_none() {
+                if disk.is_none()
+                    || (start_extent.is_none()
+                        && (kind != EnSyncKind::Warm
+                            || start_frame != u64::MAX
+                            || scan_until.is_some()))
+                    || scan_until.is_some_and(|frame| frame < start_frame)
+                {
                     return Err(Error::new("instance-sync request has an invalid cursor"));
                 }
                 Ok(EnInstanceSyncDisk {
@@ -2124,21 +2016,40 @@ sn_wire!(
                     cursor: EnInstanceSyncCursor {
                         next_sync: TimeSec::EPOCH,
                         scn,
-                        start_timestamp,
-                        replay_timestamp,
+                        nonce,
+                        start_frame,
+                        scan_until,
                         start_extent,
                     },
                 })
             })?);
         }
+        let status_count = usize::try_from(r.number_u64()?)
+            .map_err(|_| Error::new("instance-sync status count overflow"))?;
+        if status_count > r.remaining() / 2 {
+            return Err(Error::new("instance-sync status count exceeds action"));
+        }
+        let mut statuses = Vec::with_capacity(status_count);
+        for _ in 0..status_count {
+            let disk = r.disk_id()?;
+            let nonce = read_nonce(r)?;
+            let highwater = r.number_u64()?;
+            if disk.is_none()
+                || statuses.last().is_some_and(|old: &EnSyncDiskStatus| old.disk >= disk)
+            {
+                return Err(Error::new("instance-sync statuses are invalid or unordered"));
+            }
+            statuses.push(EnSyncDiskStatus { disk, nonce, highwater });
+        }
         let partial = if r.flag()? {
             let disk = r.disk_id()?;
-            let timestamp = r.time_sec()?;
+            let next_frame = r.number_u64()?;
+            let highwater = r.number_u64()?;
             let extent = r.extent_id()?;
-            if disk.is_none() || extent.is_none() {
+            if disk.is_none() || extent.is_none() || next_frame > highwater {
                 return Err(Error::new("partial instance-sync cursor is invalid"));
             }
-            Some((disk, timestamp, extent))
+            Some((disk, next_frame, highwater, extent))
         } else {
             None
         };
@@ -2151,6 +2062,7 @@ sn_wire!(
         for _ in 0..extent_count {
             extents.push(r.nested(Op::EnInstanceSyncExtent, "an instance-sync extent", |r| {
                 let disk = r.disk_id()?;
+                let frame = r.number_u64()?;
                 let updated = r.time_sec()?;
                 let id = r.extent_id()?;
                 let created = r.time_sec()?;
@@ -2165,6 +2077,7 @@ sn_wire!(
                 }
                 Ok(EnSyncExtent {
                     disk,
+                    frame,
                     updated,
                     id,
                     created,
@@ -2187,6 +2100,7 @@ sn_wire!(
             disks,
             cold_sync_required,
             requested,
+            statuses,
             partial,
             extents,
         })
@@ -2863,7 +2777,7 @@ fn apply_en_disk_sync(
                     (previous.warm, previous.cold)
                 }
                 _ => (
-                    initial_instance_sync_cursor(command.sync_time, command.sync_scn),
+                    inactive_instance_sync_cursor(command.sync_scn),
                     initial_instance_sync_cursor(command.sync_time, command.sync_scn),
                 ),
             }
@@ -2957,36 +2871,47 @@ fn reconcile_cold_instance_sync(
     for request in &command.requested {
         sn_disk_index(disk_roster, command.en, request.disk)?;
     }
-    if command.disks.len()
-        + usize::from(command.partial.is_some())
-        + command.cold_sync_required.len()
-        > command.requested.len()
+    if command.statuses.windows(2).any(|pair| pair[0].disk >= pair[1].disk) {
+        return Err(Error::new("cold-sync disk statuses are not strictly ordered"));
+    }
+    let mut outcomes = HashSet::new();
+    for &disk in &command.disks {
+        if !outcomes.insert(disk) {
+            return Err(Error::new("cold-sync repeats a completed disk"));
+        }
+    }
+    for &disk in &command.cold_sync_required {
+        if !outcomes.insert(disk) {
+            return Err(Error::new("cold-sync repeats a cold-required disk"));
+        }
+    }
+    let partial_disk = command.partial.map(|(disk, _, _, _)| disk);
+    if let Some(disk) = partial_disk {
+        if !outcomes.insert(disk) {
+            return Err(Error::new("cold-sync partial disk has another outcome"));
+        }
+    }
+    if command.statuses.len() != outcomes.len()
+        || command.statuses.iter().any(|status| !outcomes.contains(&status.disk))
     {
-        return Err(Error::new("cold-sync result has too many disk statuses"));
+        return Err(Error::new("cold-sync disk statuses do not match their outcomes"));
     }
-    for (index, disk) in command.disks.iter().enumerate() {
-        if command.requested.get(index).map(|request| request.disk) != Some(*disk) {
-            return Err(Error::new("cold-sync completed disks are not a request prefix"));
+    if outcomes.iter().any(|disk| !command.requested.iter().any(|request| request.disk == *disk)) {
+        return Err(Error::new("cold-sync returned an unrequested disk"));
+    }
+    for (index, request) in command.requested.iter().enumerate() {
+        let after_partial = partial_disk.is_some_and(|partial| {
+            command.requested.iter().position(|row| row.disk == partial).unwrap() < index
+        });
+        if after_partial {
+            if outcomes.contains(&request.disk) {
+                return Err(Error::new("cold-sync returned disks after its partial cursor"));
+            }
+        } else if !outcomes.contains(&request.disk) {
+            return Err(Error::new("cold-sync omitted disk statuses"));
         }
     }
-    let terminal = command
-        .partial
-        .map(|(disk, _, _)| disk)
-        .or_else(|| command.cold_sync_required.first().copied());
-    if let Some(disk) = terminal {
-        let at = command.disks.len();
-        if command.requested.get(at).map(|request| request.disk) != Some(disk)
-            || command.cold_sync_required.len() > 1
-        {
-            return Err(Error::new("cold-sync stop cursor is not the next requested disk"));
-        }
-    } else if command.disks.len() != command.requested.len() {
-        return Err(Error::new("cold-sync omitted disk statuses without a stop cursor"));
-    }
-    if command.partial.is_some() && !command.cold_sync_required.is_empty() {
-        return Err(Error::new("cold-sync result has multiple stop conditions"));
-    }
-    if let Some((disk, _, next)) = command.partial {
+    if let Some((disk, _, _, next)) = command.partial {
         let request = command
             .requested
             .iter()
@@ -3015,15 +2940,16 @@ fn reconcile_cold_instance_sync(
         }
         let request = command
             .requested
-            .iter()
-            .find(|request| request.disk == extent.disk)
+            .binary_search_by_key(&extent.disk, |request| request.disk)
+            .ok()
+            .map(|at| &command.requested[at])
             .ok_or_else(|| Error::new("EN cold sync reports an unrequested disk"))?;
         if extent.id < request.cursor.start_extent {
             return Err(Error::new("EN cold sync reports an extent before its cursor"));
         }
         let stop = if command.disks.contains(&extent.disk) {
             None
-        } else if let Some((partial_disk, _, next)) = command.partial {
+        } else if let Some((partial_disk, _, _, next)) = command.partial {
             if partial_disk == extent.disk {
                 Some(next)
             } else {
@@ -3088,7 +3014,7 @@ fn reconcile_cold_instance_sync(
     for request in &command.requested {
         let end = if command.disks.contains(&request.disk) {
             Some(ExtentId::new(u32::MAX - 1))
-        } else if let Some((partial_disk, _, next)) = command.partial {
+        } else if let Some((partial_disk, _, _, next)) = command.partial {
             if request.disk == partial_disk {
                 next.get().checked_sub(1).map(ExtentId::new)
             } else {
@@ -3234,40 +3160,52 @@ fn reconcile_warm_instance_sync(
     for request in &command.requested {
         sn_disk_index(disk_roster, command.en, request.disk)?;
     }
+    if command.statuses.windows(2).any(|pair| pair[0].disk >= pair[1].disk) {
+        return Err(Error::new("warm-sync disk statuses are not strictly ordered"));
+    }
 
-    let mut statuses = HashSet::new();
+    let mut outcomes = HashSet::new();
     for &disk in &command.disks {
-        if !statuses.insert(disk) {
+        if !outcomes.insert(disk) {
             return Err(Error::new("warm-sync result repeats a completed disk"));
         }
     }
     for &disk in &command.cold_sync_required {
-        if !statuses.insert(disk) {
+        if !outcomes.insert(disk) {
             return Err(Error::new("warm-sync result repeats a cold-required disk"));
         }
     }
-    if let Some((disk, _, _)) = command.partial {
-        if !statuses.insert(disk) {
+    if let Some((disk, _, _, _)) = command.partial {
+        if !outcomes.insert(disk) {
             return Err(Error::new("warm-sync partial disk has another result status"));
         }
     }
-    let partial_at = command.partial.map(|(disk, _, _)| disk);
+    let partial_at = command.partial.map(|(disk, _, _, _)| disk);
     if partial_at.is_some_and(|partial| !command.requested.iter().any(|row| row.disk == partial)) {
         return Err(Error::new("warm-sync partial cursor names an unrequested disk"));
+    }
+    if command.statuses.len() != outcomes.len() {
+        return Err(Error::new("warm-sync disk status count does not match its outcomes"));
+    }
+    let mut status_disks = HashSet::new();
+    for status in &command.statuses {
+        if !status_disks.insert(status.disk) || !outcomes.contains(&status.disk) {
+            return Err(Error::new("warm-sync disk status is repeated or has no outcome"));
+        }
     }
     for (index, request) in command.requested.iter().enumerate() {
         let after_partial = partial_at.is_some_and(|partial| {
             command.requested.iter().position(|row| row.disk == partial).unwrap() < index
         });
         if after_partial {
-            if statuses.contains(&request.disk) {
+            if outcomes.contains(&request.disk) {
                 return Err(Error::new("warm-sync returned disks after its partial cursor"));
             }
-        } else if !statuses.contains(&request.disk) {
+        } else if !outcomes.contains(&request.disk) {
             return Err(Error::new("warm-sync omitted a requested disk status"));
         }
     }
-    if statuses.iter().any(|disk| !command.requested.iter().any(|row| row.disk == *disk)) {
+    if outcomes.iter().any(|disk| !command.requested.iter().any(|row| row.disk == *disk)) {
         return Err(Error::new("warm-sync returned an unrequested disk"));
     }
 
@@ -3275,10 +3213,9 @@ fn reconcile_warm_instance_sync(
     let mut metadata: HashMap<ExtentId, EnSyncExtent> =
         HashMap::with_capacity(command.extents.len());
     let mut index_additions = Vec::new();
+    let mut removals = Vec::new();
     for (at, row) in command.extents.iter().enumerate() {
         if row.id.is_none()
-            || row.updated > command.sync_time
-            || row.deletion.retired()
             || !row.deletion.is_valid()
             || row.instance_flags & !common::instance::ALL != 0
         {
@@ -3286,38 +3223,39 @@ fn reconcile_warm_instance_sync(
         }
         let request = command
             .requested
-            .iter()
-            .find(|request| request.disk == row.disk)
+            .binary_search_by_key(&row.disk, |request| request.disk)
+            .ok()
+            .map(|at| &command.requested[at])
             .ok_or_else(|| Error::new("EN warm sync reports an unrequested disk"))?;
         if !command.disks.contains(&row.disk)
-            && command.partial.map(|(disk, _, _)| disk) != Some(row.disk)
+            && command.partial.map(|(disk, _, _, _)| disk) != Some(row.disk)
         {
             return Err(Error::new("EN warm sync reports a disk without a successful status"));
         }
         if command.cold_sync_required.contains(&row.disk) {
             return Err(Error::new("EN warm sync reports extents for a disk requiring cold sync"));
         }
-        let key = (
-            u32::try_from(row.updated.number())
-                .map_err(|_| Error::new("EN warm-sync timestamp exceeds 32 bits"))?,
-            row.id,
-        );
-        let start = (
-            u32::try_from(request.cursor.start_timestamp.number())
-                .map_err(|_| Error::new("warm-sync start timestamp exceeds 32 bits"))?,
-            request.cursor.start_extent,
-        );
+        let key = (row.frame, row.id);
+        let start = (request.cursor.start_frame, request.cursor.start_extent);
         if key < start {
             return Err(Error::new("EN warm-sync extent precedes its requested cursor"));
         }
-        if let Some((disk, timestamp, extent)) = command.partial
+        let status = command
+            .statuses
+            .binary_search_by_key(&row.disk, |status| status.disk)
+            .ok()
+            .map(|at| &command.statuses[at])
+            .ok_or_else(|| Error::new("EN warm sync extent has no disk highwater"))?;
+        if row.frame > status.highwater {
+            return Err(Error::new("EN warm-sync extent exceeds its disk highwater"));
+        }
+        if let Some((disk, next_frame, highwater, extent)) = command.partial
             && disk == row.disk
         {
-            let stop = (
-                u32::try_from(timestamp.number())
-                    .map_err(|_| Error::new("warm-sync stop timestamp exceeds 32 bits"))?,
-                extent,
-            );
+            if row.frame > highwater {
+                return Err(Error::new("EN warm-sync extent exceeds the partial highwater"));
+            }
+            let stop = (next_frame, extent);
             if key >= stop {
                 return Err(Error::new("EN warm-sync extent reaches its exclusive stop cursor"));
             }
@@ -3325,9 +3263,9 @@ fn reconcile_warm_instance_sync(
         if at > 0
             && (
                 command.extents[at - 1].disk,
-                command.extents[at - 1].updated,
+                command.extents[at - 1].frame,
                 command.extents[at - 1].id,
-            ) >= (row.disk, row.updated, row.id)
+            ) >= (row.disk, row.frame, row.id)
         {
             return Err(Error::new("EN warm-sync extent rows are not strictly ordered"));
         }
@@ -3335,7 +3273,15 @@ fn reconcile_warm_instance_sync(
             return Err(Error::new("EN warm sync repeats an extent instance"));
         }
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)?;
+        let indexed = state.disk_extent_indexes.contains((command.en, row.disk), row.id);
         if !state.extent_table.is_live(row.id) {
+            if row.deletion.retired() && indexed {
+                removals.push((row.disk, sn_disk, row.id));
+                continue;
+            }
+            if row.deletion.retired() {
+                continue;
+            }
             return Err(Error::new("EN warm sync reports an extent SN does not know"));
         }
         let extent = &state.extent_table[row.id.get() as usize];
@@ -3346,9 +3292,14 @@ fn reconcile_warm_instance_sync(
             return Err(Error::new("SN extent instance flags do not match its disks"));
         }
         let has_instance = extent.disks.contains(&sn_disk);
-        let indexed = state.disk_extent_indexes.contains((command.en, row.disk), row.id);
         if has_instance != indexed {
             return Err(Error::new("SN warm-sync disk index disagrees with its extent"));
+        }
+        if row.deletion.retired() {
+            if indexed {
+                removals.push((row.disk, sn_disk, row.id));
+            }
+            continue;
         }
         if !indexed {
             index_additions.push((row.disk, row.id));
@@ -3395,7 +3346,14 @@ fn reconcile_warm_instance_sync(
             }
         }
     }
+    for (disk, sn_disk, id) in removals {
+        remove_extent_instance(state, command.en, disk, sn_disk, id)
+            .expect("warm-sync retired instance was validated before mutation");
+    }
     for row in &command.extents {
+        if row.deletion.retired() {
+            continue;
+        }
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)
             .expect("warm-sync disk was validated before mutation");
         let extent = &mut state.extent_table[row.id.get() as usize];
@@ -3414,6 +3372,9 @@ fn validate_instance_sync_schedule(state: &SNState, command: &EnInstanceSyncCmd)
         .ens
         .get(&command.en)
         .ok_or_else(|| Error::new("instance sync completion names an unknown EN"))?;
+    if command.statuses.windows(2).any(|pair| pair[0].disk >= pair[1].disk) {
+        return Err(Error::new("instance-sync statuses are not strictly ordered"));
+    }
     let mut completed = HashSet::with_capacity(command.disks.len());
     for &disk_id in &command.disks {
         if !completed.insert(disk_id) {
@@ -3436,7 +3397,7 @@ fn validate_instance_sync_schedule(state: &SNState, command: &EnInstanceSyncCmd)
             ));
         }
     }
-    if let Some((disk_id, _, _)) = command.partial {
+    if let Some((disk_id, _, _, _)) = command.partial {
         if completed.contains(&disk_id) || cold_required.contains(&disk_id) {
             return Err(Error::new("partial cold-sync disk has another status"));
         }
@@ -3447,6 +3408,29 @@ fn validate_instance_sync_schedule(state: &SNState, command: &EnInstanceSyncCmd)
         if disk.status != EnDiskStatus::Ready {
             return Err(Error::new("partial cold sync names a non-ready disk"));
         }
+    }
+    let mut outcomes = completed;
+    for disk in cold_required {
+        if !outcomes.insert(disk) {
+            return Err(Error::new("instance sync disk has multiple outcomes"));
+        }
+    }
+    if let Some((disk, _, _, _)) = command.partial
+        && !outcomes.insert(disk)
+    {
+        return Err(Error::new("instance sync partial disk has another outcome"));
+    }
+    if command.statuses.len() != outcomes.len() {
+        return Err(Error::new("instance sync status count does not match outcomes"));
+    }
+    let mut status_disks = HashSet::new();
+    for status in &command.statuses {
+        if !status_disks.insert(status.disk) || !outcomes.contains(&status.disk) {
+            return Err(Error::new("instance sync has a duplicate or unexpected disk status"));
+        }
+    }
+    if outcomes.iter().any(|disk| !command.requested.iter().any(|request| request.disk == *disk)) {
+        return Err(Error::new("instance sync outcome names an unrequested disk"));
     }
     Ok(())
 }
@@ -3500,59 +3484,67 @@ fn apply_en_instance_sync(
             .disks
             .get_mut(disk_id)
             .expect("completed sync disk was validated before reconciliation");
+        let status = command
+            .statuses
+            .binary_search_by_key(&disk_id, |status| status.disk)
+            .ok()
+            .map(|at| &command.statuses[at])
+            .expect("completed sync has a validated disk status");
         if let Some(next) = next_warm {
-            disk.warm.next_sync = next;
+            disk.warm.next_sync = match command.kind {
+                EnSyncKind::Warm => next,
+                EnSyncKind::Cold => disk.warm.next_sync.min(next),
+                EnSyncKind::Disks => unreachable!("disk inventory is not an instance sync"),
+            };
             disk.warm.scn = command.sync_scn;
-            let replay = command
-                .requested
-                .iter()
-                .find(|request| request.disk == disk_id)
-                .and_then(|request| request.cursor.replay_timestamp);
-            disk.warm.start_timestamp =
-                replay.unwrap_or_else(|| warm_sync_replay_start(command.sync_time));
-            disk.warm.replay_timestamp = None;
-            disk.warm.start_extent = ExtentId::FIRST;
+            disk.warm.nonce = status.nonce;
+            disk.warm.start_frame = status.highwater.saturating_add(1);
+            disk.warm.scan_until = None;
+            disk.warm.start_extent =
+                if status.highwater == u64::MAX { ExtentId::NONE } else { ExtentId::FIRST };
         }
         if let Some(next) = next_cold {
             disk.cold.next_sync = next;
             disk.cold.scn = command.sync_scn;
-            disk.cold.start_timestamp = command.sync_time;
-            disk.cold.replay_timestamp = None;
+            disk.cold.start_frame = status.highwater;
+            disk.cold.scan_until = None;
             disk.cold.start_extent = ExtentId::FIRST;
         }
     }
-    let served: HashSet<_> = command.disks.iter().copied().collect();
-    for disk_id in command.cold_sync_required {
-        if let Some(disk) = en.disks.get_mut(disk_id) {
-            if disk.status == EnDiskStatus::Ready {
-                disk.status = EnDiskStatus::Unavailable;
-                disk.warm = inactive_instance_sync_cursor(command.sync_scn);
-                disk.cold = inactive_instance_sync_cursor(command.sync_scn);
-            }
-        }
-    }
-    if let Some((disk_id, timestamp, next_extent)) = command.partial {
-        debug_assert!(!served.contains(&disk_id));
-        let disk = en
-            .disks
-            .get_mut(disk_id)
-            .expect("partial sync disk was validated before reconciliation");
+    if let Some((disk_id, next_frame, highwater, next_extent)) = command.partial {
+        let disk = en.disks.get_mut(disk_id).expect("partial sync disk was validated");
         match command.kind {
             EnSyncKind::Warm => {
+                let status = command
+                    .statuses
+                    .binary_search_by_key(&disk_id, |status| status.disk)
+                    .ok()
+                    .map(|at| &command.statuses[at])
+                    .expect("partial warm sync has a validated disk status");
                 disk.warm.next_sync = command.sync_time;
                 disk.warm.scn = command.sync_scn;
-                disk.warm.start_timestamp = timestamp;
-                let replay = command
-                    .requested
-                    .iter()
-                    .find(|request| request.disk == disk_id)
-                    .and_then(|request| request.cursor.replay_timestamp)
-                    .map_or(timestamp, |previous| previous.min(timestamp));
-                disk.warm.replay_timestamp = Some(replay);
+                disk.warm.nonce = status.nonce;
+                disk.warm.start_frame = next_frame;
+                disk.warm.scan_until = Some(highwater);
                 disk.warm.start_extent = next_extent;
             }
-            EnSyncKind::Cold => disk.cold.start_extent = next_extent,
+            EnSyncKind::Cold => {
+                disk.cold.next_sync = command.sync_time;
+                disk.cold.start_extent = next_extent;
+            }
             EnSyncKind::Disks => unreachable!("disk inventory is not an instance sync"),
+        }
+    }
+    for disk_id in command.cold_sync_required {
+        if let Some(disk) = en.disks.get_mut(disk_id) {
+            match command.kind {
+                EnSyncKind::Warm => {
+                    disk.warm.next_sync = next_warm.expect("warm command has next warm time");
+                    disk.cold.next_sync = command.sync_time;
+                }
+                EnSyncKind::Cold => disk.cold.next_sync = command.sync_time,
+                EnSyncKind::Disks => unreachable!("disk inventory is not an instance sync"),
+            }
         }
     }
     recompute_en_sync_due_times(en);
@@ -4640,17 +4632,6 @@ impl SN {
                 return;
             }
         };
-        let mut disks = disks;
-        if kind == EnSyncKind::Warm {
-            let replay_before = warm_sync_replay_start(sent_at);
-            for disk in &mut disks {
-                disk.cursor.replay_timestamp = Some(
-                    disk.cursor
-                        .replay_timestamp
-                        .map_or(replay_before, |old| old.min(replay_before)),
-                );
-            }
-        }
         let request = en_instance_sync_request(
             self.mine,
             kind,
@@ -4766,6 +4747,7 @@ impl SN {
                 disks: result.completed,
                 cold_sync_required: result.cold_sync_required,
                 requested: result.requested,
+                statuses: result.statuses,
                 partial: result.partial,
                 extents: result.extents,
             },

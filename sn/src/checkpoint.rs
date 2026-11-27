@@ -116,45 +116,68 @@ struct EnRow {
 }
 raft::wire_struct!(EnRow, SnCkEn, {id,disks});
 
+#[derive(Clone, Copy)]
+struct EnCursorRow {
+    next_sync: u64,
+    scn: u64,
+    nonce: [u8; 16],
+    start_frame: u64,
+    scan_until: Option<u64>,
+    start_extent: u32,
+}
+
+impl codec::Wire for EnCursorRow {
+    fn write(&self, writer: &mut common::StructWriter) {
+        writer.number_u64(self.next_sync);
+        writer.number_u64(self.scn);
+        writer.number_u64(u64::from_le_bytes(self.nonce[..8].try_into().unwrap()));
+        writer.number_u64(u64::from_le_bytes(self.nonce[8..].try_into().unwrap()));
+        writer.number_u64(self.start_frame);
+        writer.flag(self.scan_until.is_some());
+        if let Some(frame) = self.scan_until {
+            writer.number_u64(frame);
+        }
+        writer.number_u32(self.start_extent);
+    }
+
+    fn read(reader: &mut common::StructReader<'_>) -> Result<Self> {
+        let next_sync = reader.number_u64()?;
+        let scn = reader.number_u64()?;
+        let nonce_low = reader.number_u64()?.to_le_bytes();
+        let nonce_high = reader.number_u64()?.to_le_bytes();
+        let mut nonce = [0; 16];
+        nonce[..8].copy_from_slice(&nonce_low);
+        nonce[8..].copy_from_slice(&nonce_high);
+        let start_frame = reader.number_u64()?;
+        let scan_until = if reader.flag()? { Some(reader.number_u64()?) } else { None };
+        let start_extent = reader.number_u32()?;
+        if scan_until.is_some_and(|frame| frame < start_frame) {
+            return Err(Error::new("SN checkpoint warm-sync cursor is past its highwater"));
+        }
+        if start_extent == u32::MAX && (start_frame != u64::MAX || scan_until.is_some()) {
+            return Err(Error::new("SN checkpoint warm-sync terminal cursor is invalid"));
+        }
+        Ok(Self { next_sync, scn, nonce, start_frame, scan_until, start_extent })
+    }
+}
+
 struct EnDiskRow {
     id: u64,
     total_bytes: f64,
     used_bytes: f64,
     status: u8,
-    warm_next_sync: u64,
-    warm_scn: u64,
-    warm_start_timestamp: u64,
-    warm_replay_timestamp: Option<u64>,
-    warm_start_extent: u32,
-    cold_next_sync: u64,
-    cold_scn: u64,
-    cold_start_timestamp: u64,
-    cold_replay_timestamp: Option<u64>,
-    cold_start_extent: u32,
+    warm: EnCursorRow,
+    cold: EnCursorRow,
 }
 impl codec::Wire for EnDiskRow {
     fn write(&self, writer: &mut common::StructWriter) {
-        writer.nested(Op::SnCkEnDiskSync, |writer| {
+        writer.nested(Op::SnCkEnDiskFrameSync, |writer| {
             writer.number_u64(self.id);
             writer.number_f64(self.total_bytes);
             writer.number_f64(self.used_bytes);
             writer.number_u8(self.status);
-            writer.number_u64(self.warm_next_sync);
-            writer.number_u64(self.warm_scn);
-            writer.number_u64(self.warm_start_timestamp);
-            writer.flag(self.warm_replay_timestamp.is_some());
-            if let Some(timestamp) = self.warm_replay_timestamp {
-                writer.number_u64(timestamp);
-            }
-            writer.number_u32(self.warm_start_extent);
-            writer.number_u64(self.cold_next_sync);
-            writer.number_u64(self.cold_scn);
-            writer.number_u64(self.cold_start_timestamp);
-            writer.flag(self.cold_replay_timestamp.is_some());
-            if let Some(timestamp) = self.cold_replay_timestamp {
-                writer.number_u64(timestamp);
-            }
-            writer.number_u32(self.cold_start_extent);
+            self.warm.write(writer);
+            self.cold.write(writer);
         });
     }
 
@@ -168,38 +191,82 @@ impl codec::Wire for EnDiskRow {
                     let total = reader.number_u64()? as f64;
                     let used = reader.number_u64()? as f64;
                     let status = reader.number_u8()?;
-                    let cursor = (0, 0, 0, None, 0);
+                    let cursor = EnCursorRow {
+                        next_sync: 0,
+                        scn: 0,
+                        nonce: [0; 16],
+                        start_frame: 0,
+                        scan_until: None,
+                        start_extent: 0,
+                    };
                     (total, used, status, cursor, cursor)
                 }
                 Op::SnCkEnDiskDouble => {
                     let total = reader.number_f64()?;
                     let used = reader.number_f64()?;
                     let status = reader.number_u8()?;
-                    let cursor = (0, 0, 0, None, 0);
+                    let cursor = EnCursorRow {
+                        next_sync: 0,
+                        scn: 0,
+                        nonce: [0; 16],
+                        start_frame: 0,
+                        scan_until: None,
+                        start_extent: 0,
+                    };
                     (total, used, status, cursor, cursor)
                 }
+                // Previous warm cursors used timestamp+SCN positions. They
+                // cannot be translated to journal frames, so request a cold
+                // inventory before trusting a new frame cursor.
                 Op::SnCkEnDiskSync => {
                     let total = reader.number_f64()?;
                     let used = reader.number_f64()?;
                     let status = reader.number_u8()?;
-                    let warm = (
-                        reader.number_u64()?,
-                        reader.number_u64()?,
-                        reader.number_u64()?,
-                        if reader.flag()? { Some(reader.number_u64()?) } else { None },
-                        reader.number_u32()?,
-                    );
-                    let cold = (
-                        reader.number_u64()?,
-                        reader.number_u64()?,
-                        reader.number_u64()?,
-                        if reader.flag()? { Some(reader.number_u64()?) } else { None },
-                        reader.number_u32()?,
-                    );
+                    let _warm_next = reader.number_u64()?;
+                    let warm_scn = reader.number_u64()?;
+                    let _warm_start = reader.number_u64()?;
+                    let _warm_replay =
+                        if reader.flag()? { Some(reader.number_u64()?) } else { None };
+                    let _warm_extent = reader.number_u32()?;
+                    let _cold_next = reader.number_u64()?;
+                    let cold_scn = reader.number_u64()?;
+                    let _cold_start = reader.number_u64()?;
+                    let _cold_replay =
+                        if reader.flag()? { Some(reader.number_u64()?) } else { None };
+                    let _cold_extent = reader.number_u32()?;
+                    let warm = EnCursorRow {
+                        next_sync: u64::MAX,
+                        scn: warm_scn,
+                        nonce: [0; 16],
+                        start_frame: 0,
+                        scan_until: None,
+                        start_extent: 0,
+                    };
+                    let cold = EnCursorRow {
+                        next_sync: 0,
+                        scn: cold_scn,
+                        nonce: [0; 16],
+                        start_frame: 0,
+                        scan_until: None,
+                        start_extent: 0,
+                    };
+                    (total, used, status, warm, cold)
+                }
+                Op::SnCkEnDiskFrameSync => {
+                    let total = reader.number_f64()?;
+                    let used = reader.number_f64()?;
+                    let status = reader.number_u8()?;
+                    let warm = EnCursorRow::read(reader)?;
+                    let cold = EnCursorRow::read(reader)?;
                     (total, used, status, warm, cold)
                 }
                 _ => return Err(Error::new("invalid SN checkpoint EN disk row")),
             };
+            if cold.start_extent == u32::MAX {
+                return Err(Error::new(
+                    "SN checkpoint cold-sync cursor uses the warm terminal marker",
+                ));
+            }
             if !total_bytes.is_finite()
                 || total_bytes < 0.0
                 || !used_bytes.is_finite()
@@ -207,22 +274,7 @@ impl codec::Wire for EnDiskRow {
             {
                 return Err(Error::new("invalid SN checkpoint EN disk space value"));
             }
-            Ok(Self {
-                id,
-                total_bytes,
-                used_bytes,
-                status,
-                warm_next_sync: warm.0,
-                warm_scn: warm.1,
-                warm_start_timestamp: warm.2,
-                warm_replay_timestamp: warm.3,
-                warm_start_extent: warm.4,
-                cold_next_sync: cold.0,
-                cold_scn: cold.1,
-                cold_start_timestamp: cold.2,
-                cold_replay_timestamp: cold.3,
-                cold_start_extent: cold.4,
-            })
+            Ok(Self { id, total_bytes, used_bytes, status, warm, cold })
         })
     }
 }
@@ -614,16 +666,22 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
                 total_bytes: info.total_bytes,
                 used_bytes: info.used_bytes,
                 status: info.status as u8,
-                warm_next_sync: info.warm.next_sync.number(),
-                warm_scn: info.warm.scn.number(),
-                warm_start_timestamp: info.warm.start_timestamp.number(),
-                warm_replay_timestamp: info.warm.replay_timestamp.map(TimeSec::number),
-                warm_start_extent: info.warm.start_extent.get(),
-                cold_next_sync: info.cold.next_sync.number(),
-                cold_scn: info.cold.scn.number(),
-                cold_start_timestamp: info.cold.start_timestamp.number(),
-                cold_replay_timestamp: info.cold.replay_timestamp.map(TimeSec::number),
-                cold_start_extent: info.cold.start_extent.get(),
+                warm: EnCursorRow {
+                    next_sync: info.warm.next_sync.number(),
+                    scn: info.warm.scn.number(),
+                    nonce: info.warm.nonce,
+                    start_frame: info.warm.start_frame,
+                    scan_until: info.warm.scan_until,
+                    start_extent: info.warm.start_extent.get(),
+                },
+                cold: EnCursorRow {
+                    next_sync: info.cold.next_sync.number(),
+                    scn: info.cold.scn.number(),
+                    nonce: info.cold.nonce,
+                    start_frame: info.cold.start_frame,
+                    scan_until: info.cold.scan_until,
+                    start_extent: info.cold.start_extent.get(),
+                },
             })
             .collect();
         let retired_disks = en.disks.retired_ids().map(|id| u64::from(id.get())).collect();
@@ -1296,18 +1354,20 @@ fn read_en_states(
                 used_bytes: disk.used_bytes,
                 status: EnDiskStatus::from_code(disk.status)?,
                 warm: super::EnInstanceSyncCursor {
-                    next_sync: TimeSec::new(disk.warm_next_sync),
-                    scn: Scn::new(disk.warm_scn),
-                    start_timestamp: TimeSec::new(disk.warm_start_timestamp),
-                    replay_timestamp: disk.warm_replay_timestamp.map(TimeSec::new),
-                    start_extent: ExtentId::new(disk.warm_start_extent),
+                    next_sync: TimeSec::new(disk.warm.next_sync),
+                    scn: Scn::new(disk.warm.scn),
+                    nonce: disk.warm.nonce,
+                    start_frame: disk.warm.start_frame,
+                    scan_until: disk.warm.scan_until,
+                    start_extent: ExtentId::new(disk.warm.start_extent),
                 },
                 cold: super::EnInstanceSyncCursor {
-                    next_sync: TimeSec::new(disk.cold_next_sync),
-                    scn: Scn::new(disk.cold_scn),
-                    start_timestamp: TimeSec::new(disk.cold_start_timestamp),
-                    replay_timestamp: disk.cold_replay_timestamp.map(TimeSec::new),
-                    start_extent: ExtentId::new(disk.cold_start_extent),
+                    next_sync: TimeSec::new(disk.cold.next_sync),
+                    scn: Scn::new(disk.cold.scn),
+                    nonce: disk.cold.nonce,
+                    start_frame: disk.cold.start_frame,
+                    scan_until: disk.cold.scan_until,
+                    start_extent: ExtentId::new(disk.cold.start_extent),
                 },
             };
             if en.disks.insert(disk_id, info).is_some() {

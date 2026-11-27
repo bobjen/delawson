@@ -25,7 +25,9 @@ mod journal;
 mod roster;
 
 use common::block::Holds;
-use common::btree::{DiskExtentTree, ExtentTreePool, TimestampExtentKey, TimestampExtentTree};
+use common::btree::{
+    DiskExtentTree, ExtentTreePool, JournalExtentKey, JournalExtentTree, JournalExtentTreePool,
+};
 use common::config::ENConfig;
 use common::crypto;
 use common::deletion::{Delete, Target, bad, read_soft_deleted};
@@ -682,9 +684,10 @@ struct Extents {
     at: HashMap<(SnId, ExtentId), usize>,
     /// Extents on this EN disk grouped by the owning SN for cold sync.
     by_sn: HashMap<SnId, DiskExtentTree>,
-    /// The same extents in warm-sync order, grouped by SN because ExtentIds
-    /// are only unique within an SN.
-    by_sn_time: HashMap<SnId, TimestampExtentTree>,
+    /// Extent states ordered by their latest durable journal frame. Protected
+    /// separately so the journal sync worker can publish a frame while a
+    /// reader is waiting for pending journal tickets under `held`.
+    batch_index: Arc<Mutex<WarmIndex>>,
     /// All per-SN trees on this EN share one node pool across local disks.
     tree_pool: Option<Arc<ExtentTreePool>>,
     /// Journal records already reflected in memory but not yet synced.
@@ -814,6 +817,8 @@ struct JournalEvent {
     /// Keeps instance sync from reporting this mutation until its journal and
     /// stage writes have both completed their syncs.
     pending: PendingJournalTicket,
+    batch_index: Arc<Mutex<WarmIndex>>,
+    batch_extent: (SnId, ExtentId),
 }
 
 #[derive(Default)]
@@ -846,18 +851,67 @@ impl Drop for PendingJournalTicket {
     }
 }
 
-impl Extents {
-    fn new() -> Extents {
-        Self::with_tree_pool(None)
+struct WarmIndex {
+    pool: Option<Arc<JournalExtentTreePool>>,
+    by_sn: HashMap<SnId, JournalExtentTree>,
+    current: HashMap<(SnId, ExtentId), u64>,
+    latest: u64,
+}
+
+impl Default for WarmIndex {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl WarmIndex {
+    fn new(pool: Option<Arc<JournalExtentTreePool>>) -> Self {
+        Self { pool, by_sn: HashMap::new(), current: HashMap::new(), latest: 0 }
     }
 
-    fn with_tree_pool(tree_pool: Option<Arc<ExtentTreePool>>) -> Extents {
+    fn set(&mut self, sn: SnId, extent: ExtentId, frame: u64) {
+        self.latest = self.latest.max(frame);
+        let Some(pool) = self.pool.as_ref() else { return };
+        if let Some(previous) = self.current.remove(&(sn, extent)) {
+            let key = JournalExtentKey::new(previous, extent);
+            let tree = self.by_sn.get_mut(&sn).expect("warm index has a tree for indexed extent");
+            tree.remove(pool, key).expect("remove old EN warm-sync journal key");
+            if tree.is_empty() {
+                self.by_sn.remove(&sn);
+            }
+        }
+        let key = JournalExtentKey::new(frame, extent);
+        let inserted = self
+            .by_sn
+            .entry(sn)
+            .or_default()
+            .insert(pool, key)
+            .expect("insert EN warm-sync journal key");
+        assert!(inserted, "EN warm-sync journal key already exists");
+        self.current.insert((sn, extent), frame);
+    }
+
+    fn set_checkpoint_frame(&mut self, frame: u64) {
+        self.latest = self.latest.max(frame);
+    }
+}
+
+impl Extents {
+    fn new() -> Extents {
+        Self::with_tree_pools(None, None)
+    }
+
+    fn with_tree_pools(
+        tree_pool: Option<Arc<ExtentTreePool>>,
+        journal_tree_pool: Option<Arc<JournalExtentTreePool>>,
+    ) -> Extents {
+        let batch_index = Arc::new(Mutex::new(WarmIndex::new(journal_tree_pool)));
         Extents {
             extras: common::deletion::Extras::default(),
             extents: Vec::new(),
             at: HashMap::new(),
             by_sn: HashMap::new(),
-            by_sn_time: HashMap::new(),
+            batch_index,
             tree_pool,
             pending_journal: Arc::new(PendingJournal::default()),
             appends: Vec::new(),
@@ -880,35 +934,8 @@ impl Extents {
         Ok(())
     }
 
-    fn timestamp_key(updated: TimeSec, id: ExtentId) -> Result<TimestampExtentKey> {
-        let second = u32::try_from(updated.number())
-            .map_err(|_| Error::new("warm-sync timestamp exceeds 32 bits"))?;
-        Ok(TimestampExtentKey::new(second, id))
-    }
-
-    fn index_timestamp_extent(
-        &mut self,
-        sn: SnId,
-        id: ExtentId,
-        updated: TimeSec,
-        present: bool,
-    ) -> Result<()> {
-        let Some(pool) = self.tree_pool.as_ref() else { return Ok(()) };
-        let key = Self::timestamp_key(updated, id)?;
-        if present {
-            self.by_sn_time.entry(sn).or_default().insert(pool, key)?;
-        } else if let Some(tree) = self.by_sn_time.get_mut(&sn) {
-            tree.remove(pool, key)?;
-            if tree.is_empty() {
-                self.by_sn_time.remove(&sn);
-            }
-        }
-        Ok(())
-    }
-
-    /// Update an extent's timestamp index only when its second changes. This
-    /// bounds each extent to one B-tree remove+insert per second even if it
-    /// receives many appends in that second.
+    /// Keep the state timestamp monotonic; warm-sync order comes from journal
+    /// frames, so timestamp changes do not require another index update.
     fn touch_extent(&mut self, place: usize, timestamp: TimeSec) -> Result<()> {
         let extent = self
             .extents
@@ -919,14 +946,7 @@ impl Extents {
         if updated == old {
             return Ok(());
         }
-        let (sn, id, present) = (extent.sn_id, extent.id, !extent.deletion.retired());
-        if present {
-            self.index_timestamp_extent(sn, id, old, false)?;
-        }
         self.extents[place].updated = updated;
-        if present {
-            self.index_timestamp_extent(sn, id, updated, true)?;
-        }
         Ok(())
     }
 
@@ -1100,7 +1120,14 @@ impl Extents {
         metadata.extend_from_slice(&append_metadata);
         stage_metadata.extend_from_slice(&append_metadata);
         let pending = self.pending_journal.begin();
-        Ok(JournalEvent { metadata, stage_metadata, stage, pending })
+        Ok(JournalEvent {
+            metadata,
+            stage_metadata,
+            stage,
+            pending,
+            batch_index: Arc::clone(&self.batch_index),
+            batch_extent: (extent.sn_id, extent.id),
+        })
     }
 
     fn journal_state(&self, sn: SnId, id: ExtentId, include_marks: bool) -> Result<JournalEvent> {
@@ -1126,7 +1153,14 @@ impl Extents {
             put_marks(&mut metadata, self.marks.get(&key).copied().unwrap_or_default());
         }
         let pending = self.pending_journal.begin();
-        Ok(JournalEvent { metadata, stage_metadata: Vec::new(), stage: Vec::new(), pending })
+        Ok(JournalEvent {
+            metadata,
+            stage_metadata: Vec::new(),
+            stage: Vec::new(),
+            pending,
+            batch_index: Arc::clone(&self.batch_index),
+            batch_extent: (extent.sn_id, extent.id),
+        })
     }
 
     fn apply_state(&mut self, state: ExtentState) -> Result<usize> {
@@ -1175,21 +1209,10 @@ impl Extents {
             self.extras.remove(&key);
         }
         let is_present = !state.deletion.retired();
-        if was_present && (!is_present || previous_updated != Some(updated)) {
-            self.index_timestamp_extent(
-                state.sn,
-                state.id,
-                previous_updated.expect("present extent has prior timestamp"),
-                false,
-            )?;
-        }
         if !was_present && is_present {
             self.index_extent(state.sn, state.id, true)?;
         } else if was_present && !is_present {
             self.index_extent(state.sn, state.id, false)?;
-        }
-        if is_present && previous_updated != Some(updated) {
-            self.index_timestamp_extent(state.sn, state.id, updated, true)?;
         }
         self.marks.entry(key).or_default();
         Ok(place)
@@ -1331,6 +1354,7 @@ impl Extents {
         if record.op == Op::EnJDelete && state.deletion.retired() {
             self.remove_appends(|append| append.extent == place);
         }
+        self.batch_index.lock().expect("EN warm-sync index").set(state.sn, state.id, record.frame);
         Ok(())
     }
 
@@ -1390,6 +1414,7 @@ impl Extents {
             return Err(Error::new("journal appends to a retired EN extent"));
         }
         self.apply_journal_marks(state.sn, state.id, state.created, marks)?;
+        self.batch_index.lock().expect("EN warm-sync index").set(state.sn, state.id, record.frame);
         self.remove_appends(|a| {
             a.extent == place && a.logical == logical && a.first_record == first_record
         });
@@ -1494,8 +1519,6 @@ impl Extents {
             if self.extents[place].deletion.retired() {
                 self.remove_appends(|append| append.extent == place);
                 self.index_extent(sn, id, false)?;
-                let updated = self.extents[place].updated;
-                self.index_timestamp_extent(sn, id, updated, false)?;
             }
         }
         Ok(())
@@ -1529,7 +1552,7 @@ impl Extents {
         });
         let place = self.extents.len() - 1;
         self.index_extent(sn, id, true)?;
-        self.index_timestamp_extent(sn, id, created, true)?;
+        self.batch_index.lock().expect("EN warm-sync index").set(sn, id, 0);
         self.at.insert((sn, id), place);
         Ok(place)
     }
@@ -2109,6 +2132,7 @@ struct Disk {
     bytes: AtomicU64,
     sealed: AtomicU64,
     checksummed: AtomicU64,
+    cold_sync_required: AtomicBool,
     space: Arc<journal::DiskSpace>,
     daily_cache: Arc<DailyKeyCache>,
     extent_cache: Arc<ExtentKeyCache>,
@@ -2119,16 +2143,18 @@ impl Disk {
     fn new(
         daily_cache: Arc<DailyKeyCache>,
         tree_pool: Arc<ExtentTreePool>,
+        journal_tree_pool: Arc<JournalExtentTreePool>,
         disk_capacity_bytes: u64,
     ) -> Disk {
         Disk {
-            held: Mutex::new(Extents::with_tree_pool(Some(tree_pool))),
+            held: Mutex::new(Extents::with_tree_pools(Some(tree_pool), Some(journal_tree_pool))),
             storage: RwLock::new(None),
             waiting: Mutex::new(HashMap::new()),
             appends: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             sealed: AtomicU64::new(0),
             checksummed: AtomicU64::new(0),
+            cold_sync_required: AtomicBool::new(false),
             space: journal::DiskSpace::new(disk_capacity_bytes),
             daily_cache,
             extent_cache: Arc::new(ExtentKeyCache::new()),
@@ -2159,6 +2185,7 @@ impl Disk {
             checkpoint_count,
             journal_recovery_mark,
         )?;
+        self.cold_sync_required.store(storage.fresh_history(), Ordering::Release);
         {
             let mut held = self.held.lock().expect("extents");
             held.stage = Some(Arc::clone(&storage));
@@ -2167,8 +2194,20 @@ impl Disk {
                     common::scn::merge(scn)?;
                 }
                 let tree_pool = held.tree_pool.as_ref().map(Arc::clone);
-                *held =
-                    checkpoint::decode(&checkpoint.data, Some(Arc::clone(&storage)), tree_pool)?;
+                let journal_tree_pool = held
+                    .batch_index
+                    .lock()
+                    .expect("EN warm-sync index")
+                    .pool
+                    .as_ref()
+                    .map(Arc::clone);
+                *held = checkpoint::decode(
+                    &checkpoint.data,
+                    checkpoint.frame,
+                    Some(Arc::clone(&storage)),
+                    tree_pool,
+                    journal_tree_pool,
+                )?;
             }
             for record in records {
                 match record.op {
@@ -2272,8 +2311,19 @@ impl Disk {
             done(Err(Error::new("missing EN journal event")));
             return;
         };
-        let JournalEvent { metadata, stage_metadata, stage, pending } = event;
-        let done = move |result| {
+        let JournalEvent {
+            metadata,
+            stage_metadata,
+            stage,
+            pending,
+            batch_index,
+            batch_extent: (sn, extent),
+        } = event;
+        let done = move |result: Result<(Option<journal::StageRef>, u64)>| {
+            let result = result.map(|(stage_ref, cursor)| {
+                batch_index.lock().expect("EN warm-sync index").set(sn, extent, cursor);
+                stage_ref
+            });
             drop(pending);
             done(result);
         };
@@ -3082,12 +3132,18 @@ struct EN {
     config: ENConfig,
     disks: RwLock<Vec<Option<Arc<Disk>>>>,
     extent_tree_pool: Arc<ExtentTreePool>,
+    journal_extent_tree_pool: Arc<JournalExtentTreePool>,
     _daily_cache: Arc<DailyKeyCache>,
     accepting: AtomicBool,
     startup_stop: AtomicBool,
     startup_status: Mutex<String>,
     startup_error: Mutex<Option<String>>,
     startup_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn write_nonce(writer: &mut StructWriter, nonce: [u8; 16]) {
+    writer.number_u64(u64::from_le_bytes(nonce[..8].try_into().unwrap()));
+    writer.number_u64(u64::from_le_bytes(nonce[8..].try_into().unwrap()));
 }
 
 impl EN {
@@ -3098,6 +3154,12 @@ impl EN {
         // enough nodes for the full ExtentId space at the tree's load factor.
         let extent_tree_pool =
             Arc::new(ExtentTreePool::new(1 << 29).expect("reserve EN extent-index virtual array"));
+        // The composite frame+extent key is 96 bits. A 256-byte node gives
+        // this index a practical leaf and branch fanout without widening the
+        // 128-byte nodes used by the existing ExtentId trees.
+        let journal_extent_tree_pool = Arc::new(
+            JournalExtentTreePool::new(1 << 29).expect("reserve EN journal-index virtual array"),
+        );
         #[cfg(not(test))]
         let disks: Vec<Option<Arc<Disk>>> = Vec::new();
         #[cfg(test)]
@@ -3106,6 +3168,7 @@ impl EN {
                 Some(Arc::new(Disk::new(
                     Arc::clone(&daily_cache),
                     Arc::clone(&extent_tree_pool),
+                    Arc::clone(&journal_extent_tree_pool),
                     u64::from(id + 1) * 1024 * 1024 * 1024,
                 )))
             })
@@ -3114,6 +3177,7 @@ impl EN {
             config,
             disks: RwLock::new(disks),
             extent_tree_pool,
+            journal_extent_tree_pool,
             _daily_cache: daily_cache,
             accepting: AtomicBool::new(false),
             startup_stop: AtomicBool::new(false),
@@ -3167,6 +3231,7 @@ impl EN {
             disks[at] = Some(Arc::new(Disk::new(
                 Arc::clone(&self._daily_cache),
                 Arc::clone(&self.extent_tree_pool),
+                Arc::clone(&self.journal_extent_tree_pool),
                 configured.capacity_bytes,
             )));
         }
@@ -3412,19 +3477,30 @@ impl EN {
             return reply
                 .send(Resp::error(Status::BadRequest, "instance sync disk count exceeds request"));
         }
-        let mut requested: Vec<Option<(TimeSec, Scn, ExtentId)>> = Vec::new();
+        let mut requested: Vec<Option<([u8; 16], u64, Option<u64>, ExtentId)>> = Vec::new();
         for _ in 0..count {
             let parsed = payload.nested(Op::EnInstanceSyncDisk, "an instance-sync disk", |row| {
                 let disk = row.disk_id()?;
-                let timestamp = row.time_sec()?;
-                let scn = row.scn()?;
+                let nonce = {
+                    let low = row.number_u64()?.to_le_bytes();
+                    let high = row.number_u64()?.to_le_bytes();
+                    let mut nonce = [0; 16];
+                    nonce[..8].copy_from_slice(&low);
+                    nonce[8..].copy_from_slice(&high);
+                    nonce
+                };
+                let start_frame = row.number_u64()?;
+                let scan_until = if row.flag()? { Some(row.number_u64()?) } else { None };
                 let start = row.extent_id()?;
-                if start.is_none() {
+                if (start.is_none()
+                    && (kind == 2 || start_frame != u64::MAX || scan_until.is_some()))
+                    || scan_until.is_some_and(|frame| frame < start_frame)
+                {
                     return Err(Error::new("instance-sync cursor has no starting extent"));
                 }
-                Ok((disk, timestamp, scn, start))
+                Ok((disk, nonce, start_frame, scan_until, start))
             });
-            let (disk, timestamp, scn, start) = match parsed {
+            let (disk, nonce, start_frame, scan_until, start) = match parsed {
                 Ok(row) => row,
                 Err(error) => return reply.send(bad(error)),
             };
@@ -3436,7 +3512,7 @@ impl EN {
             if requested.len() <= at {
                 requested.resize_with(at + 1, || None);
             }
-            if requested[at].replace((timestamp, scn, start)).is_some() {
+            if requested[at].replace((nonce, start_frame, scan_until, start)).is_some() {
                 return reply.send(Resp::error(Status::BadRequest, "instance sync repeats a disk"));
             }
         }
@@ -3465,39 +3541,43 @@ impl EN {
                 .collect()
         };
         let mut replies = Vec::new();
-        if kind == 2 {
-            let maximum = (max_instances as usize).clamp(1, 10_000);
-            let mut emitted = 0usize;
-            'disks: for id in all.iter().copied() {
-                let at = id.get() as usize;
-                let start = requested
-                    .get(at)
-                    .copied()
-                    .flatten()
-                    .map_or(ExtentId::FIRST, |(_, _, start)| start);
-                let disk = disks.get(at).and_then(Option::as_ref);
-                let held = disk.and_then(|disk| {
-                    let storage = disk.storage.read().expect("disk storage").clone()?;
-                    disk.lock_journaled(&storage)
-                });
-                let Some(held) = held else {
-                    if disk.is_none() {
-                        loge!("EN instance sync cannot find requested disk", "sn {sn}, disk {id}");
-                    }
-                    let mut row = StructWriter::new();
-                    row.disk_id(id);
-                    row.flag(false);
-                    row.extent_id(start);
-                    row.flag(true);
-                    row.time_sec(sync_time);
-                    row.scn(sync_scn);
-                    replies.push(row.finish(Op::EnInstanceSyncDiskDone));
-                    break 'disks;
-                };
+        let maximum = (max_instances as usize).clamp(1, 10_000);
+        let mut emitted = 0usize;
+        'disks: for id in all {
+            let at = id.get() as usize;
+            let requested_cursor =
+                requested.get(at).copied().flatten().unwrap_or(([0; 16], 0, None, ExtentId::FIRST));
+            let (requested_nonce, start_frame, scan_until, start_extent) = requested_cursor;
+            let disk = disks.get(at).and_then(Option::as_ref);
+            let storage = disk.and_then(|disk| disk.storage.read().expect("disk storage").clone());
+            let held =
+                disk.zip(storage.as_ref()).and_then(|(disk, storage)| disk.lock_journaled(storage));
+            let Some(held) = held else {
+                if disk.is_none() || storage.is_none() {
+                    loge!("EN instance sync cannot find requested disk", "sn {sn}, disk {id}");
+                }
+                let mut row = StructWriter::new();
+                row.disk_id(id);
+                row.flag(false);
+                row.flag(false);
+                row.flag(true);
+                row.number_u64(0);
+                row.number_u64(0);
+                row.number_u64(0);
+                row.time_sec(sync_time);
+                row.scn(sync_scn);
+                replies.push(row.finish(Op::EnInstanceSyncDiskDone));
+                continue;
+            };
+            let storage = storage.as_ref().expect("held disk has journal storage");
+            let nonce = storage.history_nonce();
+            let index = held.batch_index.lock().expect("EN warm-sync index");
+            let highwater = index.latest;
 
+            if kind == 2 {
                 let mut ids = Vec::new();
                 if let (Some(tree), Some(pool)) = (held.by_sn.get(&sn), held.tree_pool.as_ref()) {
-                    tree.for_each_range(pool, start, ExtentId::new(u32::MAX - 1), |extent| {
+                    tree.for_each_range(pool, start_extent, ExtentId::MAX, |extent| {
                         ids.push(extent);
                         ids.len() <= maximum.saturating_sub(emitted)
                     });
@@ -3513,8 +3593,15 @@ impl EN {
                         ));
                     };
                     let extent = &held.extents[place];
+                    let Some(&frame) = index.current.get(&(sn, extent_id)) else {
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            format!("EN warm-sync frame index is missing {sn}/{extent_id}"),
+                        ));
+                    };
                     let mut row = StructWriter::new();
                     row.disk_id(id);
+                    row.number_u64(frame);
                     row.time_sec(extent.updated);
                     row.extent_id(extent.id);
                     row.time_sec(extent.created);
@@ -3530,78 +3617,82 @@ impl EN {
                 let mut row = StructWriter::new();
                 row.disk_id(id);
                 row.flag(complete);
-                if !complete {
-                    let next = ids[served];
-                    row.extent_id(next);
+                row.flag(!complete);
+                if complete {
+                    row.number_u64(u64::MAX);
+                    row.number_u64(highwater);
+                    row.extent_id(ExtentId::NONE);
+                } else {
+                    row.number_u64(0);
+                    row.number_u64(highwater);
+                    row.extent_id(ids[served]);
                 }
                 row.flag(false);
+                write_nonce(&mut row, nonce);
+                row.number_u64(highwater);
                 row.time_sec(sync_time);
                 row.scn(sync_scn);
                 replies.push(row.finish(Op::EnInstanceSyncDiskDone));
+                if complete && let Some(disk) = disk {
+                    disk.cold_sync_required.store(false, Ordering::Release);
+                }
                 if !complete {
                     break 'disks;
                 }
-                drop(held);
-            }
-        } else {
-            let maximum = (max_instances as usize).clamp(1, 10_000);
-            let mut emitted = 0usize;
-            'disks: for id in all {
-                let at = id.get() as usize;
-                let requested_cursor = requested.get(at).copied().flatten();
-                let disk = disks.get(at).and_then(Option::as_ref);
-                let held = disk.and_then(|disk| {
-                    let storage = disk.storage.read().expect("disk storage").clone()?;
-                    disk.lock_journaled(&storage)
-                });
-                let Some(held) = held else {
-                    if disk.is_none() {
-                        loge!("EN instance sync cannot find requested disk", "sn {sn}, disk {id}");
-                    }
+            } else {
+                if requested_nonce != nonce
+                    || disk.is_some_and(|disk| disk.cold_sync_required.load(Ordering::Acquire))
+                {
                     let mut row = StructWriter::new();
                     row.disk_id(id);
                     row.flag(false);
+                    row.flag(false);
+                    row.flag(true);
+                    write_nonce(&mut row, nonce);
+                    row.number_u64(highwater);
                     row.time_sec(sync_time);
                     row.scn(sync_scn);
-                    row.flag(true);
-                    replies.push(row.finish(Op::EnInstanceSyncReply));
-                    continue 'disks;
-                };
-
-                let start = requested_cursor
-                    .map(|(timestamp, _, extent)| (timestamp, extent))
-                    .unwrap_or((TimeSec::EPOCH, ExtentId::FIRST));
-                let start_key = match Extents::timestamp_key(start.0, start.1) {
-                    Ok(key) => key,
-                    Err(error) => return reply.send(bad(error)),
-                };
-                let end_key = match Extents::timestamp_key(sync_time, ExtentId::MAX) {
-                    Ok(key) => key,
-                    Err(error) => return reply.send(bad(error)),
-                };
+                    replies.push(row.finish(Op::EnInstanceSyncDiskDone));
+                    continue;
+                }
+                let target_frame = scan_until.unwrap_or(highwater);
+                if target_frame > highwater {
+                    return reply.send(Resp::error(
+                        Status::BadRequest,
+                        "warm-sync target frame is beyond the EN journal highwater",
+                    ));
+                }
+                if start_extent.is_none() && highwater != u64::MAX {
+                    return reply.send(Resp::error(
+                        Status::BadRequest,
+                        "warm-sync terminal cursor is inconsistent with the journal highwater",
+                    ));
+                }
                 let remaining = maximum.saturating_sub(emitted);
                 let mut rows = Vec::with_capacity(remaining.saturating_add(1));
                 let mut inconsistent = None;
-                if let (Some(tree), Some(pool)) =
-                    (held.by_sn_time.get(&sn), held.tree_pool.as_ref())
-                {
-                    tree.for_each_range(pool, start_key, end_key, |key| {
-                        let Some(&place) = held.at.get(&(sn, key.extent())) else {
-                            inconsistent = Some(key.extent());
-                            return false;
-                        };
-                        if held.extents[place].updated != TimeSec::new(u64::from(key.timestamp())) {
-                            inconsistent = Some(key.extent());
-                            return false;
-                        }
-                        rows.push((key, &held.extents[place]));
-                        rows.len() <= remaining
-                    });
+                if !start_extent.is_none() && start_frame <= target_frame {
+                    let start_key = JournalExtentKey::new(start_frame, start_extent);
+                    let end_key = JournalExtentKey::new(target_frame, ExtentId::MAX);
+                    if let (Some(tree), Some(pool)) = (index.by_sn.get(&sn), index.pool.as_ref()) {
+                        tree.for_each_range(pool, start_key, end_key, |key| {
+                            let Some(&place) = held.at.get(&(sn, key.extent())) else {
+                                inconsistent = Some(key.extent());
+                                return false;
+                            };
+                            if index.current.get(&(sn, key.extent())) != Some(&key.frame()) {
+                                inconsistent = Some(key.extent());
+                                return false;
+                            }
+                            rows.push((key, &held.extents[place]));
+                            rows.len() <= remaining
+                        });
+                    }
                 }
                 if let Some(extent) = inconsistent {
                     return reply.send(Resp::error(
                         Status::Internal,
-                        format!("EN warm-sync timestamp index is inconsistent for {sn}/{extent}"),
+                        format!("EN warm-sync frame index is inconsistent for {sn}/{extent}"),
                     ));
                 }
                 let complete = rows.len() <= remaining;
@@ -3609,7 +3700,8 @@ impl EN {
                 for (key, extent) in rows.iter().take(served).copied() {
                     let mut row = StructWriter::new();
                     row.disk_id(id);
-                    row.time_sec(TimeSec::new(u64::from(key.timestamp())));
+                    row.number_u64(key.frame());
+                    row.time_sec(extent.updated);
                     row.extent_id(extent.id);
                     row.time_sec(extent.created);
                     row.number_u8(extent.deletion.bits());
@@ -3624,12 +3716,20 @@ impl EN {
                 let mut row = StructWriter::new();
                 row.disk_id(id);
                 row.flag(complete);
-                if !complete {
+                row.flag(!complete);
+                if complete {
+                    row.number_u64(u64::MAX);
+                    row.number_u64(target_frame);
+                    row.extent_id(ExtentId::NONE);
+                } else {
                     let next = rows[served].0;
-                    row.time_sec(TimeSec::new(u64::from(next.timestamp())));
+                    row.number_u64(next.frame());
+                    row.number_u64(target_frame);
                     row.extent_id(next.extent());
                 }
                 row.flag(false);
+                write_nonce(&mut row, nonce);
+                row.number_u64(target_frame);
                 row.time_sec(sync_time);
                 row.scn(sync_scn);
                 replies.push(row.finish(Op::EnInstanceSyncDiskDone));
@@ -3637,6 +3737,7 @@ impl EN {
                     break 'disks;
                 }
             }
+            drop(index);
         }
         reply.send(Resp::from_args(Status::Ok, replies).to(request));
     }

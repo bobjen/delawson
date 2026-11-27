@@ -5,15 +5,17 @@ const VERSION: u16 = 2;
 
 pub(super) fn decode(
     data: &[u8],
+    frame: u64,
     stage: Option<Arc<journal::DiskFiles>>,
     tree_pool: Option<Arc<common::btree::ExtentTreePool>>,
+    journal_tree_pool: Option<Arc<common::btree::JournalExtentTreePool>>,
 ) -> Result<Extents> {
     let mut input = ReadCheckpoint { bytes: data, at: 0 };
     if input.u16()? != VERSION {
         return Err(Error::new("unsupported EN checkpoint state version"));
     }
     let extent_count = input.count("EN checkpoint extents")?;
-    let mut extents = Extents::with_tree_pool(tree_pool);
+    let mut extents = Extents::with_tree_pools(tree_pool, journal_tree_pool);
     extents.stage = stage;
     let mut marks = Vec::with_capacity(extent_count);
     for _ in 0..extent_count {
@@ -96,7 +98,9 @@ pub(super) fn decode(
     for extent in &extents.extents {
         let key = (extent.sn_id, extent.id, extent.created);
         extents.marks.entry(key).or_default();
+        extents.batch_index.lock().expect("EN warm-sync index").set(extent.sn_id, extent.id, frame);
     }
+    extents.batch_index.lock().expect("EN warm-sync index").set_checkpoint_frame(frame);
     Ok(extents)
 }
 
@@ -194,7 +198,7 @@ pub(super) fn write_next(storage: &Arc<journal::DiskFiles>) -> Result<()> {
     let previous = storage.latest_checkpoint();
     let mut max_scn = previous.as_ref().and_then(|checkpoint| checkpoint.max_scn);
     let mut state = if let Some(previous) = previous {
-        decode(&previous.data, Some(Arc::clone(storage)), None)?
+        decode(&previous.data, previous.frame, Some(Arc::clone(storage)), None, None)?
     } else {
         let mut empty = Extents::new();
         empty.stage = Some(Arc::clone(storage));

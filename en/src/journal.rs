@@ -11,7 +11,7 @@ use common::time::TimeSec;
 use common::{Error, Op, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,9 +19,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const JOURNAL_MAGIC: &[u8; 8] = b"DLAWENJ1";
-const STAGE_MAGIC: &[u8; 8] = b"DLAWENS1";
-const HEADER_LEN: usize = 40;
+const JOURNAL_MAGIC: &[u8; 8] = b"DLAWENJ2";
+const STAGE_MAGIC: &[u8; 8] = b"DLAWENS2";
+const HEADER_LEN: usize = 56;
 const HEADER: u64 = HEADER_LEN as u64;
 pub(crate) const STAGE_PREFIX: usize = 20;
 pub(crate) const STAGE_TAG: usize = 16;
@@ -183,10 +183,18 @@ pub(crate) struct Record {
     pub stage: StageRef,
     pub stage_tag: [u8; 16],
     pub metadata: Vec<u8>,
+    /// Durable journal frame number; shared by all records in the batch.
+    pub frame: u64,
     pub written: bool,
     pub file: u32,
     /// End offset of the containing journal frame.
     pub end: u64,
+}
+
+impl Record {
+    pub fn cursor(&self) -> JournalCursor {
+        JournalCursor { file: self.file, end: self.end }
+    }
 }
 
 /// Advisory per-extent marks carried by a later append or seal record.
@@ -199,9 +207,9 @@ pub(crate) struct RecoveryMark {
     pub stage_metadata: Option<Vec<u8>>,
 }
 
-type Done = Box<dyn FnOnce(Result<Option<StageRef>>) + Send + 'static>;
+type Done = Box<dyn FnOnce(Result<(Option<StageRef>, u64)>) + Send + 'static>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct JournalCursor {
     pub file: u32,
     pub end: u64,
@@ -211,6 +219,7 @@ pub(crate) struct JournalCursor {
 pub(crate) struct Checkpoint {
     pub generation: u64,
     pub cursor: JournalCursor,
+    pub frame: u64,
     pub max_scn: Option<Scn>,
     pub data: Arc<[u8]>,
     pub size: u64,
@@ -231,6 +240,7 @@ impl From<&Checkpoint> for CheckpointMeta {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CheckpointBoundary {
     pub cursor: JournalCursor,
+    pub frame: u64,
     bytes_since_previous: u64,
 }
 
@@ -246,6 +256,7 @@ struct Request {
     stage_metadata: Vec<u8>,
     stage: Vec<u8>,
     stage_ref: Option<StageRef>,
+    journal_frame: Option<u64>,
     done: Done,
 }
 
@@ -280,6 +291,9 @@ struct FileSet {
     magic: &'static [u8; 8],
     /// Stage IDs are referenced by journal records; journal IDs come from names.
     id_header: bool,
+    /// Stable identity for this disk's journal history, shared by every
+    /// segment and retained in the segment headers across process restarts.
+    history_nonce: [u8; 16],
     en: u64,
     disk: u16,
     files: Arc<RwLock<BTreeMap<u32, Arc<File>>>>,
@@ -315,8 +329,11 @@ impl StageFiles {
             };
             let raw = number.parse::<u16>().map_err(|_| Error::new("invalid EN stage id"))?;
             let id = StageId::new(raw)?;
-            let (file, stage_time) =
+            let (file, stage_time, nonce) =
                 open_file(&item.path(), STAGE_MAGIC, en, disk, u32::from(raw), true)?;
+            if nonce != [0; 16] {
+                return Err(Error::new("EN stage file has a journal history nonce"));
+            }
             let len = file.metadata()?.len();
             if len > FILE_LIMIT {
                 return Err(Error::new(format!(
@@ -351,6 +368,7 @@ impl StageFiles {
                 u32::from(id.get()),
                 true,
                 stage_time,
+                [0; 16],
             )?;
             files[id.index()?] = Some(StageFile { file: Arc::new(file), created: stage_time });
             current = Some(id);
@@ -439,6 +457,7 @@ impl StageFiles {
             u32::from(id.get()),
             true,
             stage_time,
+            [0; 16],
         )?;
         self.files.write().expect("stage files")[id.index()?] =
             Some(StageFile { file: Arc::new(file), created: stage_time });
@@ -502,14 +521,30 @@ impl FileSet {
 
         let mut files = BTreeMap::new();
         let mut created = false;
+        let mut history_nonce = if id_header { [0; 16] } else { fresh_history_nonce()? };
         if names.is_empty() {
-            let (file, new) =
-                create_file(dir, stem, suffix, magic, en, disk, 0, id_header, TimeSec::now())?;
+            let (file, new) = create_file(
+                dir,
+                stem,
+                suffix,
+                magic,
+                en,
+                disk,
+                0,
+                id_header,
+                TimeSec::now(),
+                history_nonce,
+            )?;
             files.insert(0, Arc::new(file));
             created = new;
         } else {
-            for (id, path) in &names {
-                let (file, _) = open_file(path, magic, en, disk, *id, id_header)?;
+            for (index, (id, path)) in names.iter().enumerate() {
+                let (file, _, nonce) = open_file(path, magic, en, disk, *id, id_header)?;
+                if index == 0 {
+                    history_nonce = nonce;
+                } else if nonce != history_nonce {
+                    return Err(Error::new("EN journal segments have different history nonces"));
+                }
                 if file.metadata()?.len() > FILE_LIMIT {
                     return Err(Error::new(format!("EN {} file exceeds 4 GiB", path.display())));
                 }
@@ -527,6 +562,7 @@ impl FileSet {
                 en,
                 disk,
                 files: Arc::new(RwLock::new(files)),
+                history_nonce,
                 current_len,
                 max_len,
             },
@@ -557,6 +593,7 @@ impl FileSet {
                 id,
                 self.id_header,
                 TimeSec::now(),
+                self.history_nonce,
             )?;
             self.current_len = HEADER;
             self.files.write().expect("files").insert(id, Arc::new(file));
@@ -588,6 +625,7 @@ impl FileSet {
             id,
             self.id_header,
             TimeSec::now(),
+            self.history_nonce,
         )?;
         self.files.write().expect("files").insert(id, Arc::new(file));
         self.current_len = HEADER;
@@ -616,6 +654,7 @@ impl FileSet {
             next,
             self.id_header,
             TimeSec::now(),
+            self.history_nonce,
         )?;
         self.files.write().expect("files").insert(next, Arc::new(file));
         self.current_len = HEADER;
@@ -655,14 +694,14 @@ fn checkpoint_path(dir: &Path, generation: u64) -> PathBuf {
 fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
     let bytes = fs::read(path)?;
     const PREFIX: usize = 12;
-    if bytes.len() < PREFIX + 2 + 39 + CHECKPOINT_FIXED as usize || &bytes[..8] != CHECKPOINT_MAGIC
+    if bytes.len() < PREFIX + 2 + 47 + CHECKPOINT_FIXED as usize || &bytes[..8] != CHECKPOINT_MAGIC
     {
         return Err(Error::new("truncated EN checkpoint"));
     }
     let op = |at: usize| -> Result<Op> {
         Op::from_code(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()))
     };
-    if op(8)? != Op::EnCkHeader || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) != 1 {
+    if op(8)? != Op::EnCkHeader || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) != 2 {
         return Err(Error::new("unsupported EN checkpoint header"));
     }
     let end_at = bytes.len() - CHECKPOINT_FIXED as usize;
@@ -675,7 +714,7 @@ fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
     let footer_len =
         usize::try_from(u64::from_le_bytes(bytes[end_at + 10..end_at + 18].try_into().unwrap()))
             .map_err(|_| Error::new("EN checkpoint footer is too large"))?;
-    if op(end_at + 18)? != Op::EnCkFooter || footer_len != 39 || footer_len > end_at {
+    if op(end_at + 18)? != Op::EnCkFooter || footer_len != 47 || footer_len > end_at {
         return Err(Error::new("invalid EN checkpoint footer length"));
     }
     let footer_at = end_at - footer_len;
@@ -683,27 +722,29 @@ fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
         return Err(Error::new("wrong EN checkpoint variable footer"));
     }
     let generation = u64::from_le_bytes(bytes[footer_at + 2..footer_at + 10].try_into().unwrap());
+    let frame = u64::from_le_bytes(bytes[footer_at + 10..footer_at + 18].try_into().unwrap());
     let cursor = JournalCursor {
-        file: u32::from_le_bytes(bytes[footer_at + 10..footer_at + 14].try_into().unwrap()),
-        end: u64::from_le_bytes(bytes[footer_at + 14..footer_at + 22].try_into().unwrap()),
+        file: u32::from_le_bytes(bytes[footer_at + 18..footer_at + 22].try_into().unwrap()),
+        end: u64::from_le_bytes(bytes[footer_at + 22..footer_at + 30].try_into().unwrap()),
     };
     if cursor.end < HEADER || cursor.end > FILE_LIMIT {
         return Err(Error::new("invalid EN checkpoint journal position"));
     }
-    let max_scn = match bytes[footer_at + 22] {
+    let max_scn = match bytes[footer_at + 30] {
         0 => None,
         1 => Some(Scn::new(u64::from_le_bytes(
-            bytes[footer_at + 23..footer_at + 31].try_into().unwrap(),
+            bytes[footer_at + 31..footer_at + 39].try_into().unwrap(),
         ))),
         _ => return Err(Error::new("invalid EN checkpoint SCN flag")),
     };
-    let checksum = u64::from_le_bytes(bytes[footer_at + 31..footer_at + 39].try_into().unwrap());
-    if op(PREFIX)? != Op::EnCkState || common::crc::of(&bytes[..footer_at + 31]) != checksum {
+    let checksum = u64::from_le_bytes(bytes[footer_at + 39..footer_at + 47].try_into().unwrap());
+    if op(PREFIX)? != Op::EnCkState || common::crc::of(&bytes[..footer_at + 39]) != checksum {
         return Err(Error::new("invalid EN checkpoint checksum or footer"));
     }
     Ok(Checkpoint {
         generation,
         cursor,
+        frame,
         max_scn,
         data: Arc::from(&bytes[PREFIX + 2..footer_at]),
         size: bytes.len() as u64,
@@ -713,17 +754,19 @@ fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
 fn encode_checkpoint(
     generation: u64,
     cursor: JournalCursor,
+    frame: u64,
     max_scn: Option<Scn>,
     data: &[u8],
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(data.len().saturating_add(64));
     bytes.extend_from_slice(CHECKPOINT_MAGIC);
     bytes.extend_from_slice(&Op::EnCkHeader.code().to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
     bytes.extend_from_slice(&Op::EnCkState.code().to_le_bytes());
     bytes.extend_from_slice(data);
     bytes.extend_from_slice(&Op::EnCkFooter.code().to_le_bytes());
     bytes.extend_from_slice(&generation.to_le_bytes());
+    bytes.extend_from_slice(&frame.to_le_bytes());
     bytes.extend_from_slice(&cursor.file.to_le_bytes());
     bytes.extend_from_slice(&cursor.end.to_le_bytes());
     if let Some(scn) = max_scn {
@@ -741,7 +784,7 @@ fn encode_checkpoint(
         .ok_or_else(|| Error::new("EN checkpoint length overflow"))?;
     bytes.extend_from_slice(&Op::CheckpointEnd.code().to_le_bytes());
     bytes.extend_from_slice(&total_len.to_le_bytes());
-    bytes.extend_from_slice(&39u64.to_le_bytes());
+    bytes.extend_from_slice(&47u64.to_le_bytes());
     bytes.extend_from_slice(&Op::EnCkFooter.code().to_le_bytes());
     Ok(bytes)
 }
@@ -792,6 +835,8 @@ pub(crate) struct DiskFiles {
     dir: PathBuf,
     en: EnId,
     disk: DiskId,
+    history_nonce: [u8; 16],
+    fresh_history: bool,
     tx: Sender<WriterMessage>,
     checkpoint_signal: Sender<()>,
     progress: Arc<SyncProgress>,
@@ -838,6 +883,10 @@ impl DiskFiles {
         }
 
         let mut records = Vec::new();
+        let mut expected_frame = latest
+            .as_ref()
+            .map_or(Some(1), |checkpoint| checkpoint.frame.checked_add(1))
+            .ok_or_else(|| Error::new("EN journal frame sequence overflow"))?;
         let journal_count = journal.len();
         let journal_ids = journal.files.read().expect("files").keys().copied().collect::<Vec<_>>();
         if let Some(checkpoint) = &latest {
@@ -851,7 +900,7 @@ impl DiskFiles {
             }
             let file = journal.get(*id)?;
             let is_last = index + 1 == journal_count;
-            let (mut found, end) = read_journal(&file, *id, is_last)?;
+            let (mut found, end) = read_journal(&file, *id, is_last, &mut expected_frame)?;
             if end != file.metadata()?.len() {
                 file.set_len(end)?;
                 file.sync_all()?;
@@ -952,17 +1001,31 @@ impl DiskFiles {
         let bytes_since_checkpoint =
             journal.bytes_after(latest.as_ref().map(|cp| cp.cursor.file))?;
         let previous_checkpoint_size = latest.as_ref().map_or(0, |cp| cp.size);
-        let progress =
-            Arc::new(SyncProgress::new(bytes_since_checkpoint, previous_checkpoint_size));
+        let next_frame = expected_frame;
+        let progress = Arc::new(SyncProgress::new(
+            bytes_since_checkpoint,
+            previous_checkpoint_size,
+            next_frame,
+        ));
         let journal_files = Arc::clone(&journal.files);
-        let (tx, checkpoint_signal, checkpoint_rx) =
-            start_writer(stage, journal, Arc::clone(&key_lookup), en, disk, Arc::clone(&progress))?;
+        let history_nonce = journal.history_nonce;
+        let (tx, checkpoint_signal, checkpoint_rx) = start_writer(
+            stage,
+            journal,
+            Arc::clone(&key_lookup),
+            en,
+            disk,
+            next_frame,
+            Arc::clone(&progress),
+        )?;
         let storage = Arc::new(DiskFiles {
             stage: stage_files,
             journal: journal_files,
             dir: dir.to_path_buf(),
             en,
             disk,
+            history_nonce,
+            fresh_history: journal_new,
             tx,
             checkpoint_signal,
             progress,
@@ -985,7 +1048,7 @@ impl DiskFiles {
         metadata: Vec<u8>,
         stage_metadata: Vec<u8>,
         stage: Vec<u8>,
-        done: impl FnOnce(Result<Option<StageRef>>) + Send + 'static,
+        done: impl FnOnce(Result<(Option<StageRef>, u64)>) + Send + 'static,
     ) -> Result<()> {
         let request = Request {
             scn,
@@ -994,6 +1057,7 @@ impl DiskFiles {
             stage_metadata,
             stage,
             stage_ref: None,
+            journal_frame: None,
             done: Box::new(done),
         };
         match self.tx.send(WriterMessage::Job(request)) {
@@ -1045,7 +1109,11 @@ impl DiskFiles {
 
     pub(crate) fn records_since_checkpoint(&self, through: JournalCursor) -> Result<Vec<Record>> {
         let previous = self.latest_checkpoint();
-        let after = previous.map(|checkpoint| checkpoint.cursor.file);
+        let after = previous.as_ref().map(|checkpoint| checkpoint.cursor.file);
+        let mut expected_frame = previous
+            .as_ref()
+            .map_or(Some(1), |checkpoint| checkpoint.frame.checked_add(1))
+            .ok_or_else(|| Error::new("EN journal frame sequence overflow"))?;
         let ids = self.journal.read().expect("journal files").keys().copied().collect::<Vec<_>>();
         let mut records = Vec::new();
         for id in ids {
@@ -1059,7 +1127,7 @@ impl DiskFiles {
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| Error::new("EN journal disappeared during checkpoint"))?;
-            let (mut found, _) = read_journal(&file, id, false)?;
+            let (mut found, _) = read_journal(&file, id, false, &mut expected_frame)?;
             found.retain(|record| {
                 record.file < through.file
                     || (record.file == through.file && record.end <= through.end)
@@ -1080,7 +1148,8 @@ impl DiskFiles {
     ) -> Result<Checkpoint> {
         let mut checkpoints = self.checkpoint_data.lock().expect("EN checkpoint data");
         let generation = checkpoints.next_generation;
-        let encoded = encode_checkpoint(generation, boundary.cursor, max_scn, &data)?;
+        let encoded =
+            encode_checkpoint(generation, boundary.cursor, boundary.frame, max_scn, &data)?;
         let size = u64::try_from(encoded.len())
             .map_err(|_| Error::new("EN checkpoint length overflow"))?;
         let path = checkpoint_path(&self.dir, generation);
@@ -1112,6 +1181,7 @@ impl DiskFiles {
         let checkpoint = Checkpoint {
             generation,
             cursor: boundary.cursor,
+            frame: boundary.frame,
             max_scn,
             data: Arc::from(data),
             size,
@@ -1197,6 +1267,14 @@ impl DiskFiles {
     pub(crate) const fn disk_id(&self) -> DiskId {
         self.disk
     }
+
+    pub(crate) fn history_nonce(&self) -> [u8; 16] {
+        self.history_nonce
+    }
+
+    pub(crate) fn fresh_history(&self) -> bool {
+        self.fresh_history
+    }
 }
 
 fn start_writer(
@@ -1205,6 +1283,7 @@ fn start_writer(
     key_lookup: KeyLookup,
     en: EnId,
     disk: DiskId,
+    next_frame: u64,
     progress: Arc<SyncProgress>,
 ) -> Result<(Sender<WriterMessage>, Sender<()>, Receiver<()>)> {
     let (tx, rx) = mpsc::channel::<WriterMessage>();
@@ -1218,7 +1297,7 @@ fn start_writer(
         sync_loop(done_rx, stage_sync, journal_sync, sync_progress, sync_checkpoint_signal);
     })?;
     std::thread::Builder::new().name("en-journal-write".into()).spawn(move || {
-        write_loop(rx, done_tx, stage, journal, key_lookup, en, disk, progress);
+        write_loop(rx, done_tx, stage, journal, key_lookup, en, disk, next_frame, progress);
     })?;
     Ok((tx, checkpoint_signal, checkpoint_rx))
 }
@@ -1241,10 +1320,10 @@ struct ProgressState {
 }
 
 impl SyncProgress {
-    fn new(bytes_since_checkpoint: u64, previous_checkpoint_size: u64) -> Self {
+    fn new(bytes_since_checkpoint: u64, previous_checkpoint_size: u64, next_frame: u64) -> Self {
         Self {
             state: Mutex::new(ProgressState {
-                completed: 0,
+                completed: next_frame,
                 error: None,
                 bytes_since_checkpoint,
                 previous_checkpoint_size,
@@ -1354,9 +1433,9 @@ fn write_loop(
     key_lookup: KeyLookup,
     en: EnId,
     disk: DiskId,
+    mut seq: u64,
     progress: Arc<SyncProgress>,
 ) {
-    let mut seq = 0u64;
     let mut pending = None;
     loop {
         let message = match pending.take() {
@@ -1373,6 +1452,7 @@ fn write_loop(
                     let cursor = journal.rotate()?;
                     Ok(CheckpointBoundary {
                         cursor,
+                        frame: seq.saturating_sub(1),
                         bytes_since_previous: progress.checkpoint_cut_bytes(),
                     })
                 });
@@ -1397,8 +1477,13 @@ fn write_loop(
         let mut journal_bytes = 0;
         let mut entries = Vec::with_capacity(jobs.len());
         let batch_seq = seq;
-        seq = seq.wrapping_add(1);
-        let mut build_error = None;
+        let mut build_error = match seq.checked_add(1) {
+            Some(next) => {
+                seq = next;
+                None
+            }
+            None => Some("EN journal frame sequence overflow".to_owned()),
+        };
 
         for job in &mut jobs {
             if build_error.is_some() {
@@ -1479,7 +1564,7 @@ fn write_loop(
         }
 
         if build_error.is_none() {
-            match encode_frame(&entries) {
+            match encode_frame(batch_seq, &entries) {
                 Ok(frame) => match journal.reserve(frame.len()) {
                     Ok((id, offset, file)) => {
                         journal_bytes = frame.len() as u64;
@@ -1488,6 +1573,9 @@ fn write_loop(
                         {
                             build_error = Some(error.to_string());
                         } else {
+                            for job in &mut jobs {
+                                job.journal_frame = Some(batch_seq);
+                            }
                             journal_files.insert(id, file);
                         }
                     }
@@ -1669,7 +1757,12 @@ fn sync_loop(
         for job in jobs {
             let response = result
                 .as_ref()
-                .map(|_| job.stage_ref)
+                .map(|_| {
+                    (
+                        job.stage_ref,
+                        job.journal_frame.expect("durable journal job has a frame number"),
+                    )
+                })
                 .map_err(|error| Error::new(error.to_string()));
             (job.done)(response);
         }
@@ -1680,7 +1773,14 @@ fn segment_name(stem: &str, id: u32, suffix: &str) -> String {
     format!("{stem}{id:08}{suffix}")
 }
 
-fn make_header(magic: &[u8; 8], en: u64, disk: u16, id: u32, created: TimeSec) -> [u8; HEADER_LEN] {
+fn make_header(
+    magic: &[u8; 8],
+    en: u64,
+    disk: u16,
+    id: u32,
+    created: TimeSec,
+    history_nonce: [u8; 16],
+) -> [u8; HEADER_LEN] {
     let mut header = [0; HEADER_LEN];
     header[..8].copy_from_slice(magic);
     header[8..16].copy_from_slice(&en.to_le_bytes());
@@ -1688,8 +1788,9 @@ fn make_header(magic: &[u8; 8], en: u64, disk: u16, id: u32, created: TimeSec) -
     header[18..20].copy_from_slice(&1u16.to_le_bytes());
     header[20..24].copy_from_slice(&id.to_le_bytes());
     header[24..32].copy_from_slice(&created.number().to_le_bytes());
-    let crc = common::crc::of(&header[..32]);
-    header[32..40].copy_from_slice(&crc.to_le_bytes());
+    header[32..48].copy_from_slice(&history_nonce);
+    let crc = common::crc::of(&header[..48]);
+    header[48..56].copy_from_slice(&crc.to_le_bytes());
     header
 }
 
@@ -1703,11 +1804,16 @@ fn create_file(
     id: u32,
     id_header: bool,
     created: TimeSec,
+    history_nonce: [u8; 16],
 ) -> Result<(File, bool)> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join(segment_name(stem, id, suffix));
     let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
-    write_all_at(&file, &make_header(magic, en, disk, if id_header { id } else { 0 }, created), 0)?;
+    write_all_at(
+        &file,
+        &make_header(magic, en, disk, if id_header { id } else { 0 }, created, history_nonce),
+        0,
+    )?;
     file.sync_all()?;
     File::open(dir)?.sync_all()?;
     Ok((file, true))
@@ -1720,7 +1826,7 @@ fn open_file(
     disk: u16,
     id: u32,
     id_header: bool,
-) -> Result<(File, TimeSec)> {
+) -> Result<(File, TimeSec, [u8; 16])> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut header = [0; HEADER_LEN];
     read_exact_at(&file, &mut header, 0)?;
@@ -1731,18 +1837,29 @@ fn open_file(
         || u16::from_le_bytes(header[16..18].try_into().unwrap()) != disk
         || u16::from_le_bytes(header[18..20].try_into().unwrap()) != 1
         || u32::from_le_bytes(header[20..24].try_into().unwrap()) != expected_id
-        || common::crc::of(&header[..32]) != u64::from_le_bytes(header[32..40].try_into().unwrap())
+        || common::crc::of(&header[..48]) != u64::from_le_bytes(header[48..56].try_into().unwrap())
     {
         return Err(Error::new(format!("EN file identity mismatch: {}", path.display())));
     }
-    Ok((file, created))
+    Ok((file, created, header[32..48].try_into().unwrap()))
 }
 
-fn encode_frame(entries: &[JournalEntry]) -> Result<Vec<u8>> {
+fn fresh_history_nonce() -> Result<[u8; 16]> {
+    let mut nonce = [0; 16];
+    loop {
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        if nonce != [0; 16] {
+            return Ok(nonce);
+        }
+    }
+}
+
+fn encode_frame(frame: u64, entries: &[JournalEntry]) -> Result<Vec<u8>> {
     let count =
         u32::try_from(entries.len()).map_err(|_| Error::new("too many EN journal entries"))?;
     let mut body = Vec::new();
     body.extend_from_slice(&count.to_le_bytes());
+    body.extend_from_slice(&frame.to_le_bytes());
     for entry in entries {
         let metadata_len = u32::try_from(entry.metadata.len())
             .map_err(|_| Error::new("EN journal metadata exceeds 4 GiB"))?;
@@ -1766,7 +1883,12 @@ fn encode_frame(entries: &[JournalEntry]) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-fn read_journal(file: &File, id: u32, last_file: bool) -> Result<(Vec<Record>, u64)> {
+fn read_journal(
+    file: &File,
+    id: u32,
+    last_file: bool,
+    expected_frame: &mut u64,
+) -> Result<(Vec<Record>, u64)> {
     let file_len = file.metadata()?.len();
     let mut at = HEADER;
     let mut records = Vec::new();
@@ -1789,7 +1911,7 @@ fn read_journal(file: &File, id: u32, last_file: bool) -> Result<(Vec<Record>, u
         let end = at
             .checked_add(8 + u64::from(len))
             .ok_or_else(|| Error::new("EN journal length overflow"))?;
-        if len < 52 || end > file_len {
+        if len < 60 || end > file_len {
             if last_file {
                 break;
             }
@@ -1812,7 +1934,11 @@ fn read_journal(file: &File, id: u32, last_file: bool) -> Result<(Vec<Record>, u
         if count == 0 {
             return Err(Error::new("empty EN journal frame"));
         }
-        let mut pos = 4usize;
+        let frame = u64::from_le_bytes(body[4..12].try_into().unwrap());
+        if frame != *expected_frame {
+            return Err(Error::new("EN journal frame sequence is discontinuous"));
+        }
+        let mut pos = 12usize;
         for _ in 0..count {
             let header_end = pos
                 .checked_add(40)
@@ -1841,6 +1967,7 @@ fn read_journal(file: &File, id: u32, last_file: bool) -> Result<(Vec<Record>, u
                 },
                 stage_tag: body[pos + 20..pos + 36].try_into().unwrap(),
                 metadata: body[header_end..metadata_end].to_vec(),
+                frame,
                 written: false,
                 file: id,
                 end,
@@ -1850,6 +1977,9 @@ fn read_journal(file: &File, id: u32, last_file: bool) -> Result<(Vec<Record>, u
         if pos != payload_end {
             return Err(Error::new("trailing bytes in EN journal frame"));
         }
+        *expected_frame = expected_frame
+            .checked_add(1)
+            .ok_or_else(|| Error::new("EN journal frame sequence overflow"))?;
         at = end;
     }
     Ok((records, at))

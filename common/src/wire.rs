@@ -407,6 +407,7 @@ ops! {
     EnInstanceSyncReply = 234, "en-instance-sync-reply";
     EnInstanceSyncExtent = 235, "en-instance-sync-extent";
     EnInstanceSyncDiskDone = 236, "en-instance-sync-disk-done";
+    SnCkEnDiskFrameSync = 230, "sn-checkpoint-en-disk-frame-sync";
 }
 
 impl std::fmt::Display for Op {
