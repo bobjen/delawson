@@ -1,17 +1,16 @@
-//! Per-disk extent index used by SN for repair and sync.
+//! Per-disk extent index shared by SN and EN for repair and sync.
 //!
-//! Each EN disk's root is inline in its SN-side index. The root starts as a
+//! Each disk's root is inline in its owner-side index. The root starts as a
 //! leaf, so small trees need no node-pool allocation. At greater heights it is
 //! an inline branch. Height zero means leaf; branches and the root terminate
 //! their child arrays with `NONE` instead of storing child counts. Leaf items
 //! use raw u32 slots. Scans retain their path through the branches instead of
 //! linking leaves.
 
-use common::ids::ExtentId;
-use common::{Error, Result};
-use pool::{LockedItem, LockedPool, PoolItem};
-use std::mem::{MaybeUninit, align_of, offset_of, size_of};
-use std::sync::Mutex;
+use crate::ids::ExtentId;
+use crate::{Error, Result};
+use pool::{Pool as FixedPool, PoolItem};
+use std::mem::{MaybeUninit, align_of, size_of};
 
 const NONE: u32 = u32::MAX;
 // The tuning knob: each u32 slot contributes four bytes to a pooled node.
@@ -19,14 +18,18 @@ const NODE_SLOTS_LOG2: usize = 5;
 const NODE_SLOTS: usize = 1 << NODE_SLOTS_LOG2;
 const NODE_BYTES: usize = NODE_SLOTS * size_of::<u32>();
 const NODE_LEAF_CAPACITY: usize = NODE_SLOTS;
+#[cfg(test)]
 const ROOT_LEAF_CAPACITY: usize = NODE_SLOTS;
+#[cfg(test)]
 const KEY_SCRATCH: usize = ROOT_LEAF_CAPACITY + 2;
 // Branch nodes hold sorted child minima and links in matching sparse slots.
 // Stored key-first: the separator keys occupy the first half of the node and
 // child indexes the second, so a search probes the keys contiguously.
 const BRANCH_SLOTS: usize = NODE_SLOTS / 2;
 const BRANCH_CAPACITY: usize = BRANCH_SLOTS;
+#[cfg(test)]
 const BRANCH_KEYS_SCRATCH: usize = BRANCH_SLOTS + 1;
+#[cfg(test)]
 const BRANCH_CHILDREN_SCRATCH: usize = BRANCH_SLOTS + 1;
 // Height is stored as u8. The cursor path includes both the leaf at level 0
 // and the root branch at level `height`, so it needs 256 entries.
@@ -45,16 +48,19 @@ const _: () = assert!(NODE_SLOTS >= 8);
 const _: () = assert!(BRANCH_CAPACITY > 0);
 const _: () = assert!(NODE_BYTES % NODE_ALIGNMENT == 0);
 
+#[cfg(test)]
 type BranchKeys = [u32; BRANCH_KEYS_SCRATCH];
+#[cfg(test)]
 type BranchChildren = [u32; BRANCH_CHILDREN_SCRATCH];
 type LeafWords = [u32; NODE_LEAF_CAPACITY];
+#[cfg(test)]
 type KeyScratch = [u32; KEY_SCRATCH];
-type Nodes = LockedPool<Node, NODE_ALIGNMENT, { offset_of!(Node, link) }>;
+type Nodes = FixedPool<Node, NODE_ALIGNMENT>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 union Node {
-    // LockedPool uses this word while the node is on a free or deleted list.
+    // The fixed pool initializes this union before the slot is first issued.
     link: u32,
     // A live node uses the whole array; every word is written before it is read.
     words: [u32; NODE_SLOTS],
@@ -82,6 +88,7 @@ impl Node {
         unsafe { &mut self.words }
     }
 
+    #[cfg(test)]
     fn leaf_parts(&self, keys: &mut KeyScratch) -> usize {
         let mut count = 0;
         for &key in self.words() {
@@ -94,52 +101,41 @@ impl Node {
         count
     }
 
+    #[cfg(test)]
     fn branch_parts(&self) -> (BranchKeys, BranchChildren, usize) {
         branch_parts(self.words())
     }
 }
 
-// SAFETY: a fresh pool slot is initialized with its free-list link. Live node
-// words are written in full by insertion before any word is read.
+// SAFETY: fresh pool slots are initialized before first issue. Reused live
+// nodes are written in full before any word is read.
 unsafe impl PoolItem for Node {
     unsafe fn init(slot: *mut Self) {
-        // SAFETY: LockedPool supplies aligned, fresh storage for Node.
+        // SAFETY: the fixed pool supplies aligned, fresh storage for Node.
         unsafe { slot.write(Self::free_slot()) };
     }
 }
 
-// SAFETY: word zero is available for LockedPool's link while the node is free.
-unsafe impl LockedItem for Node {
-    const LINK_NONE: u32 = NONE;
-}
-
-/// Shared node storage for all per-disk extent trees in one SN.
-pub(super) struct ExtentTreePool {
-    // LockedPool itself is single-threaded. The mutex is the central
-    // allocator for checkpoint workers; normal SN operations are already
-    // serialized by the global X lock. Node contents live in the pool's
-    // stationary mapping and may be accessed concurrently only through
-    // disjoint tree ownership / pre-reserved indexes.
-    slots: Mutex<Nodes>,
+/// Shared node storage for per-disk extent trees.
+pub struct ExtentTreePool {
+    // The bitmap-backed fixed pool supports concurrent node allocation and
+    // release. Each tree remains protected by its owner-side lock, so separate
+    // disks can update their trees while sharing this allocator.
+    slots: Nodes,
     base: usize,
     max_nodes: u32,
 }
 
 impl ExtentTreePool {
-    pub(super) fn new(max_nodes: u32) -> Result<Self> {
+    pub fn new(max_nodes: u32) -> Result<Self> {
         let slots = Nodes::new(max_nodes, 0)
-            .map_err(|error| Error::new(format!("create SN extent-tree pool: {error}")))?;
+            .map_err(|error| Error::new(format!("create extent-tree pool: {error}")))?;
         let base = slots.base_ptr().as_ptr() as usize;
-        Ok(Self { slots: Mutex::new(slots), base, max_nodes })
-    }
-
-    /// Reclaim nodes retired by tree deletion. Call under the owning X lock.
-    pub(super) fn reclaim(&mut self) {
-        self.slots.get_mut().expect("SN extent-tree pool lock poisoned").reclaim();
+        Ok(Self { slots, base, max_nodes })
     }
 
     fn ptr(&self, index: u32) -> *mut Node {
-        assert!(index < self.max_nodes, "SN extent-tree index exceeds pool capacity");
+        assert!(index < self.max_nodes, "extent-tree index exceeds pool capacity");
         // SAFETY: the virtual mapping is stationary and callers pass an index
         // allocated by this pool. Its address does not depend on the pool value.
         unsafe { (self.base as *mut Node).add(index as usize) }
@@ -159,9 +155,10 @@ impl ExtentTreePool {
     }
 
     fn words_mut_ptr(&self, ptr: *mut Node) -> &mut [u32; NODE_SLOTS] {
-        // SAFETY: cursor pointers come from this pool's stable mapping. Normal
-        // callers hold the SN global X lock; checkpoint workers hold exclusive
-        // ownership of one disk tree, and allocated node indexes are unique.
+        // SAFETY: cursor pointers come from this pool's stable mapping. SN
+        // callers hold its global X lock; EN callers hold that disk's Extents
+        // mutex; checkpoint workers own one tree exclusively. Allocated node
+        // indexes are unique.
         // Thus no other thread can access this node while it is mutably used.
         unsafe { (*ptr).words_mut() }
     }
@@ -180,61 +177,61 @@ impl ExtentTreePool {
     }
 
     fn index_of(&self, ptr: *mut Node) -> u32 {
-        let address = ptr as usize;
-        let offset = address.checked_sub(self.base).expect("cursor pointer below pool mapping");
-        assert_eq!(offset % NODE_BYTES, 0, "cursor pointer is not a pool node");
-        let index = offset / NODE_BYTES;
-        assert!(index < self.max_nodes as usize, "cursor pointer outside pool mapping");
-        index as u32
+        self.slots.index_of(ptr.cast()).expect("cursor pointer outside fixed extent-tree pool")
     }
 
     /// Reserve all nodes an insertion can need before it mutates the tree.
     /// This keeps pool exhaustion from leaving a partially split path.
-    pub(super) fn reserve_nodes(&self, count: usize) -> Result<Vec<u32>> {
+    pub fn reserve_nodes(&self, count: usize) -> Result<Vec<u32>> {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let indexes = self
-            .slots
-            .lock()
-            .map_err(|_| Error::new("SN extent-tree allocator lock poisoned"))?
-            .alloc_many(count)
-            .map_err(|error| Error::new(format!("allocate SN extent-tree nodes: {error}")))?;
-        // The insertion path writes every reserved node in full before
-        // linking it into the live tree.
+        let mut indexes = Vec::new();
+        indexes
+            .try_reserve_exact(count)
+            .map_err(|error| Error::new(format!("reserve extent-tree node indexes: {error}")))?;
+        for _ in 0..count {
+            let block = self
+                .slots
+                .alloc()
+                .unwrap_or_else(|error| panic!("fatal: allocate extent-tree nodes: {error}"));
+            indexes.push(block.index());
+            // The insertion path writes every reserved node in full before
+            // linking it into the live tree.
+            std::mem::forget(block);
+        }
         Ok(indexes)
     }
 
-    /// Return unused pre-reserved nodes to the central allocator.
-    pub(super) fn return_nodes(&self, indexes: &mut Vec<u32>) -> Result<()> {
+    /// Return unused pre-reserved nodes to the shared allocator.
+    pub fn return_nodes(&self, indexes: &mut Vec<u32>) -> Result<()> {
         if indexes.is_empty() {
             return Ok(());
         }
-        let mut slots =
-            self.slots.lock().map_err(|_| Error::new("SN extent-tree allocator lock poisoned"))?;
         for index in indexes.drain(..) {
             // SAFETY: reservations are exclusively owned by the caller and
             // unused indexes are not referenced by any tree.
-            unsafe { slots.retire_index(index) };
+            unsafe { self.slots.release_allocated(index) }
+                .map_err(|error| Error::new(format!("return extent-tree node: {error}")))?;
         }
-        slots.reclaim();
         Ok(())
     }
 
+    #[cfg(test)]
     fn issued_blocks(&self) -> u32 {
-        self.slots.lock().expect("SN extent-tree allocator lock poisoned").issued_blocks()
+        self.slots.issued_blocks()
     }
 
     fn retire(&self, index: u32) {
-        let mut slots = self.slots.lock().expect("SN extent-tree allocator lock poisoned");
         // SAFETY: callers detach this node from its tree before retiring it.
-        unsafe { slots.retire_index(index) };
+        unsafe { self.slots.release_allocated(index) }
+            .expect("return detached extent-tree node to fixed pool");
     }
 }
 
 /// One EN disk's ordered ExtentId index. Its inline root is deliberately not
 /// allocated from the shared node pool.
-pub(super) struct DiskExtentTree {
+pub struct DiskExtentTree {
     height: u8,
     len: u32,
     _reserved: [u8; 8],
@@ -266,7 +263,7 @@ struct CursorPath {
 /// A short-lived search position. Its path is valid only until the tree is
 /// modified; the caller is responsible for keeping it under the appropriate
 /// global lock. It deliberately does not borrow or lock the tree.
-pub(super) struct Cursor {
+pub struct Cursor {
     key: u32,
     height: u8,
     // Entries are indexed by subtree height: path[0] is the leaf, each higher
@@ -276,7 +273,7 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    pub(super) fn new(key: u32) -> Self {
+    pub fn new(key: u32) -> Self {
         Self { key, height: 0, path: [MaybeUninit::uninit(); CURSOR_PATH], found: false }
     }
 
@@ -330,7 +327,7 @@ impl Cursor {
         }
         if split_carries && !branch_has_hole_words(tree.root.words()) {
             if self.height == u8::MAX {
-                return Err(Error::new("SN extent-tree height overflow"));
+                return Err(Error::new("extent-tree height overflow"));
             }
             needed += 2; // the inline root becomes two pooled branches
         }
@@ -370,15 +367,15 @@ impl Cursor {
 }
 
 impl DiskExtentTree {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self { height: 0, len: 0, _reserved: [0; 8], root: Node::leaf(&[NONE; NODE_SLOTS]) }
     }
 
-    pub(super) fn len(&self) -> u32 {
+    pub fn len(&self) -> u32 {
         self.len
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -387,19 +384,19 @@ impl DiskExtentTree {
     /// pooled branches add roughly one node per several leaves. The restore
     /// allocator tops this up exactly if this estimate is low and returns the
     /// unused tail when the tree is complete.
-    pub(super) fn checkpoint_node_estimate(entries: u64) -> Result<usize> {
+    pub fn checkpoint_node_estimate(entries: u64) -> Result<usize> {
         if entries <= NODE_LEAF_CAPACITY as u64 {
             return Ok(0);
         }
-        let entries = usize::try_from(entries)
-            .map_err(|_| Error::new("SN disk extent index is too large"))?;
+        let entries =
+            usize::try_from(entries).map_err(|_| Error::new("disk extent index is too large"))?;
         Ok(entries.div_ceil(NODE_SLOTS * 3 / 8))
     }
 
-    /// Retire all pooled nodes and return this tree to its empty inline root.
-    /// The caller holds the SN-wide exclusive lock; pooled nodes are reclaimed
-    /// after all per-disk trees have been cleared.
-    pub(super) fn clear(&mut self, pool: &mut ExtentTreePool) {
+    /// Return all pooled nodes and restore the empty inline root.
+    /// The caller holds this tree's exclusive owner lock; each detached node
+    /// becomes immediately available to another tree.
+    pub fn clear(&mut self, pool: &ExtentTreePool) {
         if self.height != 0 {
             let mut children = [NONE; BRANCH_SLOTS];
             let mut count = 0;
@@ -419,7 +416,7 @@ impl DiskExtentTree {
 
     /// Find a key and retain its path, indexed by subtree height, in `cursor`.
     /// The cursor becomes stale if a caller mutates the tree.
-    pub(super) fn find(&self, pool: &ExtentTreePool, key: u32, cursor: &mut Cursor) {
+    pub fn find(&self, pool: &ExtentTreePool, key: u32, cursor: &mut Cursor) {
         cursor.key = key;
         cursor.height = self.height;
         if self.height == 0 {
@@ -443,7 +440,7 @@ impl DiskExtentTree {
         cursor.find_sparse_leaf(leaf_ptr, pool.words_ptr(leaf_ptr));
     }
 
-    pub(super) fn contains(&self, pool: &ExtentTreePool, id: ExtentId) -> bool {
+    pub fn contains(&self, pool: &ExtentTreePool, id: ExtentId) -> bool {
         let key = id.get();
         if key == NONE || self.len == 0 {
             return false;
@@ -454,7 +451,7 @@ impl DiskExtentTree {
     }
 
     /// Insert an ExtentId. Returns false if it was already present.
-    pub(super) fn insert(&mut self, pool: &ExtentTreePool, id: ExtentId) -> Result<bool> {
+    pub fn insert(&mut self, pool: &ExtentTreePool, id: ExtentId) -> Result<bool> {
         let mut reserved = Vec::new();
         let result = self.insert_with_reservation(pool, id, &mut reserved);
         let returned = pool.return_nodes(&mut reserved);
@@ -471,10 +468,10 @@ impl DiskExtentTree {
     }
 
     /// Insert using a caller-owned list of nodes reserved for this tree.
-    /// Checkpoint workers use this to keep LockedPool allocation centralized
-    /// and amortize allocation locks; a short list is topped up before any
-    /// mutation so pool exhaustion cannot leave a partially split tree.
-    pub(super) fn insert_with_reservation(
+    /// Checkpoint workers can reserve nodes in batches and reuse them while
+    /// loading a tree. A short list is topped up before mutation so pool
+    /// exhaustion cannot leave a partially split tree.
+    pub fn insert_with_reservation(
         &mut self,
         pool: &ExtentTreePool,
         id: ExtentId,
@@ -485,7 +482,7 @@ impl DiskExtentTree {
             return Err(Error::new("ExtentId::NONE cannot be indexed"));
         }
         if self.len == u32::MAX {
-            return Err(Error::new("EN extent index is full"));
+            return Err(Error::new("disk extent index is full"));
         }
 
         let mut cursor = Cursor::new(key);
@@ -505,7 +502,7 @@ impl DiskExtentTree {
             return Ok(false);
         }
         if self.len == u32::MAX {
-            return Err(Error::new("EN extent index is full"));
+            return Err(Error::new("disk extent index is full"));
         }
         let leaf = cursor.leaf();
         let leaf_words =
@@ -583,7 +580,7 @@ impl DiskExtentTree {
     }
 
     /// Remove an ExtentId. Returns false if it was not present.
-    pub(super) fn remove(&mut self, pool: &mut ExtentTreePool, id: ExtentId) -> Result<bool> {
+    pub fn remove(&mut self, pool: &ExtentTreePool, id: ExtentId) -> Result<bool> {
         let key = id.get();
         if key == NONE || self.len == 0 {
             return Ok(false);
@@ -625,9 +622,9 @@ impl DiskExtentTree {
         self.finish_remove(pool, child_at, child, minimum, merge_candidate)
     }
 
-    pub(super) fn remove_with_cursor(
+    pub fn remove_with_cursor(
         &mut self,
-        pool: &mut ExtentTreePool,
+        pool: &ExtentTreePool,
         key: u32,
         cursor: &Cursor,
     ) -> Result<bool> {
@@ -668,7 +665,7 @@ impl DiskExtentTree {
 
     fn finish_remove(
         &mut self,
-        pool: &mut ExtentTreePool,
+        pool: &ExtentTreePool,
         child_at: usize,
         child: u32,
         minimum: u32,
@@ -703,7 +700,7 @@ impl DiskExtentTree {
 
     /// Visit ExtentIds in `[first, last]` order. Return false from `visit` to
     /// stop. Checkpoint chunks use this to serialize bounded key ranges.
-    pub(super) fn for_each_range(
+    pub fn for_each_range(
         &self,
         pool: &ExtentTreePool,
         first: ExtentId,
@@ -744,7 +741,7 @@ impl DiskExtentTree {
 
     /// Visit every ExtentId in increasing order. Return false from `visit` to
     /// stop.
-    pub(super) fn for_each(&self, pool: &ExtentTreePool, visit: impl FnMut(ExtentId) -> bool) {
+    pub fn for_each(&self, pool: &ExtentTreePool, visit: impl FnMut(ExtentId) -> bool) {
         self.for_each_range(pool, ExtentId::FIRST, ExtentId::new(NONE - 1), visit);
     }
 
@@ -754,7 +751,7 @@ impl DiskExtentTree {
         self.root = Node::leaf(&[NONE; NODE_SLOTS]);
     }
 
-    fn collapse_root(&mut self, pool: &mut ExtentTreePool) {
+    fn collapse_root(&mut self, pool: &ExtentTreePool) {
         while self.height > 0 {
             let Some(child_at) = first_branch_slot_words(self.root.words()) else {
                 self.reset_root();
@@ -778,7 +775,7 @@ impl DiskExtentTree {
     }
 }
 
-fn retire_subtree(pool: &mut ExtentTreePool, index: u32, height: u8) {
+fn retire_subtree(pool: &ExtentTreePool, index: u32, height: u8) {
     if height != 0 {
         let node = pool.read(index);
         let words = node.words();
@@ -857,7 +854,7 @@ fn insert_subtree(
 /// Delete while searching in the same recursive descent. Standalone removes
 /// use this because they do not already have a cursor to reuse.
 fn delete_subtree_direct(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     index: u32,
     height: u8,
     key: u32,
@@ -897,7 +894,7 @@ fn delete_subtree_direct(
 }
 
 fn delete_subtree(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     height: u8,
     path_level: usize,
     key: u32,
@@ -937,7 +934,7 @@ fn delete_subtree(
 }
 
 fn finish_branch_delete(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     node_ptr: *mut Node,
     child_index: u32,
     height: u8,
@@ -987,7 +984,7 @@ fn finish_branch_delete(
 /// `parent_ptr` points to this tree's live parent branch. The caller holds the
 /// tree's exclusive lock; child nodes are distinct from that parent node.
 fn merge_leaf_children(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     parent_ptr: *mut Node,
     child_at: usize,
 ) -> Option<usize> {
@@ -1005,7 +1002,7 @@ fn merge_leaf_children(
 /// fit in one node. The right node is retired on success. `parent_ptr` has the
 /// same ownership and locking requirements as in `merge_leaf_children`.
 fn merge_branch_children(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     parent_ptr: *mut Node,
     child_at: usize,
 ) -> Option<usize> {
@@ -1029,7 +1026,7 @@ fn branch_node_count(pool: &ExtentTreePool, index: u32) -> usize {
 
 #[inline]
 fn merge_children<C, M>(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     parent_ptr: *mut Node,
     child_at: usize,
     capacity: usize,
@@ -1038,7 +1035,7 @@ fn merge_children<C, M>(
 ) -> Option<usize>
 where
     C: Fn(&ExtentTreePool, u32) -> usize,
-    M: Fn(&mut ExtentTreePool, u32, u32, usize, usize) -> bool,
+    M: Fn(&ExtentTreePool, u32, u32, usize, usize) -> bool,
 {
     let current = unsafe { (*parent_ptr).words()[BRANCH_SLOTS + child_at] };
     debug_assert_ne!(current, NONE);
@@ -1076,7 +1073,7 @@ where
 }
 
 fn merge_leaf_nodes(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     left_index: u32,
     right_index: u32,
     left_count: usize,
@@ -1106,7 +1103,7 @@ fn count_non_none(words: &[u32]) -> usize {
 }
 
 fn merge_branch_nodes(
-    pool: &mut ExtentTreePool,
+    pool: &ExtentTreePool,
     left_index: u32,
     right_index: u32,
     left_count: usize,
@@ -1174,6 +1171,7 @@ fn merge_items_spread_b(a: &mut [u32], b: &[u32], a_count: usize, b_count: usize
     a_count + b_count
 }
 
+#[cfg(test)]
 fn branch_values(words: &[u32; NODE_SLOTS]) -> (BranchKeys, BranchChildren) {
     let mut keys = [NONE; BRANCH_KEYS_SCRATCH];
     let mut children = [NONE; BRANCH_CHILDREN_SCRATCH];
@@ -1373,6 +1371,7 @@ fn branch_split_slot_for(index: usize, count: usize) -> usize {
     if index < evenly_spaced_count { 2 * index } else { BRANCH_SLOTS - (count - index) }
 }
 
+#[cfg(test)]
 fn branch_parts(words: &[u32; NODE_SLOTS]) -> (BranchKeys, BranchChildren, usize) {
     let (keys, children) = branch_values(words);
     let count = count_non_none(&words[BRANCH_SLOTS..]);
@@ -1403,14 +1402,17 @@ fn branch_child(keys: &[u32], key: u32) -> usize {
     previous.unwrap_or(first)
 }
 
+#[cfg(test)]
 fn first_branch_slot(children: &BranchChildren) -> Option<usize> {
     (0..BRANCH_SLOTS).find(|&slot| children[slot] != NONE)
 }
 
+#[cfg(test)]
 fn previous_branch_slot(children: &BranchChildren, before: usize) -> Option<usize> {
     (0..before.min(BRANCH_SLOTS)).rev().find(|&slot| children[slot] != NONE)
 }
 
+#[cfg(test)]
 fn next_branch_slot(children: &BranchChildren, from: usize) -> Option<usize> {
     (from..BRANCH_SLOTS).find(|&slot| children[slot] != NONE)
 }
@@ -1747,7 +1749,7 @@ mod tests {
         report_timing("fill", &tree, &pool, elapsed, entries as u64, max_nodes);
 
         let start = Instant::now();
-        for pair in 0..churn_pairs {
+        for _ in 0..churn_pairs {
             if entries == 0 {
                 let inserted = next_permuted_id(&mut old);
                 assert!(tree.insert(&mut pool, ExtentId::new(inserted)).unwrap());
@@ -1759,12 +1761,7 @@ mod tests {
                 let inserted = next_permuted_id(&mut old);
                 assert!(tree.insert(&mut pool, ExtentId::new(inserted)).unwrap());
             }
-
-            if pair % 1024 == 1023 {
-                pool.reclaim();
-            }
         }
-        pool.reclaim();
         let elapsed = start.elapsed();
         report_timing("churn", &tree, &pool, elapsed, churn_pairs * 2, max_nodes);
         println!(
@@ -1774,14 +1771,10 @@ mod tests {
         );
 
         let start = Instant::now();
-        for operation in 0..entries {
+        for _ in 0..entries {
             let value = next_permuted_id(&mut new);
             assert!(tree.remove(&mut pool, ExtentId::new(value)).unwrap());
-            if operation % 1024 == 1023 {
-                pool.reclaim();
-            }
         }
-        pool.reclaim();
         let elapsed = start.elapsed();
         assert!(tree.is_empty());
         report_timing("delete_all", &tree, &pool, elapsed, entries as u64, max_nodes);
@@ -1849,7 +1842,6 @@ mod tests {
         assert_eq!(collect(&tree, &pool), vec![0]);
         assert!(tree.remove(&mut pool, ExtentId::new(0)).unwrap());
         assert!(tree.is_empty());
-        pool.reclaim();
     }
 
     #[test]
@@ -1940,7 +1932,6 @@ mod tests {
         }
         assert_eq!(collect(&tree, &pool), (0..ROOT_LEAF_CAPACITY as u32 / 2).collect::<Vec<_>>());
         assert_eq!(tree.height, 0);
-        pool.reclaim();
     }
 
     fn tree_until_height_two(pool: &mut ExtentTreePool, stride: u32) -> DiskExtentTree {
@@ -1990,7 +1981,6 @@ mod tests {
         let removed: BTreeSet<u32> = removed.into_iter().collect();
         let expected: Vec<u32> = before.into_iter().filter(|key| !removed.contains(key)).collect();
         assert_eq!(collect(&tree, &pool), expected);
-        pool.reclaim();
     }
 
     #[test]
@@ -2034,7 +2024,6 @@ mod tests {
         let removed: BTreeSet<u32> = removed.into_iter().collect();
         let expected: Vec<u32> = before.into_iter().filter(|key| !removed.contains(key)).collect();
         assert_eq!(collect(&tree, &pool), expected);
-        pool.reclaim();
     }
 
     #[test]
@@ -2066,7 +2055,6 @@ mod tests {
             }
             assert!(tree.is_empty());
             assert!(!tree.remove(&mut pool, ExtentId::new(values[0])).unwrap());
-            pool.reclaim();
         }
     }
 

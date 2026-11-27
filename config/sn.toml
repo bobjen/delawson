@@ -14,10 +14,13 @@ max_extents = 1073741824
 # extent rows. Set true to rebuild those derived indexes from extent rows.
 repair_checkpoint_indexes = false
 
-# Ask ENs for their disk inventory and extent placement at these intervals.
+# Ask ENs for their disk inventory and check instance sync schedules this often.
 sync_loop_interval_sec = 1
 en_disk_sync_interval_sec = 30
-en_extent_sync_interval_sec = 120
+# Warm instance sync is frequent; cold sync is a full weekly reconciliation.
+en_warm_sync_interval_sec = 120
+en_cold_sync_interval_sec = 604800
+en_extent_sync_max_instances = 10000
 # Cap each disk's adjusted free space at this multiple of the average free fraction.
 capped_free_space = 1.0
 # Subtract this fraction of the average free-space share from each disk after the cap.

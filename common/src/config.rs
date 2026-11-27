@@ -885,9 +885,15 @@ pub struct SNConfig {
     /// Minimum interval between successful disk syncs with one EN.
     #[serde(default = "default_en_disk_sync_interval_sec")]
     pub en_disk_sync_interval_sec: u64,
-    /// Minimum interval between successful extent syncs with one EN.
-    #[serde(default = "default_en_extent_sync_interval_sec")]
-    pub en_extent_sync_interval_sec: u64,
+    /// Minimum interval between successful warm instance syncs with one EN.
+    #[serde(default = "default_en_warm_sync_interval_sec")]
+    pub en_warm_sync_interval_sec: u64,
+    /// Minimum interval between successful cold instance syncs with one EN.
+    #[serde(default = "default_en_cold_sync_interval_sec")]
+    pub en_cold_sync_interval_sec: u64,
+    /// Maximum number of extent instances to include in one EN sync request.
+    #[serde(default = "default_en_extent_sync_max_instances")]
+    pub en_extent_sync_max_instances: u32,
     /// Multiplier for the average free-space fraction used to cap each disk's
     /// adjusted free space. 1.0 caps each disk at the average fraction free.
     #[serde(default = "default_capped_free_space")]
@@ -912,8 +918,16 @@ fn default_en_disk_sync_interval_sec() -> u64 {
     30
 }
 
-fn default_en_extent_sync_interval_sec() -> u64 {
+fn default_en_warm_sync_interval_sec() -> u64 {
     120
+}
+
+fn default_en_cold_sync_interval_sec() -> u64 {
+    7 * 24 * 60 * 60
+}
+
+fn default_en_extent_sync_max_instances() -> u32 {
+    10_000
 }
 
 fn default_capped_free_space() -> f64 {
@@ -940,8 +954,14 @@ impl SNConfig {
         if self.en_disk_sync_interval_sec == 0 {
             return Err(Error::new("SN en_disk_sync_interval_sec must be positive"));
         }
-        if self.en_extent_sync_interval_sec == 0 {
-            return Err(Error::new("SN en_extent_sync_interval_sec must be positive"));
+        if self.en_warm_sync_interval_sec == 0 {
+            return Err(Error::new("SN en_warm_sync_interval_sec must be positive"));
+        }
+        if self.en_cold_sync_interval_sec == 0 {
+            return Err(Error::new("SN en_cold_sync_interval_sec must be positive"));
+        }
+        if self.en_extent_sync_max_instances == 0 {
+            return Err(Error::new("SN en_extent_sync_max_instances must be positive"));
         }
         if !self.capped_free_space.is_finite() || self.capped_free_space < 0.0 {
             return Err(Error::new("SN capped_free_space must be finite and nonnegative"));

@@ -376,6 +376,33 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
         Ok(())
     }
 
+    /// Release an allocated index while other pool allocations may run
+    /// concurrently.
+    ///
+    /// # Safety
+    /// The caller must own `index`, must have detached it from every data
+    /// structure that can access it, and must ensure no live `Block` handle
+    /// refers to it. The index must not be released more than once. After this
+    /// call succeeds, another allocator may immediately reuse the slot.
+    pub unsafe fn release_allocated(&self, index: u32) -> Result<()> {
+        if index >= self.max_blocks || index >= self.issued_blocks() {
+            return Err(Error::new("block pool index is outside the issued range"));
+        }
+        let (at, bit) = bit_at(index as usize);
+        let mask = 1u64 << bit;
+        let word = self.word(at);
+        let mut state = word.load(SeqCst);
+        loop {
+            if state & mask != 0 {
+                return Err(Error::new("block pool index is already free"));
+            }
+            match word.compare_exchange_weak(state, state | mask, SeqCst, SeqCst) {
+                Ok(_) => return Ok(()),
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
     /// Reserve one exact index. If `index` is beyond the issued range, initialize
     /// through it and leave the intervening indexes free. Requires exclusive pool
     /// access; a previously allocated or out-of-capacity index fails.

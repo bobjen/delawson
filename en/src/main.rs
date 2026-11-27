@@ -28,6 +28,7 @@ use common::block::Holds;
 use common::config::ENConfig;
 use common::crypto;
 use common::deletion::{Delete, Target, bad, read_soft_deleted};
+use common::extent_tree::{DiskExtentTree, ExtentTreePool};
 use common::framing::Framing;
 use common::ids::{DiskId, EnId, ExtentId, SnId};
 use common::offset::{ECoff, ELoff, ERoff};
@@ -56,6 +57,7 @@ const SERVES: &[Op] = &[
     Op::ForceSealExtent,
     Op::WriteDurable,
     Op::EnSyncDisks,
+    Op::EnSyncExtents,
 ];
 
 /// Cached SN keys, addressed by the exact extent creation second. The exact
@@ -673,6 +675,10 @@ struct Extents {
     extras: common::deletion::Extras<(SnId, ExtentId, TimeSec)>,
     extents: Vec<Extent>,
     at: HashMap<(SnId, ExtentId), usize>,
+    /// Extents on this EN disk grouped by the owning SN for cold sync.
+    by_sn: HashMap<SnId, DiskExtentTree>,
+    /// All per-SN trees on this EN share one node pool across local disks.
+    tree_pool: Option<Arc<ExtentTreePool>>,
     appends: Vec<Append>,
     /// Physical stage location to the logical append identity stored there.
     stage_index: BTreeMap<(journal::StageId, u32), StageAppend>,
@@ -805,15 +811,34 @@ impl JournalEvent {
 
 impl Extents {
     fn new() -> Extents {
+        Self::with_tree_pool(None)
+    }
+
+    fn with_tree_pool(tree_pool: Option<Arc<ExtentTreePool>>) -> Extents {
         Extents {
             extras: common::deletion::Extras::default(),
             extents: Vec::new(),
             at: HashMap::new(),
+            by_sn: HashMap::new(),
+            tree_pool,
             appends: Vec::new(),
             stage_index: BTreeMap::new(),
             stage: None,
             marks: HashMap::new(),
         }
+    }
+
+    fn index_extent(&mut self, sn: SnId, id: ExtentId, present: bool) -> Result<()> {
+        let Some(pool) = self.tree_pool.as_ref() else { return Ok(()) };
+        if present {
+            self.by_sn.entry(sn).or_default().insert(pool, id)?;
+        } else if let Some(tree) = self.by_sn.get_mut(&sn) {
+            tree.remove(pool, id)?;
+            if tree.is_empty() {
+                self.by_sn.remove(&sn);
+            }
+        }
+        Ok(())
     }
 
     fn remove_appends(&mut self, mut remove: impl FnMut(&Append) -> bool) {
@@ -1052,6 +1077,7 @@ impl Extents {
         } else {
             self.extras.remove(&key);
         }
+        self.index_extent(state.sn, state.id, !state.deletion.retired())?;
         self.marks.entry(key).or_default();
         Ok(place)
     }
@@ -1338,6 +1364,7 @@ impl Extents {
         if hard && !extent.deletion.retired() {
             assert!(self.extras.reclaim(&key, &mut extent.deletion, now));
             self.remove_appends(|append| append.extent == place);
+            self.index_extent(sn, id, false)?;
         }
         Ok(())
     }
@@ -1356,7 +1383,7 @@ impl Extents {
             return Ok(*place);
         }
         self.extents.push(Extent {
-            deletion: common::deletion::Flags::default(),
+            deletion: common::deletion::Flags::live(),
             sn_id: sn,
             id,
             created,
@@ -1368,6 +1395,7 @@ impl Extents {
             scn_first: ScnIndex::default(),
         });
         let place = self.extents.len() - 1;
+        self.index_extent(sn, id, true)?;
         self.at.insert((sn, id), place);
         Ok(place)
     }
@@ -1946,9 +1974,13 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(daily_cache: Arc<DailyKeyCache>, disk_capacity_bytes: u64) -> Disk {
+    fn new(
+        daily_cache: Arc<DailyKeyCache>,
+        tree_pool: Arc<ExtentTreePool>,
+        disk_capacity_bytes: u64,
+    ) -> Disk {
         Disk {
-            held: Mutex::new(Extents::new()),
+            held: Mutex::new(Extents::with_tree_pool(Some(tree_pool))),
             storage: RwLock::new(None),
             waiting: Mutex::new(HashMap::new()),
             appends: AtomicU64::new(0),
@@ -1992,7 +2024,9 @@ impl Disk {
                 if let Some(scn) = checkpoint.max_scn {
                     common::scn::merge(scn)?;
                 }
-                *held = checkpoint::decode(&checkpoint.data, Some(Arc::clone(&storage)))?;
+                let tree_pool = held.tree_pool.as_ref().map(Arc::clone);
+                *held =
+                    checkpoint::decode(&checkpoint.data, Some(Arc::clone(&storage)), tree_pool)?;
             }
             for record in records {
                 match record.op {
@@ -2863,7 +2897,8 @@ impl Disk {
 
 struct EN {
     config: ENConfig,
-    disks: RwLock<BTreeMap<DiskId, Arc<Disk>>>,
+    disks: RwLock<Vec<Option<Arc<Disk>>>>,
+    extent_tree_pool: Arc<ExtentTreePool>,
     _daily_cache: Arc<DailyKeyCache>,
     accepting: AtomicBool,
     startup_stop: AtomicBool,
@@ -2875,23 +2910,27 @@ struct EN {
 impl EN {
     fn new(config: ENConfig) -> EN {
         let daily_cache = Arc::new(DailyKeyCache::new());
+        // One shared virtual node array serves every per-SN tree on every disk.
+        // At 128 bytes per node this reserves 64 GiB of address space and
+        // enough nodes for the full ExtentId space at the tree's load factor.
+        let extent_tree_pool =
+            Arc::new(ExtentTreePool::new(1 << 29).expect("reserve EN extent-index virtual array"));
         #[cfg(not(test))]
-        let disks: BTreeMap<DiskId, Arc<Disk>> = BTreeMap::new();
+        let disks: Vec<Option<Arc<Disk>>> = Vec::new();
         #[cfg(test)]
         let disks = (0..5)
             .map(|id| {
-                (
-                    DiskId::new(id),
-                    Arc::new(Disk::new(
-                        Arc::clone(&daily_cache),
-                        u64::from(id + 1) * 1024 * 1024 * 1024,
-                    )),
-                )
+                Some(Arc::new(Disk::new(
+                    Arc::clone(&daily_cache),
+                    Arc::clone(&extent_tree_pool),
+                    u64::from(id + 1) * 1024 * 1024 * 1024,
+                )))
             })
             .collect();
         EN {
             config,
             disks: RwLock::new(disks),
+            extent_tree_pool,
             _daily_cache: daily_cache,
             accepting: AtomicBool::new(false),
             startup_stop: AtomicBool::new(false),
@@ -2905,7 +2944,8 @@ impl EN {
         self.disks
             .read()
             .expect("EN disks")
-            .get(&id)
+            .get(id.get() as usize)
+            .and_then(Option::as_ref)
             .cloned()
             .ok_or_else(|| Error::new(format!("no disk {id} here")))
     }
@@ -2934,13 +2974,18 @@ impl EN {
         let mut roster = roster::DiskRoster::open(&roster_dir)?;
         roster.reconcile(&process.config.disks)?;
 
-        let mut disks = BTreeMap::new();
+        let mut disks = Vec::new();
         for configured in &process.config.disks {
             let id = DiskId::new(configured.id);
-            disks.insert(
-                id,
-                Arc::new(Disk::new(Arc::clone(&self._daily_cache), configured.capacity_bytes)),
-            );
+            let at = id.get() as usize;
+            if disks.len() <= at {
+                disks.resize_with(at + 1, || None);
+            }
+            disks[at] = Some(Arc::new(Disk::new(
+                Arc::clone(&self._daily_cache),
+                Arc::clone(&self.extent_tree_pool),
+                configured.capacity_bytes,
+            )));
         }
         *self.disks.write().expect("EN disks") = disks;
 
@@ -2961,7 +3006,7 @@ impl EN {
         }
 
         let mut sn_ids = HashSet::new();
-        for disk in self.disks.read().expect("EN disks").values() {
+        for disk in self.disks.read().expect("EN disks").iter().flatten() {
             sn_ids.extend(disk.sn_ids());
         }
         let current = TimeSec::now();
@@ -3067,6 +3112,7 @@ impl Service for EN {
             Op::ReadExtent => reply.send(self.read(process, &request)),
             Op::ForceSealExtent => self.seal_wait(process, &request, reply),
             Op::EnSyncDisks => self.sync_disks(process, &request, reply),
+            Op::EnSyncExtents => self.sync_extents(&request, reply),
             _ => reply.send(server::unbuilt(process, SERVES, &request)),
         }
     }
@@ -3074,7 +3120,9 @@ impl Service for EN {
     fn status(&self, process: &Process) -> Vec<String> {
         let mut lines =
             vec![format!("startup {}", self.startup_status.lock().expect("startup status"))];
-        for (id, disk) in self.disks.read().expect("EN disks").iter() {
+        for (at, disk) in self.disks.read().expect("EN disks").iter().enumerate() {
+            let Some(disk) = disk else { continue };
+            let id = DiskId::new(at as u16);
             lines.push(format!("disk {id}"));
             for line in disk.status(process, &self.config) {
                 lines.push(format!("  {line}"));
@@ -3103,12 +3151,12 @@ impl EN {
             return reply.send(bad(error));
         }
 
-        let configured: HashSet<_> =
-            process.config.disks.iter().map(|disk| DiskId::new(disk.id)).collect();
         let disks = self.disks.read().expect("EN disks");
-        let mut rows = Vec::with_capacity(disks.len());
-        for (&id, disk) in disks.iter() {
-            if !configured.contains(&id) {
+        let mut rows = Vec::with_capacity(disks.iter().filter(|disk| disk.is_some()).count());
+        for (at, disk) in disks.iter().enumerate() {
+            let Some(disk) = disk else { continue };
+            let id = DiskId::new(at as u16);
+            if !process.config.disks.iter().any(|configured| configured.id == id.get()) {
                 loge!("EN disk sync found an unconfigured disk", "sn {sn}, disk {id}");
             }
             let status = if disk.storage.read().expect("disk storage").is_some() {
@@ -3125,11 +3173,222 @@ impl EN {
         }
         for configured in &process.config.disks {
             let id = DiskId::new(configured.id);
-            if !disks.contains_key(&id) {
+            if disks.get(id.get() as usize).is_none_or(Option::is_none) {
                 loge!("EN disk sync cannot find a configured disk", "sn {sn}, disk {id}");
             }
         }
         reply.send(Resp::from_args(Status::Ok, rows).to(request));
+    }
+
+    fn sync_extents(&self, request: &Req, reply: Reply) {
+        let (mut payload, rest) =
+            match structure(&request.args(), Op::EnSyncExtents, "an EN instance-sync request") {
+                Ok(value) => value,
+                Err(error) => return reply.send(bad(error)),
+            };
+        let sn = match payload.sn_id() {
+            Ok(sn) => sn,
+            Err(error) => return reply.send(bad(error)),
+        };
+        let kind = match payload.number_u8() {
+            Ok(kind @ (1 | 2)) => kind,
+            Ok(_) => {
+                return reply.send(Resp::error(Status::BadRequest, "unknown instance sync kind"));
+            }
+            Err(error) => return reply.send(bad(error)),
+        };
+        let max_instances = match payload.number_u32() {
+            Ok(0) => {
+                return reply.send(Resp::error(Status::BadRequest, "zero instance sync limit"));
+            }
+            Ok(maximum) => maximum,
+            Err(error) => return reply.send(bad(error)),
+        };
+        let sync_time = match payload.time_sec() {
+            Ok(time) => time,
+            Err(error) => return reply.send(bad(error)),
+        };
+        let sync_scn = match payload.scn() {
+            Ok(scn) => scn,
+            Err(error) => return reply.send(bad(error)),
+        };
+        let count = match payload.number_u64() {
+            Ok(count) => match usize::try_from(count) {
+                Ok(count) => count,
+                Err(_) => {
+                    return reply.send(Resp::error(
+                        Status::BadRequest,
+                        "instance sync disk count overflow",
+                    ));
+                }
+            },
+            Err(error) => return reply.send(bad(error)),
+        };
+        if count > payload.remaining() / 2 {
+            return reply
+                .send(Resp::error(Status::BadRequest, "instance sync disk count exceeds request"));
+        }
+        let mut requested: Vec<Option<(TimeSec, Scn, ExtentId)>> = Vec::new();
+        for _ in 0..count {
+            let parsed = payload.nested(Op::EnInstanceSyncDisk, "an instance-sync disk", |row| {
+                let disk = row.disk_id()?;
+                let timestamp = row.time_sec()?;
+                let scn = row.scn()?;
+                let start = row.extent_id()?;
+                if start.is_none() {
+                    return Err(Error::new("instance-sync cursor has no starting extent"));
+                }
+                Ok((disk, timestamp, scn, start))
+            });
+            let (disk, timestamp, scn, start) = match parsed {
+                Ok(row) => row,
+                Err(error) => return reply.send(bad(error)),
+            };
+            if disk.is_none() {
+                return reply
+                    .send(Resp::error(Status::BadRequest, "instance sync names the NONE disk ID"));
+            }
+            let at = disk.get() as usize;
+            if requested.len() <= at {
+                requested.resize_with(at + 1, || None);
+            }
+            if requested[at].replace((timestamp, scn, start)).is_some() {
+                return reply.send(Resp::error(Status::BadRequest, "instance sync repeats a disk"));
+            }
+        }
+        if !rest.is_empty() {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "instance-sync request has trailing fields",
+            ));
+        }
+        if let Err(error) = payload.done() {
+            return reply.send(bad(error));
+        }
+
+        let disks = self.disks.read().expect("EN disks");
+        let all: Vec<_> = if count == 0 {
+            disks
+                .iter()
+                .enumerate()
+                .filter_map(|(at, disk)| disk.as_ref().map(|_| DiskId::new(at as u16)))
+                .collect()
+        } else {
+            requested
+                .iter()
+                .enumerate()
+                .filter_map(|(at, request)| request.map(|_| DiskId::new(at as u16)))
+                .collect()
+        };
+        let mut replies = Vec::new();
+        if kind == 2 {
+            let maximum = (max_instances as usize).clamp(1, 10_000);
+            let mut emitted = 0usize;
+            'disks: for id in all.iter().copied() {
+                let at = id.get() as usize;
+                let start = requested
+                    .get(at)
+                    .copied()
+                    .flatten()
+                    .map_or(ExtentId::FIRST, |(_, _, start)| start);
+                let disk = disks.get(at).and_then(Option::as_ref);
+                let available =
+                    disk.is_some_and(|disk| disk.storage.read().expect("disk storage").is_some());
+                if !available {
+                    if disk.is_none() {
+                        loge!("EN instance sync cannot find requested disk", "sn {sn}, disk {id}");
+                    }
+                    let mut row = StructWriter::new();
+                    row.disk_id(id);
+                    row.flag(false);
+                    row.extent_id(start);
+                    row.flag(true);
+                    replies.push(row.finish(Op::EnInstanceSyncDiskDone));
+                    break 'disks;
+                }
+
+                let disk = disk.expect("available EN disk");
+                let held = disk.held.lock().expect("extents");
+                let mut ids = Vec::new();
+                if let (Some(tree), Some(pool)) = (held.by_sn.get(&sn), held.tree_pool.as_ref()) {
+                    tree.for_each_range(pool, start, ExtentId::new(u32::MAX - 1), |extent| {
+                        ids.push(extent);
+                        ids.len() <= maximum.saturating_sub(emitted)
+                    });
+                }
+                let remaining = maximum.saturating_sub(emitted);
+                let complete = ids.len() <= remaining;
+                let served = if complete { ids.len() } else { remaining };
+                for extent_id in ids.iter().take(served).copied() {
+                    let Some(&place) = held.at.get(&(sn, extent_id)) else {
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            format!("EN disk extent index is inconsistent for {sn}/{extent_id}"),
+                        ));
+                    };
+                    let extent = &held.extents[place];
+                    let mut row = StructWriter::new();
+                    row.disk_id(id);
+                    row.extent_id(extent.id);
+                    row.time_sec(extent.created);
+                    row.number_u8(extent.deletion.bits());
+                    row.flag(extent.sealed);
+                    row.eloff(extent.logical_end);
+                    row.ecoff(extent.end);
+                    row.eroff(extent.records);
+                    row.number_u8(common::instance::STAGED);
+                    replies.push(row.finish(Op::EnInstanceSyncExtent));
+                }
+                emitted += served;
+                let mut row = StructWriter::new();
+                row.disk_id(id);
+                row.flag(complete);
+                if !complete {
+                    let next = ids[served];
+                    row.extent_id(next);
+                }
+                row.flag(false);
+                replies.push(row.finish(Op::EnInstanceSyncDiskDone));
+                if !complete {
+                    break 'disks;
+                }
+                drop(held);
+            }
+        } else {
+            for id in all {
+                let at = id.get() as usize;
+                let requested_cursor = requested.get(at).copied().flatten();
+                let disk = disks.get(at).and_then(Option::as_ref);
+                let available =
+                    disk.is_some_and(|disk| disk.storage.read().expect("disk storage").is_some());
+                let can_warm_sync = if let (Some((_, requested_scn, _)), Some(disk), true) =
+                    (requested_cursor, disk, available)
+                {
+                    let storage = disk.storage.read().expect("disk storage");
+                    let checkpoint_scn = storage
+                        .as_ref()
+                        .and_then(|storage| storage.latest_checkpoint())
+                        .and_then(|checkpoint| checkpoint.max_scn);
+                    checkpoint_scn.is_none_or(|checkpoint| {
+                        requested_scn.compare(checkpoint) != std::cmp::Ordering::Less
+                    })
+                } else {
+                    false
+                };
+                let needs_cold_sync = requested_cursor.is_none() || !available || !can_warm_sync;
+                let has_payload = !needs_cold_sync;
+                let mut row = StructWriter::new();
+                row.disk_id(id);
+                row.flag(has_payload);
+                if has_payload {
+                    row.time_sec(sync_time);
+                    row.scn(sync_scn);
+                }
+                row.flag(needs_cold_sync);
+                replies.push(row.finish(Op::EnInstanceSyncReply));
+            }
+        }
+        reply.send(Resp::from_args(Status::Ok, replies).to(request));
     }
 
     fn write_durable(&self, process: &Process, request: Req, reply: Reply) {

@@ -1,13 +1,14 @@
 //! SN application checkpoint codec.
-use super::extent_tree::DiskExtentTree;
 use super::{
     DeleteTask, DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
     FailureDomainLevel, FailureDomainMap, MAX_STREAMS, PendingDelete, SNState, Stream,
 };
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
+use common::extent_tree::DiskExtentTree;
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StreamId};
 use common::info::StreamName;
 use common::offset::{ECoff, ELoff, ERoff, SRoff};
+use common::scn::Scn;
 use common::time::{TimeIntSec32, TimeIntSec64, TimeSec};
 use common::{Error, Op, Result};
 use raft::codec;
@@ -120,28 +121,59 @@ struct EnDiskRow {
     total_bytes: f64,
     used_bytes: f64,
     status: u8,
+    warm_next_sync: u64,
+    warm_scn: u64,
+    warm_start_extent: u32,
+    cold_next_sync: u64,
+    cold_scn: u64,
+    cold_start_extent: u32,
 }
 impl codec::Wire for EnDiskRow {
     fn write(&self, writer: &mut common::StructWriter) {
-        writer.nested(Op::SnCkEnDiskDouble, |writer| {
+        writer.nested(Op::SnCkEnDiskSync, |writer| {
             writer.number_u64(self.id);
             writer.number_f64(self.total_bytes);
             writer.number_f64(self.used_bytes);
             writer.number_u8(self.status);
+            writer.number_u64(self.warm_next_sync);
+            writer.number_u64(self.warm_scn);
+            writer.number_u32(self.warm_start_extent);
+            writer.number_u64(self.cold_next_sync);
+            writer.number_u64(self.cold_scn);
+            writer.number_u32(self.cold_start_extent);
         });
     }
 
     fn read(reader: &mut common::StructReader<'_>) -> Result<Self> {
         reader.nested_any(|op, reader| {
             let id = reader.number_u64()?;
-            let (total_bytes, used_bytes) = match op {
+            let (total_bytes, used_bytes, status, warm, cold) = match op {
                 // Keep accepting checkpoints written before disk-space values
                 // moved to doubles.
-                Op::SnCkEnDisk => (reader.number_u64()? as f64, reader.number_u64()? as f64),
-                Op::SnCkEnDiskDouble => (reader.number_f64()?, reader.number_f64()?),
+                Op::SnCkEnDisk => {
+                    let total = reader.number_u64()? as f64;
+                    let used = reader.number_u64()? as f64;
+                    let status = reader.number_u8()?;
+                    let cursor = (0, 0, 0);
+                    (total, used, status, cursor, cursor)
+                }
+                Op::SnCkEnDiskDouble => {
+                    let total = reader.number_f64()?;
+                    let used = reader.number_f64()?;
+                    let status = reader.number_u8()?;
+                    let cursor = (0, 0, 0);
+                    (total, used, status, cursor, cursor)
+                }
+                Op::SnCkEnDiskSync => {
+                    let total = reader.number_f64()?;
+                    let used = reader.number_f64()?;
+                    let status = reader.number_u8()?;
+                    let warm = (reader.number_u64()?, reader.number_u64()?, reader.number_u32()?);
+                    let cold = (reader.number_u64()?, reader.number_u64()?, reader.number_u32()?);
+                    (total, used, status, warm, cold)
+                }
                 _ => return Err(Error::new("invalid SN checkpoint EN disk row")),
             };
-            let status = reader.number_u8()?;
             if !total_bytes.is_finite()
                 || total_bytes < 0.0
                 || !used_bytes.is_finite()
@@ -149,7 +181,18 @@ impl codec::Wire for EnDiskRow {
             {
                 return Err(Error::new("invalid SN checkpoint EN disk space value"));
             }
-            Ok(Self { id, total_bytes, used_bytes, status })
+            Ok(Self {
+                id,
+                total_bytes,
+                used_bytes,
+                status,
+                warm_next_sync: warm.0,
+                warm_scn: warm.1,
+                warm_start_extent: warm.2,
+                cold_next_sync: cold.0,
+                cold_scn: cold.1,
+                cold_start_extent: cold.2,
+            })
         })
     }
 }
@@ -217,11 +260,12 @@ impl codec::Wire for DiskUsageDiskRow {
 struct EnStateRow {
     id: u64,
     last_disk_sync: Option<u64>,
-    last_extent_sync: Option<u64>,
+    next_warm_sync: Option<u64>,
+    next_cold_sync: Option<u64>,
     disks: Vec<EnDiskRow>,
     retired_disks: Vec<u64>,
 }
-raft::wire_struct!(EnStateRow, SnCkEnState, {id,last_disk_sync,last_extent_sync,disks,retired_disks});
+raft::wire_struct!(EnStateRow, SnCkEnState, {id,last_disk_sync,next_warm_sync,next_cold_sync,disks,retired_disks});
 
 struct ExtentIndex(u32);
 
@@ -294,9 +338,10 @@ struct ExtentRow {
     records: u64,
     created: u64,
     disks: Vec<DiskIndex>,
+    instance_flags: Vec<u8>,
     extra: Option<ExtExtra>,
 }
-raft::wire_struct!(ExtentRow, SnCkExtent, {id,flags,sealed,logical,compressed,records,created,disks,extra});
+raft::wire_struct!(ExtentRow, SnCkExtent, {id,flags,sealed,logical,compressed,records,created,disks,instance_flags,extra});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiskIndex(u32);
@@ -531,26 +576,30 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
     ens.sort_unstable_by_key(|(id, _)| **id);
     let start = section_start(file, Op::SnCkEnStates, ens.len() as u64)?;
     for (&id, en) in ens {
-        let mut disks: Vec<_> = en.disks.iter().collect();
-        disks.sort_unstable_by_key(|(disk, _)| **disk);
-        let disks = disks
-            .into_iter()
-            .map(|(&id, info)| EnDiskRow {
+        let disks = en
+            .disks
+            .iter()
+            .map(|(id, info)| EnDiskRow {
                 id: u64::from(id.get()),
                 total_bytes: info.total_bytes,
                 used_bytes: info.used_bytes,
                 status: info.status as u8,
+                warm_next_sync: info.warm.next_sync.number(),
+                warm_scn: info.warm.scn.number(),
+                warm_start_extent: info.warm.start_extent.get(),
+                cold_next_sync: info.cold.next_sync.number(),
+                cold_scn: info.cold.scn.number(),
+                cold_start_extent: info.cold.start_extent.get(),
             })
             .collect();
-        let mut retired_disks: Vec<_> =
-            en.retired_disks.iter().map(|id| u64::from(id.get())).collect();
-        retired_disks.sort_unstable();
+        let retired_disks = en.disks.retired_ids().map(|id| u64::from(id.get())).collect();
         write_piece(
             file,
             &EnStateRow {
                 id: id.get(),
                 last_disk_sync: en.last_disk_sync.map(TimeSec::number),
-                last_extent_sync: en.last_extent_sync.map(TimeSec::number),
+                next_warm_sync: en.next_warm_sync.map(TimeSec::number),
+                next_cold_sync: en.next_cold_sync.map(TimeSec::number),
                 disks,
                 retired_disks,
             },
@@ -703,6 +752,7 @@ fn write_extents(
                     records: extent.records.number(),
                     created: extent.created.number(),
                     disks: disk_indices(&extent.disks, disks)?,
+                    instance_flags: extent.instance_flags.clone(),
                     extra: ext_extra(extras, extent)?,
                 });
             }
@@ -723,7 +773,7 @@ fn write_disk_extent_indexes(
     let mut disks: Vec<_> = indexes
         .ens
         .iter()
-        .flat_map(|(&en, en_indexes)| en_indexes.disks.keys().map(move |&disk| (en, disk)))
+        .flat_map(|(&en, en_indexes)| en_indexes.iter().map(move |(disk, _)| (en, disk)))
         .collect();
     disks.sort_unstable();
 
@@ -1172,7 +1222,11 @@ fn read_ens(file: &mut File, range: Range) -> Result<Vec<(EnId, DiskId)>> {
         let row: EnRow = read_piece(file, &mut section.left)?;
         let en = EnId::new(row.id);
         for disk in row.disks {
-            disks.push((en, DiskId::of_number(disk)?));
+            let disk = DiskId::of_number(disk)?;
+            if disk.is_none() {
+                return Err(Error::new("SN checkpoint EN roster contains the NONE disk ID"));
+            }
+            disks.push((en, disk));
         }
     }
     if section.left != 0 || disks.len() > u32::MAX as usize {
@@ -1194,7 +1248,8 @@ fn read_en_states(
         let id = EnId::of_number(row.id)?;
         let mut en = EnInfo {
             last_disk_sync: row.last_disk_sync.map(TimeSec::new),
-            last_extent_sync: row.last_extent_sync.map(TimeSec::new),
+            next_warm_sync: row.next_warm_sync.map(TimeSec::new),
+            next_cold_sync: row.next_cold_sync.map(TimeSec::new),
             ..EnInfo::default()
         };
         for disk in row.disks {
@@ -1206,6 +1261,16 @@ fn read_en_states(
                 total_bytes: disk.total_bytes,
                 used_bytes: disk.used_bytes,
                 status: EnDiskStatus::from_code(disk.status)?,
+                warm: super::EnInstanceSyncCursor {
+                    next_sync: TimeSec::new(disk.warm_next_sync),
+                    scn: Scn::new(disk.warm_scn),
+                    start_extent: ExtentId::new(disk.warm_start_extent),
+                },
+                cold: super::EnInstanceSyncCursor {
+                    next_sync: TimeSec::new(disk.cold_next_sync),
+                    scn: Scn::new(disk.cold_scn),
+                    start_extent: ExtentId::new(disk.cold_start_extent),
+                },
             };
             if en.disks.insert(disk_id, info).is_some() {
                 return Err(Error::new("duplicate SN checkpoint EN disk state"));
@@ -1216,9 +1281,15 @@ fn read_en_states(
             if !known_disks.contains(&(id, disk_id)) {
                 return Err(Error::new("SN checkpoint retired disk is outside the disk roster"));
             }
-            if en.disks.contains_key(&disk_id) || !en.retired_disks.insert(disk_id) {
+            if en.disks.contains_key(disk_id) || en.disks.retire(disk_id) {
                 return Err(Error::new("duplicate or active SN checkpoint retired disk"));
             }
+        }
+        let recorded_next_warm = en.next_warm_sync;
+        let recorded_next_cold = en.next_cold_sync;
+        super::recompute_en_sync_due_times(&mut en);
+        if en.next_warm_sync != recorded_next_warm || en.next_cold_sync != recorded_next_cold {
+            return Err(Error::new("SN checkpoint EN sync minima do not match its disks"));
         }
         if state.ens.insert(id, en).is_some() {
             return Err(Error::new("duplicate SN checkpoint EN state"));
@@ -1288,7 +1359,7 @@ fn read_disk_usage(
             let ready = state
                 .ens
                 .get(&en)
-                .and_then(|en| en.disks.get(&disk))
+                .and_then(|en| en.disks.get(disk))
                 .is_some_and(|disk| disk.status == EnDiskStatus::Ready);
             if ready {
                 // A ready disk keeps a one-byte minimum weight, even when the
@@ -1333,6 +1404,11 @@ fn restore_extent(
         return Err(Error::new("invalid SN checkpoint extent flags"));
     }
     let disks = remap_disks(row.disks, old_to_new)?;
+    if row.instance_flags.len() != disks.len()
+        || row.instance_flags.iter().any(|flags| flags & !common::instance::ALL != 0)
+    {
+        return Err(Error::new("SN checkpoint extent instance flags do not match its disks"));
+    }
     let created = TimeSec::new(row.created);
     let extent = ExtentData {
         deletion: flags,
@@ -1343,6 +1419,7 @@ fn restore_extent(
         records: ERoff::of_number(row.records)?,
         created,
         disks,
+        instance_flags: row.instance_flags,
     };
     table.restore(id, Extent::from_data(extent))?;
     let extra = if let Some(extra) = row.extra {
@@ -2027,14 +2104,14 @@ pub(super) fn read_state_with_workers(
         index_mismatches,
     )?;
     for (&en_id, en) in &state.ens {
-        for (&disk_id, info) in &en.disks {
+        for (disk_id, info) in en.disks.iter() {
             if info.status == EnDiskStatus::Deleted
                 && !state.disk_extent_indexes.has_instances((en_id, disk_id))
             {
                 return Err(Error::new("SN checkpoint deleted disk has no indexed instances"));
             }
         }
-        for &disk_id in &en.retired_disks {
+        for disk_id in en.disks.retired_ids() {
             if state.disk_extent_indexes.has_instances((en_id, disk_id)) {
                 return Err(Error::new("SN checkpoint retired disk still has indexed instances"));
             }

@@ -3,13 +3,17 @@ use super::*;
 
 const VERSION: u16 = 1;
 
-pub(super) fn decode(data: &[u8], stage: Option<Arc<journal::DiskFiles>>) -> Result<Extents> {
+pub(super) fn decode(
+    data: &[u8],
+    stage: Option<Arc<journal::DiskFiles>>,
+    tree_pool: Option<Arc<common::extent_tree::ExtentTreePool>>,
+) -> Result<Extents> {
     let mut input = ReadCheckpoint { bytes: data, at: 0 };
     if input.u16()? != VERSION {
         return Err(Error::new("unsupported EN checkpoint state version"));
     }
     let extent_count = input.count("EN checkpoint extents")?;
-    let mut extents = Extents::new();
+    let mut extents = Extents::with_tree_pool(tree_pool);
     extents.stage = stage;
     let mut marks = Vec::with_capacity(extent_count);
     for _ in 0..extent_count {
@@ -189,7 +193,7 @@ pub(super) fn write_next(storage: &Arc<journal::DiskFiles>) -> Result<()> {
     let previous = storage.latest_checkpoint();
     let mut max_scn = previous.as_ref().and_then(|checkpoint| checkpoint.max_scn);
     let mut state = if let Some(previous) = previous {
-        decode(&previous.data, Some(Arc::clone(storage)))?
+        decode(&previous.data, Some(Arc::clone(storage)), None)?
     } else {
         let mut empty = Extents::new();
         empty.stage = Some(Arc::clone(storage));

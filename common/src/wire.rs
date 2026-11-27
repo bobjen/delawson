@@ -400,6 +400,13 @@ ops! {
     SnCkDiskUsageDiskDouble = 226, "sn-checkpoint-disk-usage-disk-double";
     EnSyncDiskDouble = 227, "en-sync-disk-double";
     SnCkEnDiskDouble = 228, "sn-checkpoint-en-disk-double";
+    EnInstanceSyncDisk = 229, "en-instance-sync-disk";
+    SnEnInstanceSync = 231, "sn-en-instance-sync";
+    SnEnWarmStale = 232, "sn-en-warm-stale";
+    SnCkEnDiskSync = 233, "sn-checkpoint-en-disk-sync";
+    EnInstanceSyncReply = 234, "en-instance-sync-reply";
+    EnInstanceSyncExtent = 235, "en-instance-sync-extent";
+    EnInstanceSyncDiskDone = 236, "en-instance-sync-disk-done";
 }
 
 impl std::fmt::Display for Op {

@@ -7,7 +7,7 @@
 use common::config::ProcessDiskConfig;
 use common::ids::DiskId;
 use common::{Error, Op, Result, logw};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ struct DiskRecord {
 pub(crate) struct DiskRoster {
     dir: PathBuf,
     journal: File,
-    records: BTreeMap<DiskId, DiskRecord>,
+    records: Vec<Option<DiskRecord>>,
     sequence: u64,
     has_checkpoint: bool,
 }
@@ -84,7 +84,7 @@ impl DiskRoster {
             (None, false)
         };
         let checkpoint_sequence = checkpoint.as_ref().map_or(0, |(sequence, _)| *sequence);
-        let mut records = checkpoint.map_or_else(BTreeMap::new, |(_, records)| records);
+        let mut records = checkpoint.map_or_else(Vec::new, |(_, records)| records);
 
         let mut at = JOURNAL_HEADER;
         let mut valid_end = at;
@@ -149,11 +149,14 @@ impl DiskRoster {
             return Err(Error::new("EN process.toml must list at least one disk"));
         }
 
-        let mut by_id = BTreeMap::new();
+        let mut by_id: Vec<Option<DiskRecord>> = Vec::new();
         let mut device_ids = BTreeSet::new();
         let mut paths = BTreeSet::new();
         for disk in configured {
             let id = DiskId::new(disk.id);
+            if id.is_none() {
+                return Err(Error::new("EN disk ID cannot be the NONE sentinel"));
+            }
             if disk.device_identity.trim().is_empty() {
                 return Err(Error::new(format!("EN disk {id} has an empty device_identity")));
             }
@@ -183,7 +186,11 @@ impl DiskRoster {
                 capacity_bytes: disk.capacity_bytes,
                 state: DiskState::Active,
             };
-            if by_id.insert(id, record).is_some() {
+            let at = id.get() as usize;
+            if by_id.len() <= at {
+                by_id.resize_with(at + 1, || None);
+            }
+            if by_id[at].replace(record).is_some() {
                 return Err(Error::new(format!("EN process.toml lists disk {id} more than once")));
             }
             if !device_ids.insert(disk.device_identity.as_str()) {
@@ -197,14 +204,15 @@ impl DiskRoster {
             }
         }
 
-        for (id, old) in &self.records {
+        for (at, old) in self.records.iter().enumerate() {
+            let Some(old) = old else { continue };
+            let id = DiskId::new(at as u16);
             if old.state == DiskState::Retired {
-                if by_id.contains_key(id) {
-                    return Err(Error::new(format!("retired EN disk ID {id} cannot be reused")));
-                }
+                // The EN owns the current association for this slot. Reusing a
+                // retired DiskId is valid; SN will cold-sync its contents.
                 continue;
             }
-            let Some(new) = by_id.get(id) else {
+            let Some(new) = by_id.get(at).and_then(Option::as_ref) else {
                 return Err(Error::new(format!(
                     "EN disk {id} is in the durable roster but missing from process.toml"
                 )));
@@ -217,11 +225,10 @@ impl DiskRoster {
         }
 
         let mut changed = Vec::new();
-        for (id, configured_record) in by_id {
-            match self.records.get(&id) {
-                Some(old) if old.state == DiskState::Retired => {
-                    return Err(Error::new(format!("retired EN disk ID {id} cannot be reused")));
-                }
+        for (at, configured_record) in by_id.into_iter().enumerate() {
+            let Some(configured_record) = configured_record else { continue };
+            match self.records.get(at).and_then(Option::as_ref) {
+                Some(old) if old.state == DiskState::Retired => changed.push(configured_record),
                 Some(old) if old.capacity_bytes == configured_record.capacity_bytes => {}
                 Some(_) | None => changed.push(configured_record),
             }
@@ -288,9 +295,15 @@ impl DiskRoster {
     }
 }
 
-fn apply_record(records: &mut BTreeMap<DiskId, DiskRecord>, record: DiskRecord) -> Result<()> {
-    if let Some(old) = records.get(&record.id) {
-        if old.device_identity != record.device_identity || old.path != record.path {
+fn apply_record(records: &mut Vec<Option<DiskRecord>>, record: DiskRecord) -> Result<()> {
+    if record.id.is_none() {
+        return Err(Error::new("EN disk roster record contains the NONE disk ID"));
+    }
+    let at = record.id.get() as usize;
+    if let Some(old) = records.get(at).and_then(Option::as_ref) {
+        if (old.state != DiskState::Retired || record.state == DiskState::Retired)
+            && (old.device_identity != record.device_identity || old.path != record.path)
+        {
             return Err(Error::new(format!(
                 "EN disk {} changed identity or path in its durable journal",
                 record.id
@@ -300,7 +313,10 @@ fn apply_record(records: &mut BTreeMap<DiskId, DiskRecord>, record: DiskRecord) 
             return Err(Error::new(format!("retired EN disk {} was reactivated", record.id)));
         }
     }
-    records.insert(record.id, record);
+    if records.len() <= at {
+        records.resize_with(at + 1, || None);
+    }
+    records[at] = Some(record);
     Ok(())
 }
 
@@ -349,15 +365,16 @@ fn encode_record_fields(bytes: &mut Vec<u8>, record: &DiskRecord) -> Result<()> 
     Ok(())
 }
 
-fn encode_checkpoint(sequence: u64, records: &BTreeMap<DiskId, DiskRecord>) -> Result<Vec<u8>> {
-    let count = u32::try_from(records.len()).map_err(|_| Error::new("too many EN disks"))?;
+fn encode_checkpoint(sequence: u64, records: &[Option<DiskRecord>]) -> Result<Vec<u8>> {
+    let count = u32::try_from(records.iter().filter(|record| record.is_some()).count())
+        .map_err(|_| Error::new("too many EN disks"))?;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(CHECKPOINT_MAGIC);
     bytes.extend_from_slice(&Op::EnCkDiskRoster.code().to_le_bytes());
     bytes.extend_from_slice(&VERSION.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&count.to_le_bytes());
-    for record in records.values() {
+    for record in records.iter().flatten() {
         bytes.extend_from_slice(&Op::EnCkDiskRecord.code().to_le_bytes());
         encode_record_fields(&mut bytes, record)?;
     }
@@ -375,12 +392,12 @@ fn encode_checkpoint(sequence: u64, records: &BTreeMap<DiskId, DiskRecord>) -> R
     Ok(bytes)
 }
 
-fn read_checkpoint(path: &Path) -> Result<(u64, BTreeMap<DiskId, DiskRecord>)> {
+fn read_checkpoint(path: &Path) -> Result<(u64, Vec<Option<DiskRecord>>)> {
     let bytes = fs::read(path)?;
     read_checkpoint_bytes(&bytes)
 }
 
-fn read_checkpoint_bytes(bytes: &[u8]) -> Result<(u64, BTreeMap<DiskId, DiskRecord>)> {
+fn read_checkpoint_bytes(bytes: &[u8]) -> Result<(u64, Vec<Option<DiskRecord>>)> {
     if bytes.len() < 8 + 2 + 2 + 8 + 4 + CHECKPOINT_FOOTER
         || &bytes[..8] != CHECKPOINT_MAGIC
         || u16::from_le_bytes(bytes[8..10].try_into().unwrap()) != Op::EnCkDiskRoster.code()
@@ -402,11 +419,18 @@ fn read_checkpoint_bytes(bytes: &[u8]) -> Result<(u64, BTreeMap<DiskId, DiskReco
     let sequence = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
     let mut input = Input { bytes: &bytes[..footer_at], at: 24 };
-    let mut records = BTreeMap::new();
+    let mut records = Vec::new();
     for _ in 0..count {
         input.op(Op::EnCkDiskRecord)?;
         let record = input.record_fields()?;
-        if records.insert(record.id, record).is_some() {
+        if record.id.is_none() {
+            return Err(Error::new("EN disk roster checkpoint contains the NONE disk ID"));
+        }
+        let at = record.id.get() as usize;
+        if records.len() <= at {
+            records.resize_with(at + 1, || None);
+        }
+        if records[at].replace(record).is_some() {
             return Err(Error::new("duplicate disk ID in EN roster checkpoint"));
         }
     }
@@ -427,7 +451,7 @@ mod tests {
             capacity_bytes: 123_456,
             state: DiskState::Active,
         };
-        let records = BTreeMap::from([(record.id, record)]);
+        let records = vec![None, None, None, Some(record)];
         let bytes = encode_checkpoint(7, &records).unwrap();
 
         let footer_at = bytes.len() - CHECKPOINT_FOOTER;
