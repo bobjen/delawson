@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"DLAWENJ1";
 const STAGE_MAGIC: &[u8; 8] = b"DLAWENS1";
@@ -1024,6 +1025,10 @@ impl DiskFiles {
         }
     }
 
+    pub(crate) fn io_unavailable(&self) -> bool {
+        self.progress.io_unavailable()
+    }
+
     pub(crate) fn checkpoint_failed(&self) {
         self.progress.checkpoint_failed();
     }
@@ -1230,6 +1235,9 @@ struct ProgressState {
     bytes_since_checkpoint: u64,
     previous_checkpoint_size: u64,
     checkpoint_active: bool,
+    /// Write-dispatch times for batches not yet covered by a successful
+    /// sync_all. The first remaining sequence is the earliest unsynced write.
+    pending_io: BTreeMap<u64, Instant>,
 }
 
 impl SyncProgress {
@@ -1241,6 +1249,7 @@ impl SyncProgress {
                 bytes_since_checkpoint,
                 previous_checkpoint_size,
                 checkpoint_active: false,
+                pending_io: BTreeMap::new(),
             }),
             changed: Condvar::new(),
         }
@@ -1257,8 +1266,33 @@ impl SyncProgress {
         Ok(())
     }
 
+    fn start_io(&self, sequence: u64) {
+        self.state
+            .lock()
+            .expect("journal sync progress")
+            .pending_io
+            .insert(sequence, Instant::now());
+    }
+
+    fn io_unavailable(&self) -> bool {
+        let state = self.state.lock().expect("journal sync progress");
+        let timeout = Duration::from_secs(common::EN_JOURNAL_IO_TIMEOUT_SECS);
+        state.error.is_some()
+            || state.pending_io.values().any(|started| started.elapsed() >= timeout)
+    }
+
     fn complete_through(&self, sequence: u64, error: Option<String>, journal_bytes: u64) -> bool {
         let mut state = self.state.lock().expect("journal sync progress");
+        let completed_io: Vec<_> =
+            state.pending_io.range(..sequence).map(|(&seq, &started)| (seq, started)).collect();
+        // Retire only the contiguous prefix whose write_all_at calls had
+        // completed before this sync_all began. A write can have been
+        // dispatched earlier and still be unfinished at that boundary; those
+        // batches remain pending, with the earliest one becoming the next
+        // sync's starting boundary.
+        for (seq, _) in completed_io {
+            state.pending_io.remove(&seq);
+        }
         state.completed = sequence;
         if let Some(error) = error {
             if state.error.is_none() {
@@ -1495,6 +1529,7 @@ fn write_loop(
         }
         let writes =
             stage_writes.into_values().chain(journal_writes.into_values()).collect::<Vec<_>>();
+        progress.start_io(batch_seq);
         let batch_done = done.clone();
         std::thread::spawn(move || {
             let result = std::thread::scope(|scope| {

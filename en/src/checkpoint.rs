@@ -1,12 +1,12 @@
 //! Per-disk EN checkpoint state.
 use super::*;
 
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 pub(super) fn decode(
     data: &[u8],
     stage: Option<Arc<journal::DiskFiles>>,
-    tree_pool: Option<Arc<common::extent_tree::ExtentTreePool>>,
+    tree_pool: Option<Arc<common::btree::ExtentTreePool>>,
 ) -> Result<Extents> {
     let mut input = ReadCheckpoint { bytes: data, at: 0 };
     if input.u16()? != VERSION {
@@ -113,6 +113,7 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
                 sn: extent.sn_id,
                 id: extent.id,
                 created: extent.created,
+                updated: extent.updated,
                 deletion: extent.deletion,
                 sealed: extent.sealed,
                 open_record: extent.open_record,

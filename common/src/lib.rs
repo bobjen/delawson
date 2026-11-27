@@ -7,6 +7,11 @@ pub mod crc;
 pub mod crypto;
 pub mod deletion;
 pub mod extent_tree;
+/// Shared fixed-node B-tree implementation. `extent_tree` remains available
+/// as a compatibility path for its existing SN and EN users.
+pub mod btree {
+    pub use crate::extent_tree::*;
+}
 pub mod framing;
 pub mod ids;
 pub mod info;
@@ -29,6 +34,9 @@ pub mod testing;
 pub mod time;
 mod wire;
 pub use wire::*;
+
+/// Maximum elapsed time for one EN journal write-and-sync batch.
+pub const EN_JOURNAL_IO_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug)]
 pub struct Error(String);

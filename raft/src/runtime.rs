@@ -380,7 +380,7 @@ impl<S> Runtime<S> {
         let mut waiters = self.applied_waiters.lock().expect("applied callbacks");
         waiters.waiting.push(AppliedWaiter {
             index,
-            deadline: Instant::now() + Duration::from_secs(60),
+            deadline: Instant::now() + Duration::from_secs(crate::ACTION_APPLY_TIMEOUT_SECS),
             done: Box::new(done),
         });
         drop(waiters);
@@ -2018,7 +2018,7 @@ pub trait Host:
         }
     }
     fn wait_applied(&self, index: u64) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(crate::ACTION_APPLY_TIMEOUT_SECS);
         loop {
             let version = self.apply_watch.version();
             let (committed, current_generation) = self.on_raft(move |host, node| {

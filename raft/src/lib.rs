@@ -13,6 +13,10 @@ use common::Result;
 use common::time::TimeSec;
 pub use raft::*;
 
+/// Maximum time callers wait for a committed action to reach application.
+/// A timeout means the outcome is unknown; the action may still apply later.
+pub const ACTION_APPLY_TIMEOUT_SECS: u64 = 60;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub op: Op,

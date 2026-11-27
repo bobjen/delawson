@@ -1,15 +1,16 @@
-//! Per-disk extent index shared by SN and EN for repair and sync.
+//! Fixed-node B-trees shared by SN and EN indexes.
 //!
 //! Each disk's root is inline in its owner-side index. The root starts as a
 //! leaf, so small trees need no node-pool allocation. At greater heights it is
 //! an inline branch. Height zero means leaf; branches and the root terminate
-//! their child arrays with `NONE` instead of storing child counts. Leaf items
-//! use raw u32 slots. Scans retain their path through the branches instead of
-//! linking leaves.
+//! their child arrays with `NONE` instead of storing child counts. Keys use
+//! either u32 or u64 words. Scans retain their path through the
+//! branches instead of linking leaves.
 
 use crate::ids::ExtentId;
 use crate::{Error, Result};
 use pool::{Pool as FixedPool, PoolItem};
+use std::marker::PhantomData;
 use std::mem::{MaybeUninit, align_of, size_of};
 
 const NONE: u32 = u32::MAX;
@@ -35,6 +36,201 @@ const BRANCH_CHILDREN_SCRATCH: usize = BRANCH_SLOTS + 1;
 // and the root branch at level `height`, so it needs 256 entries.
 const CURSOR_PATH: usize = u8::MAX as usize + 1;
 
+mod tree_word_sealed {
+    pub trait Sealed {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+}
+
+/// A primitive key representation that fits the fixed tree node layout.
+/// This is sealed because node words are reinterpreted as this type.
+pub trait TreeWord:
+    tree_word_sealed::Sealed + Copy + Ord + Eq + std::fmt::Debug + Send + Sync + 'static
+{
+    const NONE: Self;
+    const FIRST: Self;
+    const MAX: Self;
+}
+
+impl TreeWord for u32 {
+    const NONE: Self = u32::MAX;
+    const FIRST: Self = 0;
+    const MAX: Self = u32::MAX - 1;
+}
+
+impl TreeWord for u64 {
+    const NONE: Self = u64::MAX;
+    const FIRST: Self = 0;
+    const MAX: Self = u64::MAX - 1;
+}
+
+/// A typed tree key and its in-node representation. Implementations are
+/// monomorphized; no key conversion uses a runtime function pointer.
+///
+/// Implementations must make `into_word` preserve the key's `Ord` ordering,
+/// reserve `Word::NONE` for `Self::NONE`, and round-trip every non-sentinel key
+/// through `from_word`. The tree compares the compact words directly.
+pub trait TreeKey: Copy + Ord + Eq + Send + Sync + 'static {
+    type Word: TreeWord;
+    const NONE: Self;
+    const FIRST: Self;
+    const MAX: Self;
+
+    fn into_word(self) -> Self::Word;
+    fn from_word(word: Self::Word) -> Self;
+}
+
+impl TreeKey for ExtentId {
+    type Word = u32;
+    const NONE: Self = Self::NONE;
+    const FIRST: Self = Self::FIRST;
+    const MAX: Self = Self::MAX;
+
+    fn into_word(self) -> Self::Word {
+        self.get()
+    }
+
+    fn from_word(word: Self::Word) -> Self {
+        Self::new(word)
+    }
+}
+
+impl TreeKey for u32 {
+    type Word = u32;
+    const NONE: Self = u32::MAX;
+    const FIRST: Self = 0;
+    const MAX: Self = u32::MAX - 1;
+
+    fn into_word(self) -> Self::Word {
+        self
+    }
+
+    fn from_word(word: Self::Word) -> Self {
+        word
+    }
+}
+
+impl TreeKey for u64 {
+    type Word = u64;
+    const NONE: Self = u64::MAX;
+    const FIRST: Self = 0;
+    const MAX: Self = u64::MAX - 1;
+
+    fn into_word(self) -> Self::Word {
+        self
+    }
+
+    fn from_word(word: Self::Word) -> Self {
+        word
+    }
+}
+
+/// An order-preserving warm-sync key: first the per-second timestamp, then the
+/// extent ID. It occupies one u64 key word in the shared B-tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimestampExtentKey {
+    timestamp: u32,
+    extent: ExtentId,
+}
+
+impl TimestampExtentKey {
+    pub const NONE: Self = Self { timestamp: u32::MAX, extent: ExtentId::NONE };
+    pub const FIRST: Self = Self { timestamp: 0, extent: ExtentId::FIRST };
+    pub const MAX: Self = Self { timestamp: u32::MAX, extent: ExtentId::MAX };
+
+    pub const fn new(timestamp: u32, extent: ExtentId) -> Self {
+        Self { timestamp, extent }
+    }
+
+    pub const fn timestamp(self) -> u32 {
+        self.timestamp
+    }
+
+    pub const fn extent(self) -> ExtentId {
+        self.extent
+    }
+}
+
+impl TreeKey for TimestampExtentKey {
+    type Word = u64;
+    const NONE: Self = Self::NONE;
+    const FIRST: Self = Self::FIRST;
+    const MAX: Self = Self::MAX;
+
+    fn into_word(self) -> Self::Word {
+        (u64::from(self.timestamp) << 32) | u64::from(self.extent.get())
+    }
+
+    fn from_word(word: Self::Word) -> Self {
+        Self { timestamp: (word >> 32) as u32, extent: ExtentId::new(word as u32) }
+    }
+}
+
+const fn leaf_capacity<R: TreeWord>() -> usize {
+    NODE_BYTES / size_of::<R>()
+}
+
+const fn branch_capacity<R: TreeWord>() -> usize {
+    NODE_BYTES / (size_of::<R>() + size_of::<u32>())
+}
+
+const fn branch_key_words<R: TreeWord>() -> usize {
+    branch_capacity::<R>() * size_of::<R>() / size_of::<u32>()
+}
+
+fn leaf_values<R: TreeWord>(words: &[u32; NODE_SLOTS]) -> &[R] {
+    // SAFETY: `Node` is at least u64-aligned, has NODE_BYTES bytes, and only
+    // sealed u32/u64 word types can be used here. Every raw word is initialized.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<R>(), leaf_capacity::<R>()) }
+}
+
+fn leaf_values_mut<R: TreeWord>(words: &mut [u32; NODE_SLOTS]) -> &mut [R] {
+    // SAFETY: same layout and initialization guarantees as leaf_values; the
+    // tree's owner lock grants exclusive access to the node.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<R>(), leaf_capacity::<R>()) }
+}
+
+fn key_slice_mut<R: TreeWord>(words: &mut [u32], count: usize) -> &mut [R] {
+    debug_assert_eq!(words.len() * size_of::<u32>(), count * size_of::<R>());
+    // SAFETY: the raw node and the key prefix are aligned for u64; R is sealed
+    // to the initialized u32/u64 representations and count matches its length.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<R>(), count) }
+}
+
+fn branch_keys<R: TreeWord>(words: &[u32; NODE_SLOTS]) -> &[R] {
+    &leaf_values::<R>(words)[..branch_capacity::<R>()]
+}
+
+fn branch_keys_mut<R: TreeWord>(words: &mut [u32; NODE_SLOTS]) -> &mut [R] {
+    &mut leaf_values_mut::<R>(words)[..branch_capacity::<R>()]
+}
+
+fn branch_children<R: TreeWord>(words: &[u32; NODE_SLOTS]) -> &[u32] {
+    let start = branch_key_words::<R>();
+    &words[start..start + branch_capacity::<R>()]
+}
+
+fn branch_children_mut<R: TreeWord>(words: &mut [u32; NODE_SLOTS]) -> &mut [u32] {
+    let start = branch_key_words::<R>();
+    &mut words[start..start + branch_capacity::<R>()]
+}
+
+fn branch_key<R: TreeWord>(words: &[u32; NODE_SLOTS], slot: usize) -> R {
+    branch_keys::<R>(words)[slot]
+}
+
+fn set_branch_key<R: TreeWord>(words: &mut [u32; NODE_SLOTS], slot: usize, key: R) {
+    branch_keys_mut::<R>(words)[slot] = key;
+}
+
+fn branch_child_index<R: TreeWord>(words: &[u32; NODE_SLOTS], slot: usize) -> u32 {
+    branch_children::<R>(words)[slot]
+}
+
+fn set_branch_child_index<R: TreeWord>(words: &mut [u32; NODE_SLOTS], slot: usize, child: u32) {
+    branch_children_mut::<R>(words)[slot] = child;
+}
+
 const fn node_alignment(bytes: usize) -> usize {
     let mut alignment = 64;
     while alignment > 4 && bytes % alignment != 0 {
@@ -47,6 +243,10 @@ const NODE_ALIGNMENT: usize = node_alignment(NODE_BYTES);
 const _: () = assert!(NODE_SLOTS >= 8);
 const _: () = assert!(BRANCH_CAPACITY > 0);
 const _: () = assert!(NODE_BYTES % NODE_ALIGNMENT == 0);
+const _: () = assert!(leaf_capacity::<u32>() == 32);
+const _: () = assert!(branch_capacity::<u32>() == 16);
+const _: () = assert!(leaf_capacity::<u64>() == 16);
+const _: () = assert!(branch_capacity::<u64>() == 10);
 
 #[cfg(test)]
 type BranchKeys = [u32; BRANCH_KEYS_SCRATCH];
@@ -58,6 +258,7 @@ type KeyScratch = [u32; KEY_SCRATCH];
 type Nodes = FixedPool<Node, NODE_ALIGNMENT>;
 
 #[repr(C)]
+#[repr(align(8))]
 #[derive(Clone, Copy)]
 union Node {
     // The fixed pool initializes this union before the slot is first issued.
@@ -116,8 +317,9 @@ unsafe impl PoolItem for Node {
     }
 }
 
-/// Shared node storage for per-disk extent trees.
-pub struct ExtentTreePool {
+/// Shared fixed-node storage for B-trees. Multiple independent trees can use
+/// this pool; ownership and synchronization remain with each tree's caller.
+pub struct BTreePool {
     // The bitmap-backed fixed pool supports concurrent node allocation and
     // release. Each tree remains protected by its owner-side lock, so separate
     // disks can update their trees while sharing this allocator.
@@ -126,16 +328,16 @@ pub struct ExtentTreePool {
     max_nodes: u32,
 }
 
-impl ExtentTreePool {
+impl BTreePool {
     pub fn new(max_nodes: u32) -> Result<Self> {
         let slots = Nodes::new(max_nodes, 0)
-            .map_err(|error| Error::new(format!("create extent-tree pool: {error}")))?;
+            .map_err(|error| Error::new(format!("create B-tree pool: {error}")))?;
         let base = slots.base_ptr().as_ptr() as usize;
         Ok(Self { slots, base, max_nodes })
     }
 
     fn ptr(&self, index: u32) -> *mut Node {
-        assert!(index < self.max_nodes, "extent-tree index exceeds pool capacity");
+        assert!(index < self.max_nodes, "B-tree node index exceeds pool capacity");
         // SAFETY: the virtual mapping is stationary and callers pass an index
         // allocated by this pool. Its address does not depend on the pool value.
         unsafe { (self.base as *mut Node).add(index as usize) }
@@ -177,7 +379,7 @@ impl ExtentTreePool {
     }
 
     fn index_of(&self, ptr: *mut Node) -> u32 {
-        self.slots.index_of(ptr.cast()).expect("cursor pointer outside fixed extent-tree pool")
+        self.slots.index_of(ptr.cast()).expect("cursor pointer outside fixed B-tree pool")
     }
 
     /// Reserve all nodes an insertion can need before it mutates the tree.
@@ -189,12 +391,12 @@ impl ExtentTreePool {
         let mut indexes = Vec::new();
         indexes
             .try_reserve_exact(count)
-            .map_err(|error| Error::new(format!("reserve extent-tree node indexes: {error}")))?;
+            .map_err(|error| Error::new(format!("reserve B-tree node indexes: {error}")))?;
         for _ in 0..count {
             let block = self
                 .slots
                 .alloc()
-                .unwrap_or_else(|error| panic!("fatal: allocate extent-tree nodes: {error}"));
+                .unwrap_or_else(|error| panic!("fatal: allocate B-tree nodes: {error}"));
             indexes.push(block.index());
             // The insertion path writes every reserved node in full before
             // linking it into the live tree.
@@ -212,7 +414,7 @@ impl ExtentTreePool {
             // SAFETY: reservations are exclusively owned by the caller and
             // unused indexes are not referenced by any tree.
             unsafe { self.slots.release_allocated(index) }
-                .map_err(|error| Error::new(format!("return extent-tree node: {error}")))?;
+                .map_err(|error| Error::new(format!("return B-tree node: {error}")))?;
         }
         Ok(())
     }
@@ -225,31 +427,41 @@ impl ExtentTreePool {
     fn retire(&self, index: u32) {
         // SAFETY: callers detach this node from its tree before retiring it.
         unsafe { self.slots.release_allocated(index) }
-            .expect("return detached extent-tree node to fixed pool");
+            .expect("return detached B-tree node to fixed pool");
     }
 }
 
-/// One EN disk's ordered ExtentId index. Its inline root is deliberately not
-/// allocated from the shared node pool.
-pub struct DiskExtentTree {
+/// Compatibility name for the node pool's original extent-tree users.
+pub type ExtentTreePool = BTreePool;
+
+/// An ordered key index. Its inline root is deliberately not allocated from the
+/// shared node pool.
+pub struct BTree<K: TreeKey> {
     height: u8,
     len: u32,
     _reserved: [u8; 8],
     root: Node,
+    key: PhantomData<K>,
 }
 
-impl Default for DiskExtentTree {
+/// Existing ExtentId indexes are the u32-keyed specialization.
+pub type DiskExtentTree = BTree<ExtentId>;
+
+/// EN warm-sync order, with each disk's entries ordered by timestamp then ID.
+pub type TimestampExtentTree = BTree<TimestampExtentKey>;
+
+impl<K: TreeKey> Default for BTree<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[derive(Clone, Copy)]
-enum DeleteResult {
+enum DeleteResult<K: TreeWord> {
     NotFound,
     /// The subtree's new minimum, or NONE if the subtree became empty.
     Removed {
-        minimum: u32,
+        minimum: K,
         merge_candidate: bool,
     },
 }
@@ -263,8 +475,8 @@ struct CursorPath {
 /// A short-lived search position. Its path is valid only until the tree is
 /// modified; the caller is responsible for keeping it under the appropriate
 /// global lock. It deliberately does not borrow or lock the tree.
-pub struct Cursor {
-    key: u32,
+pub struct Cursor<K: TreeKey> {
+    key: K::Word,
     height: u8,
     // Entries are indexed by subtree height: path[0] is the leaf, each higher
     // index is its parent, and path[height] is the inline root branch.
@@ -272,18 +484,24 @@ pub struct Cursor {
     found: bool,
 }
 
-impl Cursor {
-    pub fn new(key: u32) -> Self {
-        Self { key, height: 0, path: [MaybeUninit::uninit(); CURSOR_PATH], found: false }
+impl<K: TreeKey> Cursor<K> {
+    pub fn new(key: K) -> Self {
+        Self {
+            key: key.into_word(),
+            height: 0,
+            path: [MaybeUninit::uninit(); CURSOR_PATH],
+            found: false,
+        }
     }
 
     fn find_sparse_leaf(&mut self, node: *mut Node, words: &[u32; NODE_SLOTS]) {
-        let Some((first, last)) = leaf_bounds(words) else {
-            self.set_path(0, node, NODE_SLOTS);
+        let values = leaf_values::<K::Word>(words);
+        let Some((first, last)) = leaf_bounds(values) else {
+            self.set_path(0, node, values.len());
             self.found = false;
             return;
         };
-        let (found, next) = sparse_leaf_find(words, self.key, first, last);
+        let (found, next) = sparse_leaf_find(values, self.key, first, last);
         self.set_path(0, node, found.or(next).unwrap_or(last + 1));
         self.found = found.is_some();
     }
@@ -304,7 +522,7 @@ impl Cursor {
 
     fn insert_reserve_count(
         &self,
-        tree: &DiskExtentTree,
+        tree: &BTree<K>,
         pool: &ExtentTreePool,
         leaf_full: bool,
     ) -> Result<usize> {
@@ -318,23 +536,25 @@ impl Cursor {
         let mut needed = 1; // one new right leaf
         let mut split_carries = true;
         for level in 1..self.height as usize {
-            if split_carries && !branch_has_hole_words(pool.words_ptr(self.path(level).node)) {
+            if split_carries
+                && !branch_has_hole_words::<K::Word>(pool.words_ptr(self.path(level).node))
+            {
                 needed += 1; // full pooled branch splits and carries upward
             } else {
                 split_carries = false;
                 break;
             }
         }
-        if split_carries && !branch_has_hole_words(tree.root.words()) {
+        if split_carries && !branch_has_hole_words::<K::Word>(tree.root.words()) {
             if self.height == u8::MAX {
-                return Err(Error::new("extent-tree height overflow"));
+                return Err(Error::new("B-tree height overflow"));
             }
             needed += 2; // the inline root becomes two pooled branches
         }
         Ok(needed)
     }
 
-    fn next_leaf(&mut self, tree: &DiskExtentTree, pool: &ExtentTreePool) -> bool {
+    fn next_leaf(&mut self, tree: &BTree<K>, pool: &ExtentTreePool) -> bool {
         let height = self.height as usize;
         if height == 0 {
             return false;
@@ -343,11 +563,12 @@ impl Cursor {
         for level in 1..=height {
             let path = self.path(level);
             let words = if level == height { tree.root.words() } else { pool.words_ptr(path.node) };
-            let Some(slot) = next_branch_slot_words(words, path.slot as usize + 1) else {
+            let Some(slot) = next_branch_slot_words::<K::Word>(words, path.slot as usize + 1)
+            else {
                 continue;
             };
             self.set_path(level, path.node, slot);
-            let mut next = words[BRANCH_SLOTS + slot];
+            let mut next = branch_child_index::<K::Word>(words, slot);
             for child_level in (0..level).rev() {
                 let node_ptr = pool.ptr(next);
                 if child_level == 0 {
@@ -355,9 +576,10 @@ impl Cursor {
                     break;
                 }
                 let words = pool.words_ptr(node_ptr);
-                let child_slot = first_branch_slot_words(words).expect("nonempty branch");
+                let child_slot =
+                    first_branch_slot_words::<K::Word>(words).expect("nonempty branch");
                 self.set_path(child_level, node_ptr, child_slot);
-                next = words[BRANCH_SLOTS + child_slot];
+                next = branch_child_index::<K::Word>(words, child_slot);
             }
             self.found = false;
             return true;
@@ -366,9 +588,20 @@ impl Cursor {
     }
 }
 
-impl DiskExtentTree {
+impl<K: TreeKey> BTree<K> {
+    /// Number of keys in a leaf for this key width.
+    pub const LEAF_CAPACITY: usize = leaf_capacity::<K::Word>();
+    /// Number of children in a branch for this key width.
+    pub const BRANCH_CAPACITY: usize = branch_capacity::<K::Word>();
+
     pub fn new() -> Self {
-        Self { height: 0, len: 0, _reserved: [0; 8], root: Node::leaf(&[NONE; NODE_SLOTS]) }
+        Self {
+            height: 0,
+            len: 0,
+            _reserved: [0; 8],
+            root: Node::leaf(&[NONE; NODE_SLOTS]),
+            key: PhantomData,
+        }
     }
 
     pub fn len(&self) -> u32 {
@@ -379,18 +612,20 @@ impl DiskExtentTree {
         self.len == 0
     }
 
-    /// Initial checkpoint-load reservation estimate. Sorted extent IDs are
-    /// rebuilt from an empty tree, so pooled leaves average near half full and
-    /// pooled branches add roughly one node per several leaves. The restore
-    /// allocator tops this up exactly if this estimate is low and returns the
-    /// unused tail when the tree is complete.
+    /// Initial checkpoint-load reservation estimate. Sorted keys are rebuilt
+    /// from an empty tree, so pooled leaves average near half full and pooled
+    /// branches add roughly one node per several leaves. The restore allocator
+    /// tops this up exactly if this estimate is low and returns the unused tail
+    /// when the tree is complete.
     pub fn checkpoint_node_estimate(entries: u64) -> Result<usize> {
-        if entries <= NODE_LEAF_CAPACITY as u64 {
+        if entries <= leaf_capacity::<K::Word>() as u64 {
             return Ok(0);
         }
         let entries =
-            usize::try_from(entries).map_err(|_| Error::new("disk extent index is too large"))?;
-        Ok(entries.div_ceil(NODE_SLOTS * 3 / 8))
+            usize::try_from(entries).map_err(|_| Error::new("B-tree entry count is too large"))?;
+        let leaf_capacity = leaf_capacity::<K::Word>();
+        let branch_capacity = branch_capacity::<K::Word>();
+        Ok(entries.div_ceil((leaf_capacity + branch_capacity) * 3 / 8))
     }
 
     /// Return all pooled nodes and restore the empty inline root.
@@ -398,16 +633,17 @@ impl DiskExtentTree {
     /// becomes immediately available to another tree.
     pub fn clear(&mut self, pool: &ExtentTreePool) {
         if self.height != 0 {
-            let mut children = [NONE; BRANCH_SLOTS];
+            let child_links = branch_children::<K::Word>(self.root.words());
+            let mut children = [NONE; NODE_SLOTS];
             let mut count = 0;
-            for &child in &self.root.words()[BRANCH_SLOTS..] {
+            for &child in child_links {
                 if child != NONE {
                     children[count] = child;
                     count += 1;
                 }
             }
             for child in children[..count].iter().copied() {
-                retire_subtree(pool, child, self.height - 1);
+                retire_subtree::<K::Word>(pool, child, self.height - 1);
             }
         }
         self.reset_root();
@@ -416,7 +652,8 @@ impl DiskExtentTree {
 
     /// Find a key and retain its path, indexed by subtree height, in `cursor`.
     /// The cursor becomes stale if a caller mutates the tree.
-    pub fn find(&self, pool: &ExtentTreePool, key: u32, cursor: &mut Cursor) {
+    pub fn find(&self, pool: &ExtentTreePool, key: K, cursor: &mut Cursor<K>) {
+        let key = key.into_word();
         cursor.key = key;
         cursor.height = self.height;
         if self.height == 0 {
@@ -424,34 +661,34 @@ impl DiskExtentTree {
             return;
         }
 
-        let mut slot = branch_child(&self.root.words()[..BRANCH_SLOTS], key);
+        let mut slot = branch_child::<K::Word>(self.root.words(), key);
         cursor.set_path(self.height as usize, std::ptr::null_mut(), slot);
-        let mut index = self.root.words()[BRANCH_SLOTS + slot];
+        let mut index = branch_child_index::<K::Word>(self.root.words(), slot);
 
         for root_depth in 1..self.height as usize {
             let node_ptr = pool.ptr(index);
             let words = pool.words_ptr(node_ptr);
-            slot = branch_child(&words[..BRANCH_SLOTS], key);
+            slot = branch_child::<K::Word>(words, key);
             cursor.set_path(self.height as usize - root_depth, node_ptr, slot);
-            index = words[BRANCH_SLOTS + slot];
+            index = branch_child_index::<K::Word>(words, slot);
         }
 
         let leaf_ptr = pool.ptr(index);
         cursor.find_sparse_leaf(leaf_ptr, pool.words_ptr(leaf_ptr));
     }
 
-    pub fn contains(&self, pool: &ExtentTreePool, id: ExtentId) -> bool {
-        let key = id.get();
-        if key == NONE || self.len == 0 {
+    pub fn contains(&self, pool: &ExtentTreePool, id: K) -> bool {
+        let key = id.into_word();
+        if key == K::Word::NONE || self.len == 0 {
             return false;
         }
-        let mut cursor = Cursor::new(key);
-        self.find(pool, key, &mut cursor);
+        let mut cursor = Cursor::<K>::new(id);
+        self.find(pool, id, &mut cursor);
         cursor.found
     }
 
-    /// Insert an ExtentId. Returns false if it was already present.
-    pub fn insert(&mut self, pool: &ExtentTreePool, id: ExtentId) -> Result<bool> {
+    /// Insert a key. Returns false if it was already present.
+    pub fn insert(&mut self, pool: &ExtentTreePool, id: K) -> Result<bool> {
         let mut reserved = Vec::new();
         let result = self.insert_with_reservation(pool, id, &mut reserved);
         let returned = pool.return_nodes(&mut reserved);
@@ -474,27 +711,27 @@ impl DiskExtentTree {
     pub fn insert_with_reservation(
         &mut self,
         pool: &ExtentTreePool,
-        id: ExtentId,
+        id: K,
         reserved: &mut Vec<u32>,
     ) -> Result<bool> {
-        let key = id.get();
-        if key == NONE {
-            return Err(Error::new("ExtentId::NONE cannot be indexed"));
+        let key = id.into_word();
+        if key == K::Word::NONE {
+            return Err(Error::new("the B-tree NONE key cannot be indexed"));
         }
         if self.len == u32::MAX {
-            return Err(Error::new("disk extent index is full"));
+            return Err(Error::new("B-tree key count is full"));
         }
 
-        let mut cursor = Cursor::new(key);
-        self.find(pool, key, &mut cursor);
+        let mut cursor = Cursor::<K>::new(id);
+        self.find(pool, id, &mut cursor);
         self.insert_with_cursor_and_reservation(pool, key, &mut cursor, reserved)
     }
 
     fn insert_with_cursor_and_reservation(
         &mut self,
         pool: &ExtentTreePool,
-        key: u32,
-        cursor: &mut Cursor,
+        key: K::Word,
+        cursor: &mut Cursor<K>,
         reserved: &mut Vec<u32>,
     ) -> Result<bool> {
         debug_assert_eq!(cursor.key, key);
@@ -502,12 +739,13 @@ impl DiskExtentTree {
             return Ok(false);
         }
         if self.len == u32::MAX {
-            return Err(Error::new("disk extent index is full"));
+            return Err(Error::new("B-tree key count is full"));
         }
         let leaf = cursor.leaf();
         let leaf_words =
             if self.height == 0 { self.root.words() } else { pool.words_ptr(leaf.node) };
-        let leaf_hole = nearest_hole(leaf_words, leaf.slot as usize);
+        let leaf_words = leaf_values::<K::Word>(leaf_words);
+        let leaf_hole = nearest_hole(leaf_words, leaf.slot as usize, K::Word::NONE);
         let leaf_full = leaf_hole.is_none();
         let reserve_count = cursor.insert_reserve_count(self, pool, leaf_full)?;
         if reserved.len() < reserve_count {
@@ -515,9 +753,16 @@ impl DiskExtentTree {
             reserved.append(&mut more);
         }
 
+        let branch_capacity = branch_capacity::<K::Word>();
         if self.height == 0 {
             if let Some(hole) = leaf_hole {
-                insert_sparse_item(self.root.words_mut(), key, leaf.slot as usize, hole);
+                insert_sparse_item(
+                    leaf_values_mut::<K::Word>(self.root.words_mut()),
+                    key,
+                    leaf.slot as usize,
+                    hole,
+                    K::Word::NONE,
+                );
                 self.len += 1;
                 return Ok(true);
             }
@@ -526,16 +771,16 @@ impl DiskExtentTree {
             // child of a height-one root. The normal subtree split path will
             // retain this node as the left leaf and allocate its right sibling.
             let root_leaf_index = reserved.pop().expect("root leaf promotion was pre-reserved");
-            let root_minimum = self.root.words()[0];
+            let root_minimum = leaf_values::<K::Word>(self.root.words())[0];
             pool.write(root_leaf_index, self.root);
 
-            let root_child_at = BRANCH_SLOTS / 2 - 1;
+            let root_child_at = branch_capacity / 2 - 1;
             self.height = 1;
             self._reserved = [0; 8];
             let root_words = self.root.words_mut();
             root_words.fill(NONE);
-            root_words[root_child_at] = root_minimum;
-            root_words[BRANCH_SLOTS + root_child_at] = root_leaf_index;
+            set_branch_key::<K::Word>(root_words, root_child_at, root_minimum);
+            set_branch_child_index::<K::Word>(root_words, root_child_at, root_leaf_index);
 
             cursor.height = 1;
             cursor.set_path(0, pool.ptr(root_leaf_index), leaf.slot as usize);
@@ -544,19 +789,25 @@ impl DiskExtentTree {
 
         let root_path = cursor.path(self.height as usize);
         let child_at = root_path.slot as usize;
-        let first_child = first_branch_slot_words(self.root.words()).expect("nonempty root branch");
-        if child_at == first_child && key < self.root.words()[child_at] {
-            self.root.words_mut()[child_at] = key;
+        let first_child =
+            first_branch_slot_words::<K::Word>(self.root.words()).expect("nonempty root branch");
+        if child_at == first_child && key < branch_key::<K::Word>(self.root.words(), child_at) {
+            set_branch_key::<K::Word>(self.root.words_mut(), child_at, key);
         }
         if let Some((separator, right)) =
             insert_subtree(pool, self.height - 1, 1, key, &cursor, leaf_hole, reserved)
         {
-            if !insert_branch_entry_words(self.root.words_mut(), child_at, separator, right) {
+            if !insert_branch_entry_words::<K::Word>(
+                self.root.words_mut(),
+                child_at,
+                separator,
+                right,
+            ) {
                 let left_index = reserved.pop().expect("root branch split was pre-reserved");
                 let right_index = reserved.pop().expect("root branch split was pre-reserved");
                 pool.write(left_index, self.root);
                 pool.write(right_index, Node::leaf(&[NONE; NODE_SLOTS]));
-                let (left_min, right_min) = split_branch_nodes(
+                let (left_min, right_min) = split_branch_nodes::<K::Word>(
                     pool,
                     left_index,
                     right_index,
@@ -564,13 +815,13 @@ impl DiskExtentTree {
                     separator,
                     right,
                 );
-                let root_child_at = BRANCH_SLOTS / 2 - 1;
+                let root_child_at = branch_capacity / 2 - 1;
                 let root_words = self.root.words_mut();
                 root_words.fill(NONE);
-                root_words[root_child_at] = left_min;
-                root_words[BRANCH_SLOTS + root_child_at] = left_index;
-                root_words[root_child_at + 1] = right_min;
-                root_words[BRANCH_SLOTS + root_child_at + 1] = right_index;
+                set_branch_key::<K::Word>(root_words, root_child_at, left_min);
+                set_branch_child_index::<K::Word>(root_words, root_child_at, left_index);
+                set_branch_key::<K::Word>(root_words, root_child_at + 1, right_min);
+                set_branch_child_index::<K::Word>(root_words, root_child_at + 1, right_index);
                 self.height += 1;
                 self._reserved = [0; 8];
             }
@@ -579,21 +830,27 @@ impl DiskExtentTree {
         Ok(true)
     }
 
-    /// Remove an ExtentId. Returns false if it was not present.
-    pub fn remove(&mut self, pool: &ExtentTreePool, id: ExtentId) -> Result<bool> {
-        let key = id.get();
-        if key == NONE || self.len == 0 {
+    /// Remove a key. Returns false if it was not present.
+    pub fn remove(&mut self, pool: &ExtentTreePool, id: K) -> Result<bool> {
+        let key = id.into_word();
+        if key == K::Word::NONE || self.len == 0 {
             return Ok(false);
         }
         if self.height == 0 {
-            let Some((first, last)) = leaf_bounds(self.root.words()) else {
+            let root_leaf = leaf_values::<K::Word>(self.root.words());
+            let Some((first, last)) = leaf_bounds(root_leaf) else {
                 return Ok(false);
             };
-            let (found, _) = sparse_leaf_find(self.root.words(), key, first, last);
+            let (found, _) = sparse_leaf_find(root_leaf, key, first, last);
             let Some(slot) = found else {
                 return Ok(false);
             };
-            match remove_leaf_word(self.root.words_mut(), slot, key, None) {
+            match remove_leaf_word(
+                leaf_values_mut::<K::Word>(self.root.words_mut()),
+                slot,
+                key,
+                None,
+            ) {
                 DeleteResult::NotFound => return Ok(false),
                 DeleteResult::Removed { .. } => {
                     self.len -= 1;
@@ -607,14 +864,14 @@ impl DiskExtentTree {
 
         // A standalone remove can search and mutate in one recursive descent.
         // Callers that already have a cursor can use remove_with_cursor().
-        let child_at = branch_child(&self.root.words()[..BRANCH_SLOTS], key);
-        let child = self.root.words()[BRANCH_SLOTS + child_at];
+        let child_at = branch_child::<K::Word>(self.root.words(), key);
+        let child = branch_child_index::<K::Word>(self.root.words(), child_at);
         let (minimum, merge_candidate) = match delete_subtree_direct(
             pool,
             child,
             self.height - 1,
             key,
-            self.root.words()[child_at],
+            branch_key::<K::Word>(self.root.words(), child_at),
         ) {
             DeleteResult::NotFound => return Ok(false),
             DeleteResult::Removed { minimum, merge_candidate } => (minimum, merge_candidate),
@@ -625,15 +882,20 @@ impl DiskExtentTree {
     pub fn remove_with_cursor(
         &mut self,
         pool: &ExtentTreePool,
-        key: u32,
-        cursor: &Cursor,
+        key: K,
+        cursor: &Cursor<K>,
     ) -> Result<bool> {
-        debug_assert_eq!(cursor.key, key);
+        debug_assert_eq!(cursor.key, key.into_word());
         if !cursor.found {
             return Ok(false);
         }
         if self.height == 0 {
-            match remove_leaf_word(self.root.words_mut(), cursor.leaf().slot as usize, key, None) {
+            match remove_leaf_word(
+                leaf_values_mut::<K::Word>(self.root.words_mut()),
+                cursor.leaf().slot as usize,
+                key.into_word(),
+                None,
+            ) {
                 DeleteResult::NotFound => return Ok(false),
                 DeleteResult::Removed { .. } => {
                     self.len -= 1;
@@ -647,14 +909,14 @@ impl DiskExtentTree {
 
         let root_path = cursor.path(self.height as usize);
         let child_at = root_path.slot as usize;
-        let child = self.root.words()[BRANCH_SLOTS + child_at];
+        let child = branch_child_index::<K::Word>(self.root.words(), child_at);
         let (minimum, merge_candidate) = match delete_subtree(
             pool,
             self.height - 1,
             1,
-            key,
+            key.into_word(),
             &cursor,
-            self.root.words()[child_at],
+            branch_key::<K::Word>(self.root.words(), child_at),
         ) {
             DeleteResult::NotFound => return Ok(false),
             DeleteResult::Removed { minimum, merge_candidate } => (minimum, merge_candidate),
@@ -668,23 +930,23 @@ impl DiskExtentTree {
         pool: &ExtentTreePool,
         child_at: usize,
         child: u32,
-        minimum: u32,
+        minimum: K::Word,
         merge_candidate: bool,
     ) -> Result<bool> {
-        if minimum == NONE {
-            remove_branch_child_words(self.root.words_mut(), child_at);
+        if minimum == K::Word::NONE {
+            remove_branch_child_words::<K::Word>(self.root.words_mut(), child_at);
             pool.retire(child);
-            if first_branch_slot_words(self.root.words()).is_none() {
+            if first_branch_slot_words::<K::Word>(self.root.words()).is_none() {
                 self.reset_root();
             }
         } else {
-            self.root.words_mut()[child_at] = minimum;
+            set_branch_key::<K::Word>(self.root.words_mut(), child_at, minimum);
             if merge_candidate {
                 let root_ptr = std::ptr::addr_of_mut!(self.root);
                 let _ = if self.height == 1 {
-                    merge_leaf_children(pool, root_ptr, child_at)
+                    merge_leaf_children::<K::Word>(pool, root_ptr, child_at)
                 } else {
-                    merge_branch_children(pool, root_ptr, child_at)
+                    merge_branch_children::<K::Word>(pool, root_ptr, child_at)
                 };
             }
         }
@@ -698,38 +960,38 @@ impl DiskExtentTree {
         Ok(true)
     }
 
-    /// Visit ExtentIds in `[first, last]` order. Return false from `visit` to
+    /// Visit keys in `[first, last]` order. Return false from `visit` to
     /// stop. Checkpoint chunks use this to serialize bounded key ranges.
     pub fn for_each_range(
         &self,
         pool: &ExtentTreePool,
-        first: ExtentId,
-        last: ExtentId,
-        mut visit: impl FnMut(ExtentId) -> bool,
+        first: K,
+        last: K,
+        mut visit: impl FnMut(K) -> bool,
     ) {
         if self.len == 0 || first > last {
             return;
         }
-        let mut cursor = Cursor::new(first.get());
-        self.find(pool, first.get(), &mut cursor);
+        let mut cursor = Cursor::<K>::new(first);
+        self.find(pool, first, &mut cursor);
         loop {
             let mut leaf = cursor.leaf();
-            while (leaf.slot as usize) < NODE_SLOTS {
+            while (leaf.slot as usize) < leaf_capacity::<K::Word>() {
                 let slot = leaf.slot as usize;
                 let key = if cursor.height == 0 {
-                    self.root.words()[slot]
+                    leaf_values::<K::Word>(self.root.words())[slot]
                 } else {
-                    pool.read_word(leaf.node, slot)
+                    leaf_values::<K::Word>(pool.words_ptr(leaf.node))[slot]
                 };
                 leaf.slot += 1;
                 cursor.set_path(0, leaf.node, leaf.slot as usize);
-                if key == NONE {
+                if key == K::Word::NONE {
                     continue;
                 }
-                if key > last.get() {
+                if key > last.into_word() {
                     return;
                 }
-                if !visit(ExtentId::new(key)) {
+                if !visit(K::from_word(key)) {
                     return;
                 }
             }
@@ -739,10 +1001,10 @@ impl DiskExtentTree {
         }
     }
 
-    /// Visit every ExtentId in increasing order. Return false from `visit` to
+    /// Visit every key in increasing order. Return false from `visit` to
     /// stop.
-    pub fn for_each(&self, pool: &ExtentTreePool, visit: impl FnMut(ExtentId) -> bool) {
-        self.for_each_range(pool, ExtentId::FIRST, ExtentId::new(NONE - 1), visit);
+    pub fn for_each(&self, pool: &ExtentTreePool, visit: impl FnMut(K) -> bool) {
+        self.for_each_range(pool, K::FIRST, K::MAX, visit);
     }
 
     fn reset_root(&mut self) {
@@ -753,14 +1015,14 @@ impl DiskExtentTree {
 
     fn collapse_root(&mut self, pool: &ExtentTreePool) {
         while self.height > 0 {
-            let Some(child_at) = first_branch_slot_words(self.root.words()) else {
+            let Some(child_at) = first_branch_slot_words::<K::Word>(self.root.words()) else {
                 self.reset_root();
                 return;
             };
-            if next_branch_slot_words(self.root.words(), child_at + 1).is_some() {
+            if next_branch_slot_words::<K::Word>(self.root.words(), child_at + 1).is_some() {
                 return;
             }
-            let child = self.root.words()[BRANCH_SLOTS + child_at];
+            let child = branch_child_index::<K::Word>(self.root.words(), child_at);
             let node = pool.read(child);
             if self.height == 1 {
                 self.height = 0;
@@ -775,49 +1037,62 @@ impl DiskExtentTree {
     }
 }
 
-fn retire_subtree(pool: &ExtentTreePool, index: u32, height: u8) {
+fn retire_subtree<R: TreeWord>(pool: &ExtentTreePool, index: u32, height: u8) {
     if height != 0 {
         let node = pool.read(index);
-        let words = node.words();
-        let mut children = [NONE; BRANCH_SLOTS];
+        let words = branch_children::<R>(node.words());
+        let mut children = [NONE; NODE_SLOTS];
         let mut count = 0;
-        for &child in &words[BRANCH_SLOTS..] {
+        for &child in words {
             if child != NONE {
                 children[count] = child;
                 count += 1;
             }
         }
         for child in children[..count].iter().copied() {
-            retire_subtree(pool, child, height - 1);
+            retire_subtree::<R>(pool, child, height - 1);
         }
     }
     pool.retire(index);
 }
 
-fn insert_subtree(
+fn insert_subtree<K: TreeKey>(
     pool: &ExtentTreePool,
     height: u8,
     path_level: usize,
-    key: u32,
-    cursor: &Cursor,
+    key: K::Word,
+    cursor: &Cursor<K>,
     leaf_hole: Option<usize>,
     reserved: &mut Vec<u32>,
-) -> Option<(u32, u32)> {
+) -> Option<(K::Word, u32)> {
     if height == 0 {
         let leaf = cursor.leaf();
         debug_assert!(!leaf.node.is_null());
         if let Some(hole) = leaf_hole {
-            insert_sparse_item(pool.words_mut_ptr(leaf.node), key, leaf.slot as usize, hole);
+            insert_sparse_item(
+                leaf_values_mut::<K::Word>(pool.words_mut_ptr(leaf.node)),
+                key,
+                leaf.slot as usize,
+                hole,
+                K::Word::NONE,
+            );
             return None;
         }
 
         // With no holes, the leaf is dense. Split it in place while moving
         // the inserted key directly into its final sparse slot.
-        let split = choose_leaf_split(NODE_SLOTS + 1, NODE_LEAF_CAPACITY);
+        let capacity = leaf_capacity::<K::Word>();
+        let split = choose_leaf_split(capacity + 1, capacity);
         let right_index = reserved.pop().expect("leaf split was pre-reserved");
         pool.write(right_index, Node::leaf(&[NONE; NODE_SLOTS]));
-        let separator =
-            split_leaf_node(pool, leaf.node, right_index, leaf.slot as usize, key, split);
+        let separator = split_leaf_node::<K::Word>(
+            pool,
+            leaf.node,
+            right_index,
+            leaf.slot as usize,
+            key,
+            split,
+        );
         return Some((separator, right_index));
     }
 
@@ -826,43 +1101,54 @@ fn insert_subtree(
     debug_assert!(!path.node.is_null());
     let words = pool.words_ptr(path.node);
     let child_at = path.slot as usize;
-    let first_child = first_branch_slot_words(words).expect("nonempty branch");
-    let min_changed = child_at == first_child && key < words[child_at];
+    let first_child = first_branch_slot_words::<K::Word>(words).expect("nonempty branch");
+    let min_changed = child_at == first_child && key < branch_key::<K::Word>(words, child_at);
     if let Some((separator, right)) =
         insert_subtree(pool, height - 1, path_level + 1, key, cursor, leaf_hole, reserved)
     {
         if min_changed {
-            pool.words_mut_ptr(path.node)[child_at] = key;
+            set_branch_key::<K::Word>(pool.words_mut_ptr(path.node), child_at, key);
         }
-        if insert_branch_entry_words(pool.words_mut_ptr(path.node), child_at, separator, right) {
+        if insert_branch_entry_words::<K::Word>(
+            pool.words_mut_ptr(path.node),
+            child_at,
+            separator,
+            right,
+        ) {
             return None;
         }
 
         let right_index = reserved.pop().expect("branch split was pre-reserved");
         pool.write(right_index, Node::leaf(&[NONE; NODE_SLOTS]));
         let left_index = pool.index_of(path.node);
-        let (_, promoted) =
-            split_branch_nodes(pool, left_index, right_index, child_at + 1, separator, right);
+        let (_, promoted) = split_branch_nodes::<K::Word>(
+            pool,
+            left_index,
+            right_index,
+            child_at + 1,
+            separator,
+            right,
+        );
         return Some((promoted, right_index));
     }
     if min_changed {
-        pool.words_mut_ptr(path.node)[child_at] = key;
+        set_branch_key::<K::Word>(pool.words_mut_ptr(path.node), child_at, key);
     }
     None
 }
 
 /// Delete while searching in the same recursive descent. Standalone removes
 /// use this because they do not already have a cursor to reuse.
-fn delete_subtree_direct(
+fn delete_subtree_direct<R: TreeWord>(
     pool: &ExtentTreePool,
     index: u32,
     height: u8,
-    key: u32,
-    current_min: u32,
-) -> DeleteResult {
+    key: R,
+    current_min: R,
+) -> DeleteResult<R> {
     let node_ptr = pool.ptr(index);
     if height == 0 {
-        let words = pool.words_ptr(node_ptr);
+        let words = leaf_values::<R>(pool.words_ptr(node_ptr));
         let Some((first, last)) = leaf_bounds(words) else {
             return DeleteResult::NotFound;
         };
@@ -870,13 +1156,18 @@ fn delete_subtree_direct(
         let Some(slot) = found else {
             return DeleteResult::NotFound;
         };
-        return remove_leaf_word(pool.words_mut_ptr(node_ptr), slot, key, Some(current_min));
+        return remove_leaf_word(
+            leaf_values_mut::<R>(pool.words_mut_ptr(node_ptr)),
+            slot,
+            key,
+            Some(current_min),
+        );
     }
 
     let words = pool.words_ptr(node_ptr);
-    let child_at = branch_child(&words[..BRANCH_SLOTS], key);
-    let child_index = words[BRANCH_SLOTS + child_at];
-    let child_min = words[child_at];
+    let child_at = branch_child::<R>(words, key);
+    let child_index = branch_child_index::<R>(words, child_at);
+    let child_min = branch_key::<R>(words, child_at);
     let (child_minimum, merge_candidate) =
         match delete_subtree_direct(pool, child_index, height - 1, key, child_min) {
             DeleteResult::NotFound => return DeleteResult::NotFound,
@@ -893,21 +1184,26 @@ fn delete_subtree_direct(
     )
 }
 
-fn delete_subtree(
+fn delete_subtree<K: TreeKey>(
     pool: &ExtentTreePool,
     height: u8,
     path_level: usize,
-    key: u32,
-    cursor: &Cursor,
-    current_min: u32,
-) -> DeleteResult {
+    key: K::Word,
+    cursor: &Cursor<K>,
+    current_min: K::Word,
+) -> DeleteResult<K::Word> {
     if height == 0 {
         let leaf = cursor.leaf();
         debug_assert!(!leaf.node.is_null());
         debug_assert!(cursor.found);
         let slot = leaf.slot as usize;
         debug_assert!(slot < NODE_SLOTS);
-        return remove_leaf_word(pool.words_mut_ptr(leaf.node), slot, key, Some(current_min));
+        return remove_leaf_word(
+            leaf_values_mut::<K::Word>(pool.words_mut_ptr(leaf.node)),
+            slot,
+            key,
+            Some(current_min),
+        );
     }
 
     let path_index = cursor.height as usize - path_level;
@@ -916,7 +1212,7 @@ fn delete_subtree(
     let words = pool.words_ptr(path.node);
     let child_at = path.slot as usize;
     let child_index = pool.index_of(cursor.path(path_index - 1).node);
-    let child_min = words[child_at];
+    let child_min = branch_key::<K::Word>(words, child_at);
     let (child_minimum, merge_candidate) =
         match delete_subtree(pool, height - 1, path_level + 1, key, cursor, child_min) {
             DeleteResult::NotFound => return DeleteResult::NotFound,
@@ -933,39 +1229,40 @@ fn delete_subtree(
     )
 }
 
-fn finish_branch_delete(
+fn finish_branch_delete<R: TreeWord>(
     pool: &ExtentTreePool,
     node_ptr: *mut Node,
     child_index: u32,
     height: u8,
     child_at: usize,
-    child_minimum: u32,
+    child_minimum: R,
     merge_candidate: bool,
-) -> DeleteResult {
-    if child_minimum == NONE {
+) -> DeleteResult<R> {
+    if child_minimum == R::NONE {
         let (minimum, merge_candidate) = {
             let words = pool.words_mut_ptr(node_ptr);
-            remove_branch_child_words(words, child_at);
-            match first_branch_slot_words(words) {
-                Some(first_child) => {
-                    (words[first_child], branch_slot_has_empty_neighbors_words(words, child_at))
-                }
-                None => (NONE, false),
+            remove_branch_child_words::<R>(words, child_at);
+            match first_branch_slot_words::<R>(words) {
+                Some(first_child) => (
+                    branch_key::<R>(words, first_child),
+                    branch_slot_has_empty_neighbors_words::<R>(words, child_at),
+                ),
+                None => (R::NONE, false),
             }
         };
         pool.retire(child_index);
         return DeleteResult::Removed { minimum, merge_candidate };
     }
 
-    pool.words_mut_ptr(node_ptr)[child_at] = child_minimum;
+    set_branch_key::<R>(pool.words_mut_ptr(node_ptr), child_at, child_minimum);
     let branch_merge_candidate = if merge_candidate {
         let removed_slot = if height == 1 {
-            merge_leaf_children(pool, node_ptr, child_at)
+            merge_leaf_children::<R>(pool, node_ptr, child_at)
         } else {
-            merge_branch_children(pool, node_ptr, child_at)
+            merge_branch_children::<R>(pool, node_ptr, child_at)
         };
         if let Some(slot) = removed_slot {
-            branch_slot_has_empty_neighbors_words(pool.words_ptr(node_ptr), slot)
+            branch_slot_has_empty_neighbors_words::<R>(pool.words_ptr(node_ptr), slot)
         } else {
             false
         }
@@ -974,8 +1271,11 @@ fn finish_branch_delete(
     };
 
     let words = pool.words_ptr(node_ptr);
-    let first_child = first_branch_slot_words(words).expect("nonempty branch after deletion");
-    DeleteResult::Removed { minimum: words[first_child], merge_candidate: branch_merge_candidate }
+    let first_child = first_branch_slot_words::<R>(words).expect("nonempty branch after deletion");
+    DeleteResult::Removed {
+        minimum: branch_key::<R>(words, first_child),
+        merge_candidate: branch_merge_candidate,
+    }
 }
 
 /// Merge the selected leaf with an adjacent leaf when the combined IDs fit
@@ -983,49 +1283,49 @@ fn finish_branch_delete(
 ///
 /// `parent_ptr` points to this tree's live parent branch. The caller holds the
 /// tree's exclusive lock; child nodes are distinct from that parent node.
-fn merge_leaf_children(
+fn merge_leaf_children<R: TreeWord>(
     pool: &ExtentTreePool,
     parent_ptr: *mut Node,
     child_at: usize,
 ) -> Option<usize> {
-    merge_children(
+    merge_children::<R, _, _>(
         pool,
         parent_ptr,
         child_at,
-        NODE_LEAF_CAPACITY,
-        leaf_node_count,
-        merge_leaf_nodes,
+        leaf_capacity::<R>(),
+        leaf_node_count::<R>,
+        merge_leaf_nodes::<R>,
     )
 }
 
 /// Merge the selected branch with an adjacent branch when their child entries
 /// fit in one node. The right node is retired on success. `parent_ptr` has the
 /// same ownership and locking requirements as in `merge_leaf_children`.
-fn merge_branch_children(
+fn merge_branch_children<R: TreeWord>(
     pool: &ExtentTreePool,
     parent_ptr: *mut Node,
     child_at: usize,
 ) -> Option<usize> {
-    merge_children(
+    merge_children::<R, _, _>(
         pool,
         parent_ptr,
         child_at,
-        BRANCH_CAPACITY,
-        branch_node_count,
-        merge_branch_nodes,
+        branch_capacity::<R>(),
+        branch_node_count::<R>,
+        merge_branch_nodes::<R>,
     )
 }
 
-fn leaf_node_count(pool: &ExtentTreePool, index: u32) -> usize {
-    count_non_none(pool.words_ptr(pool.ptr(index)))
+fn leaf_node_count<R: TreeWord>(pool: &ExtentTreePool, index: u32) -> usize {
+    count_non_none(leaf_values::<R>(pool.words_ptr(pool.ptr(index))), R::NONE)
 }
 
-fn branch_node_count(pool: &ExtentTreePool, index: u32) -> usize {
-    count_non_none(&pool.words_ptr(pool.ptr(index))[BRANCH_SLOTS..])
+fn branch_node_count<R: TreeWord>(pool: &ExtentTreePool, index: u32) -> usize {
+    count_non_none(branch_children::<R>(pool.words_ptr(pool.ptr(index))), NONE)
 }
 
 #[inline]
-fn merge_children<C, M>(
+fn merge_children<R: TreeWord, C, M>(
     pool: &ExtentTreePool,
     parent_ptr: *mut Node,
     child_at: usize,
@@ -1037,49 +1337,49 @@ where
     C: Fn(&ExtentTreePool, u32) -> usize,
     M: Fn(&ExtentTreePool, u32, u32, usize, usize) -> bool,
 {
-    let current = unsafe { (*parent_ptr).words()[BRANCH_SLOTS + child_at] };
+    let current = unsafe { branch_children::<R>((*parent_ptr).words())[child_at] };
     debug_assert_ne!(current, NONE);
     let current_count = count_node(pool, current);
     if current_count > capacity / 2 {
         return None;
     }
 
-    let next_at = unsafe { next_branch_slot_words((*parent_ptr).words(), child_at + 1) };
+    let next_at = unsafe { next_branch_slot_words::<R>((*parent_ptr).words(), child_at + 1) };
     if let Some(next_at) = next_at {
-        let next = unsafe { (*parent_ptr).words()[BRANCH_SLOTS + next_at] };
+        let next = unsafe { branch_children::<R>((*parent_ptr).words())[next_at] };
         let next_count = count_node(pool, next);
         if current_count + next_count <= capacity
             && merge_nodes(pool, current, next, current_count, next_count)
         {
             pool.retire(next);
-            unsafe { remove_branch_child_words((*parent_ptr).words_mut(), next_at) };
+            unsafe { remove_branch_child_words::<R>((*parent_ptr).words_mut(), next_at) };
             return Some(next_at);
         }
     }
 
-    let previous_at = unsafe { previous_branch_slot_words((*parent_ptr).words(), child_at) };
+    let previous_at = unsafe { previous_branch_slot_words::<R>((*parent_ptr).words(), child_at) };
     if let Some(previous_at) = previous_at {
-        let previous = unsafe { (*parent_ptr).words()[BRANCH_SLOTS + previous_at] };
+        let previous = unsafe { branch_children::<R>((*parent_ptr).words())[previous_at] };
         let previous_count = count_node(pool, previous);
         if previous_count + current_count <= capacity
             && merge_nodes(pool, previous, current, previous_count, current_count)
         {
             pool.retire(current);
-            unsafe { remove_branch_child_words((*parent_ptr).words_mut(), child_at) };
+            unsafe { remove_branch_child_words::<R>((*parent_ptr).words_mut(), child_at) };
             return Some(child_at);
         }
     }
     None
 }
 
-fn merge_leaf_nodes(
+fn merge_leaf_nodes<R: TreeWord>(
     pool: &ExtentTreePool,
     left_index: u32,
     right_index: u32,
     left_count: usize,
     right_count: usize,
 ) -> bool {
-    if left_count == 0 || right_count == 0 || left_count + right_count > NODE_LEAF_CAPACITY {
+    if left_count == 0 || right_count == 0 || left_count + right_count > leaf_capacity::<R>() {
         return false;
     }
 
@@ -1091,18 +1391,24 @@ fn merge_leaf_nodes(
     // The caller holds the tree's exclusive lock, and the right node is only
     // read while the left node is rewritten in place.
     let (left_words, right_words) = unsafe { (&mut (*left_ptr).words, &(*right_ptr).words) };
-    debug_assert_eq!(count_non_none(left_words), left_count);
-    debug_assert_eq!(count_non_none(right_words), right_count);
-    let _merged_count = merge_items_spread_b(left_words, right_words, left_count, right_count);
+    let left_values = leaf_values_mut::<R>(left_words);
+    let right_values = leaf_values::<R>(right_words);
+    debug_assert_eq!(count_non_none(left_values, R::NONE), left_count);
+    debug_assert_eq!(count_non_none(right_values, R::NONE), right_count);
+    let _merged_count =
+        merge_items_spread_b(left_values, right_values, left_count, right_count, R::NONE);
     debug_assert_eq!(_merged_count, count);
     true
 }
 
-fn count_non_none(words: &[u32]) -> usize {
-    words.iter().filter(|&&key| key != NONE).count()
+fn count_non_none<T: Eq>(values: &[T], none: T) -> usize
+where
+    T: Copy,
+{
+    values.iter().filter(|&&value| value != none).count()
 }
 
-fn merge_branch_nodes(
+fn merge_branch_nodes<R: TreeWord>(
     pool: &ExtentTreePool,
     left_index: u32,
     right_index: u32,
@@ -1116,21 +1422,26 @@ fn merge_branch_nodes(
     // tree's exclusive lock while merging them.
     let (left_words, right_words) = unsafe { (&mut (*left_ptr).words, &(*right_ptr).words) };
     debug_assert!(left_count > 0 && right_count > 0);
-    if left_count == 0 || right_count == 0 || left_count + right_count > BRANCH_CAPACITY {
+    if left_count == 0 || right_count == 0 || left_count + right_count > branch_capacity::<R>() {
         return false;
     }
 
-    let (left_keys, left_children) = left_words.split_at_mut(BRANCH_SLOTS);
-    let (right_keys, right_children) = right_words.split_at(BRANCH_SLOTS);
+    let key_words = branch_key_words::<R>();
+    let (left_key_region, left_child_region) = left_words.split_at_mut(key_words);
+    let left_keys = key_slice_mut::<R>(left_key_region, branch_capacity::<R>());
+    let left_children = &mut left_child_region[..branch_capacity::<R>()];
+    let right_keys = branch_keys::<R>(right_words);
+    let right_children = branch_children::<R>(right_words);
 
-    debug_assert_eq!(count_non_none(left_keys), left_count);
-    debug_assert_eq!(count_non_none(right_keys), right_count);
-    debug_assert_eq!(count_non_none(left_children), left_count);
-    debug_assert_eq!(count_non_none(right_children), right_count);
+    debug_assert_eq!(count_non_none(left_keys, R::NONE), left_count);
+    debug_assert_eq!(count_non_none(right_keys, R::NONE), right_count);
+    debug_assert_eq!(count_non_none(left_children, NONE), left_count);
+    debug_assert_eq!(count_non_none(right_children, NONE), right_count);
     let count = left_count + right_count;
-    let _merged_key_count = merge_items_spread_b(left_keys, right_keys, left_count, right_count);
+    let _merged_key_count =
+        merge_items_spread_b(left_keys, right_keys, left_count, right_count, R::NONE);
     let _merged_child_count =
-        merge_items_spread_b(left_children, right_children, left_count, right_count);
+        merge_items_spread_b(left_children, right_children, left_count, right_count, NONE);
     debug_assert_eq!(_merged_key_count, count);
     debug_assert_eq!(_merged_child_count, count);
     true
@@ -1138,17 +1449,23 @@ fn merge_branch_nodes(
 
 /// Pack A at the start of its array, then spread B through the remaining slots.
 /// The same routine handles leaf keys, branch keys, and child links.
-fn merge_items_spread_b(a: &mut [u32], b: &[u32], a_count: usize, b_count: usize) -> usize {
+fn merge_items_spread_b<T: Copy + Eq + std::fmt::Debug>(
+    a: &mut [T],
+    b: &[T],
+    a_count: usize,
+    b_count: usize,
+    none: T,
+) -> usize {
     assert_eq!(a.len(), b.len());
     let mut out = 0;
     for source in 0..a.len() {
         let item = a[source];
-        if item == NONE {
+        if item == none {
             continue;
         }
         if source != out {
             a[out] = item;
-            a[source] = NONE;
+            a[source] = none;
         }
         out += 1;
     }
@@ -1156,13 +1473,13 @@ fn merge_items_spread_b(a: &mut [u32], b: &[u32], a_count: usize, b_count: usize
     let available = a.len() - a_count;
     let holes = available - b_count;
     let intervals = b_count + 1;
-    a[a_count..].fill(NONE);
+    a[a_count..].fill(none);
     let mut b_at = 0;
     for &item in b {
-        if item != NONE {
+        if item != none {
             let spaces_before = ((b_at + 1) * holes + intervals / 2) / intervals;
             let target = a_count + b_at + spaces_before;
-            debug_assert_eq!(a[target], NONE);
+            debug_assert_eq!(a[target], none);
             a[target] = item;
             b_at += 1;
         }
@@ -1186,51 +1503,59 @@ fn branch_values(words: &[u32; NODE_SLOTS]) -> (BranchKeys, BranchChildren) {
     (keys, children)
 }
 
-fn branch_has_hole_words(words: &[u32; NODE_SLOTS]) -> bool {
-    words[BRANCH_SLOTS..].contains(&NONE)
+fn branch_has_hole_words<R: TreeWord>(words: &[u32; NODE_SLOTS]) -> bool {
+    branch_children::<R>(words).contains(&NONE)
 }
 
-fn first_branch_slot_words(words: &[u32; NODE_SLOTS]) -> Option<usize> {
-    (0..BRANCH_SLOTS).find(|&slot| words[BRANCH_SLOTS + slot] != NONE)
+fn first_branch_slot_words<R: TreeWord>(words: &[u32; NODE_SLOTS]) -> Option<usize> {
+    branch_children::<R>(words).iter().position(|&child| child != NONE)
 }
 
-fn next_branch_slot_words(words: &[u32; NODE_SLOTS], from: usize) -> Option<usize> {
-    (from..BRANCH_SLOTS).find(|&slot| words[BRANCH_SLOTS + slot] != NONE)
+fn next_branch_slot_words<R: TreeWord>(words: &[u32; NODE_SLOTS], from: usize) -> Option<usize> {
+    branch_children::<R>(words)[from..].iter().position(|&child| child != NONE).map(|at| at + from)
 }
 
-fn previous_branch_slot_words(words: &[u32; NODE_SLOTS], before: usize) -> Option<usize> {
-    (0..before.min(BRANCH_SLOTS)).rev().find(|&slot| words[BRANCH_SLOTS + slot] != NONE)
+fn previous_branch_slot_words<R: TreeWord>(
+    words: &[u32; NODE_SLOTS],
+    before: usize,
+) -> Option<usize> {
+    (0..before.min(branch_capacity::<R>()))
+        .rev()
+        .find(|&slot| branch_children::<R>(words)[slot] != NONE)
 }
 
-fn remove_branch_child_words(words: &mut [u32; NODE_SLOTS], child_at: usize) {
-    debug_assert!(child_at < BRANCH_SLOTS);
-    debug_assert_ne!(words[BRANCH_SLOTS + child_at], NONE);
-    words[child_at] = NONE;
-    words[BRANCH_SLOTS + child_at] = NONE;
+fn remove_branch_child_words<R: TreeWord>(words: &mut [u32; NODE_SLOTS], child_at: usize) {
+    debug_assert!(child_at < branch_capacity::<R>());
+    debug_assert_ne!(branch_child_index::<R>(words, child_at), NONE);
+    set_branch_key::<R>(words, child_at, R::NONE);
+    set_branch_child_index::<R>(words, child_at, NONE);
 }
 
-fn branch_slot_has_empty_neighbors_words(words: &[u32; NODE_SLOTS], slot: usize) -> bool {
+fn branch_slot_has_empty_neighbors_words<R: TreeWord>(
+    words: &[u32; NODE_SLOTS],
+    slot: usize,
+) -> bool {
+    let children = branch_children::<R>(words);
     slot > 0
-        && slot + 1 < BRANCH_SLOTS
-        && words[BRANCH_SLOTS + slot] == NONE
-        && words[BRANCH_SLOTS + slot - 1] == NONE
-        && words[BRANCH_SLOTS + slot + 1] == NONE
+        && slot + 1 < branch_capacity::<R>()
+        && children[slot] == NONE
+        && children[slot - 1] == NONE
+        && children[slot + 1] == NONE
 }
 
 /// Insert a child immediately after `child_at`, editing the branch in place.
 /// Returning false means the branch has no hole and the caller must split it.
-fn insert_branch_entry_words(
+fn insert_branch_entry_words<R: TreeWord>(
     words: &mut [u32; NODE_SLOTS],
     child_at: usize,
-    separator: u32,
+    separator: R,
     right: u32,
 ) -> bool {
-    debug_assert_ne!(words[BRANCH_SLOTS + child_at], NONE);
-    debug_assert!(separator > words[child_at]);
+    debug_assert_ne!(branch_child_index::<R>(words, child_at), NONE);
+    debug_assert!(separator > branch_key::<R>(words, child_at));
 
-    let (keys, children) = words.split_at_mut(BRANCH_SLOTS);
     let anchor = child_at + 1;
-    let hole = nearest_hole(children, anchor);
+    let hole = nearest_hole(branch_children::<R>(words), anchor, NONE);
     let Some(hole) = hole else {
         return false;
     };
@@ -1238,70 +1563,87 @@ fn insert_branch_entry_words(
     // The caller updates the left subtree's separator first when its minimum
     // changed. Separators and child links have matching occupancy, so move
     // them separately through the same hole to keep each pair aligned.
-    insert_sparse_item(keys, separator, anchor, hole);
-    insert_sparse_item(children, right, anchor, hole);
+    insert_sparse_item(branch_keys_mut::<R>(words), separator, anchor, hole, R::NONE);
+    insert_sparse_item(branch_children_mut::<R>(words), right, anchor, hole, NONE);
     true
 }
 
 /// Split a full leaf in place. The original array is dense because a split is
 /// only needed when it has no hole. `right_words` is fresh initialized storage.
-fn split_leaf_node(
+fn split_leaf_node<R: TreeWord>(
     pool: &ExtentTreePool,
     left_ptr: *mut Node,
     right_index: u32,
     insert_at: usize,
-    key: u32,
+    key: R,
     left_count: usize,
-) -> u32 {
+) -> R {
     debug_assert_ne!(pool.index_of(left_ptr), right_index);
     let right_ptr = pool.ptr(right_index);
     // SAFETY: both pointers identify distinct live nodes, the right node was
     // initialized to NONE, and the caller owns the tree's exclusive lock.
     let (left_words, right_words) = unsafe { (&mut (*left_ptr).words, &mut (*right_ptr).words) };
-    debug_assert!(left_words.iter().all(|&word| word != NONE));
-    let separator = value_with_insert(left_words, insert_at, key, left_count).0;
-    split_sparse_items(left_words, right_words, insert_at, key, left_count, leaf_slot_for);
+    let left_values = leaf_values_mut::<R>(left_words);
+    let right_values = leaf_values_mut::<R>(right_words);
+    debug_assert!(left_values.iter().all(|&word| word != R::NONE));
+    let capacity = leaf_capacity::<R>();
+    let separator = value_with_insert(left_values, insert_at, key, left_count).0;
+    split_sparse_items(
+        left_values,
+        right_values,
+        insert_at,
+        key,
+        left_count,
+        R::NONE,
+        |index, count| leaf_slot_for(index, count, capacity),
+    );
     separator
 }
 
 /// Split a full branch in place, using the same layout routine for its keys
 /// and child indexes. Returns the minima of the left and right results.
-fn split_branch_nodes(
+fn split_branch_nodes<R: TreeWord>(
     pool: &ExtentTreePool,
     left_index: u32,
     right_index: u32,
     insert_at: usize,
-    separator: u32,
+    separator: R,
     right_child: u32,
-) -> (u32, u32) {
+) -> (R, R) {
     debug_assert_ne!(left_index, right_index);
-    let total = BRANCH_SLOTS + 1;
+    let capacity = branch_capacity::<R>();
+    let total = capacity + 1;
     let left_count = total / 2;
     let left_ptr = pool.ptr(left_index);
     let right_ptr = pool.ptr(right_index);
     // SAFETY: both indexes name distinct live nodes, right was initialized to
     // NONE, and this caller owns the tree's exclusive lock.
     let (left_words, right_words) = unsafe { (&mut (*left_ptr).words, &mut (*right_ptr).words) };
-    let (left_keys, left_children) = left_words.split_at_mut(BRANCH_SLOTS);
-    let (right_keys, right_children) = right_words.split_at_mut(BRANCH_SLOTS);
-    debug_assert!(left_children.iter().all(|&word| word != NONE));
-    let left_min = value_with_insert(left_keys, insert_at, separator, 0).0;
-    let right_min = value_with_insert(left_keys, insert_at, separator, left_count).0;
+    debug_assert!(branch_children::<R>(left_words).iter().all(|&word| word != NONE));
+    let (left_min, right_min) = {
+        let left_keys = branch_keys::<R>(left_words);
+        (
+            value_with_insert(left_keys, insert_at, separator, 0).0,
+            value_with_insert(left_keys, insert_at, separator, left_count).0,
+        )
+    };
     split_sparse_items(
-        left_keys,
-        right_keys,
+        branch_keys_mut::<R>(left_words),
+        branch_keys_mut::<R>(right_words),
         insert_at,
         separator,
         left_count,
-        branch_split_slot_for,
+        R::NONE,
+        |index, count| branch_split_slot_for(index, count, capacity),
     );
     split_sparse_items(
-        left_children,
-        right_children,
+        branch_children_mut::<R>(left_words),
+        branch_children_mut::<R>(right_words),
         insert_at,
         right_child,
         left_count,
-        branch_split_slot_for,
+        NONE,
+        |index, count| branch_split_slot_for(index, count, capacity),
     );
     (left_min, right_min)
 }
@@ -1310,12 +1652,13 @@ fn split_branch_nodes(
 /// outputs without materializing an intermediate packed array. The right side
 /// is filled backwards first; then A is walked backwards into its final slots.
 #[inline]
-fn split_sparse_items<F>(
-    a: &mut [u32],
-    b: &mut [u32],
+fn split_sparse_items<T: Copy + Eq, F>(
+    a: &mut [T],
+    b: &mut [T],
     insert_at: usize,
-    item: u32,
+    item: T,
     left_count: usize,
+    none: T,
     slot_for: F,
 ) where
     F: Fn(usize, usize) -> usize + Copy,
@@ -1325,15 +1668,15 @@ fn split_sparse_items<F>(
     let right_count = total - left_count;
     debug_assert!(insert_at <= a.len());
     debug_assert!(left_count > 0 && right_count > 0);
-    debug_assert!(a.iter().all(|&value| value != NONE));
+    debug_assert!(a.iter().all(|&value| value != none));
 
-    b.fill(NONE);
+    b.fill(none);
     for sequence_at in (left_count..total).rev() {
         let (value, source) = value_with_insert(a, insert_at, item, sequence_at);
         let target = slot_for(sequence_at - left_count, right_count);
         b[target] = value;
         if let Some(source) = source {
-            a[source] = NONE;
+            a[source] = none;
         }
     }
 
@@ -1344,18 +1687,18 @@ fn split_sparse_items<F>(
         a[target] = value;
         if let Some(source) = source {
             if source != target {
-                a[source] = NONE;
+                a[source] = none;
             }
         }
     }
 }
 
-fn value_with_insert(
-    words: &[u32],
+fn value_with_insert<T: Copy>(
+    words: &[T],
     insert_at: usize,
-    item: u32,
+    item: T,
     sequence_at: usize,
-) -> (u32, Option<usize>) {
+) -> (T, Option<usize>) {
     if sequence_at < insert_at {
         (words[sequence_at], Some(sequence_at))
     } else if sequence_at == insert_at {
@@ -1365,24 +1708,26 @@ fn value_with_insert(
     }
 }
 
-fn branch_split_slot_for(index: usize, count: usize) -> usize {
-    debug_assert!(count == BRANCH_SLOTS / 2 || count == BRANCH_SLOTS / 2 + 1);
-    let evenly_spaced_count = BRANCH_SLOTS / 2;
-    if index < evenly_spaced_count { 2 * index } else { BRANCH_SLOTS - (count - index) }
+fn branch_split_slot_for(index: usize, count: usize, capacity: usize) -> usize {
+    debug_assert!(count == capacity / 2 || count == capacity / 2 + 1);
+    let evenly_spaced_count = capacity / 2;
+    if index < evenly_spaced_count { 2 * index } else { capacity - (count - index) }
 }
 
 #[cfg(test)]
 fn branch_parts(words: &[u32; NODE_SLOTS]) -> (BranchKeys, BranchChildren, usize) {
     let (keys, children) = branch_values(words);
-    let count = count_non_none(&words[BRANCH_SLOTS..]);
+    let count = count_non_none(&words[BRANCH_SLOTS..], NONE);
     (keys, children, count)
 }
 
-fn branch_child(keys: &[u32], key: u32) -> usize {
-    debug_assert_eq!(keys.len(), BRANCH_SLOTS);
-    let first = keys.iter().position(|&separator| separator != NONE).expect("nonempty branch");
+fn branch_child<R: TreeWord>(words: &[u32; NODE_SLOTS], key: R) -> usize {
+    let keys = branch_keys::<R>(words);
+    let branch_capacity = branch_capacity::<R>();
+    debug_assert_eq!(keys.len(), branch_capacity);
+    let first = keys.iter().position(|&separator| separator != R::NONE).expect("nonempty branch");
     let mut low = first;
-    let mut high = BRANCH_SLOTS;
+    let mut high = branch_capacity;
     let mut previous = None;
 
     while low < high {
@@ -1417,14 +1762,14 @@ fn next_branch_slot(children: &BranchChildren, from: usize) -> Option<usize> {
     (from..BRANCH_SLOTS).find(|&slot| children[slot] != NONE)
 }
 
-fn leaf_slot_for(key_at: usize, count: usize) -> usize {
-    debug_assert!(count > 0 && count <= NODE_LEAF_CAPACITY);
+fn leaf_slot_for(key_at: usize, count: usize, capacity: usize) -> usize {
+    debug_assert!(count > 0 && count <= capacity);
     debug_assert!(key_at < count);
     if count == 1 {
-        NODE_LEAF_CAPACITY / 2
+        capacity / 2
     } else {
         let intervals = count - 1;
-        (key_at * (NODE_LEAF_CAPACITY - 1) + intervals / 2) / intervals
+        (key_at * (capacity - 1) + intervals / 2) / intervals
     }
 }
 
@@ -1447,52 +1792,52 @@ fn choose_leaf_split(total_count: usize, capacity: usize) -> usize {
     })
 }
 
-fn leaf_bounds(words: &[u32; NODE_SLOTS]) -> Option<(usize, usize)> {
-    let first = (0..NODE_SLOTS).find(|&slot| words[slot] != NONE)?;
-    let last = (first..NODE_SLOTS).rev().find(|&slot| words[slot] != NONE)?;
+fn leaf_bounds<R: TreeWord>(words: &[R]) -> Option<(usize, usize)> {
+    let first = (0..words.len()).find(|&slot| words[slot] != R::NONE)?;
+    let last = (first..words.len()).rev().find(|&slot| words[slot] != R::NONE)?;
     Some((first, last))
 }
 
-fn remove_leaf_word(
-    words: &mut [u32; NODE_SLOTS],
+fn remove_leaf_word<R: TreeWord>(
+    words: &mut [R],
     slot: usize,
-    key: u32,
-    current_min: Option<u32>,
-) -> DeleteResult {
-    if slot >= NODE_SLOTS || words[slot] != key {
+    key: R,
+    current_min: Option<R>,
+) -> DeleteResult<R> {
+    if slot >= words.len() || words[slot] != key {
         return DeleteResult::NotFound;
     }
 
-    words[slot] = NONE;
+    words[slot] = R::NONE;
     let minimum = match current_min {
         Some(minimum) if key == minimum => {
-            words[slot + 1..].iter().copied().find(|&value| value != NONE).unwrap_or(NONE)
+            words[slot + 1..].iter().copied().find(|&value| value != R::NONE).unwrap_or(R::NONE)
         }
         Some(minimum) => minimum,
-        None => NONE,
+        None => R::NONE,
     };
-    if minimum == NONE {
+    if minimum == R::NONE {
         return DeleteResult::Removed { minimum, merge_candidate: false };
     }
 
     // Derive the adjacent-hole condition at deletion time. It is only needed
     // for the merge heuristic, so it does not belong in the cursor.
     let leaf_prev = slot.checked_sub(1).map(|prev| words[prev]);
-    let leaf_next = (slot + 1 < NODE_SLOTS).then(|| words[slot + 1]);
-    let merge_candidate = matches!((leaf_prev, leaf_next), (Some(NONE), Some(NONE)));
+    let leaf_next = (slot + 1 < words.len()).then(|| words[slot + 1]);
+    let merge_candidate = leaf_prev == Some(R::NONE) && leaf_next == Some(R::NONE);
     DeleteResult::Removed { minimum, merge_candidate }
 }
 
-fn nearest_key(words: &[u32], low: usize, high: usize, middle: usize) -> Option<usize> {
+fn nearest_key<R: TreeWord>(words: &[R], low: usize, high: usize, middle: usize) -> Option<usize> {
     debug_assert!(low <= middle && middle < high);
     for distance in 0..high - low {
         let right = middle + distance;
-        if right < high && words[right] != NONE {
+        if right < high && words[right] != R::NONE {
             return Some(right);
         }
         if distance != 0 {
             if let Some(left) = middle.checked_sub(distance).filter(|&left| left >= low) {
-                if words[left] != NONE {
+                if words[left] != R::NONE {
                     return Some(left);
                 }
             }
@@ -1501,9 +1846,9 @@ fn nearest_key(words: &[u32], low: usize, high: usize, middle: usize) -> Option<
     None
 }
 
-fn sparse_leaf_find(
-    words: &[u32; NODE_SLOTS],
-    key: u32,
+fn sparse_leaf_find<R: TreeWord>(
+    words: &[R],
+    key: R,
     first: usize,
     last: usize,
 ) -> (Option<usize>, Option<usize>) {
@@ -1527,14 +1872,14 @@ fn sparse_leaf_find(
     (None, next)
 }
 
-fn nearest_hole(words: &[u32], target: usize) -> Option<usize> {
+fn nearest_hole<T: Copy + Eq>(words: &[T], target: usize, none: T) -> Option<usize> {
     let len = words.len();
     if len == 0 {
         return None;
     }
     debug_assert!(target <= len);
     let target = target.min(len - 1);
-    if words[target] == NONE {
+    if words[target] == none {
         return Some(target);
     }
 
@@ -1545,51 +1890,57 @@ fn nearest_hole(words: &[u32], target: usize) -> Option<usize> {
         if right == len {
             while left >= 0 {
                 let at = left as usize;
-                if words[at] == NONE {
+                if words[at] == none {
                     return Some(at);
                 }
                 left -= 1;
             }
             return None;
         }
-        if words[right] == NONE {
+        if words[right] == none {
             return Some(right);
         }
         right += 1;
 
         if left < 0 {
             for at in right..len {
-                if words[at] == NONE {
+                if words[at] == none {
                     return Some(at);
                 }
             }
             return None;
         }
         let at = left as usize;
-        if words[at] == NONE {
+        if words[at] == none {
             return Some(at);
         }
         left -= 1;
     }
 }
 
-fn insert_sparse_item(words: &mut [u32], item: u32, anchor: usize, mut hole: usize) {
-    debug_assert_eq!(words[hole], NONE);
+fn insert_sparse_item<T: Copy + Eq + std::fmt::Debug>(
+    words: &mut [T],
+    item: T,
+    anchor: usize,
+    mut hole: usize,
+    none: T,
+) {
+    debug_assert_eq!(words[hole], none);
     debug_assert!(anchor <= words.len());
 
     if hole < anchor {
         for from in hole + 1..anchor {
-            if words[from] != NONE {
+            if words[from] != none {
                 words[hole] = words[from];
-                words[from] = NONE;
+                words[from] = none;
                 hole = from;
             }
         }
     } else if hole > anchor {
         for from in (anchor..hole).rev() {
-            if words[from] != NONE {
+            if words[from] != none {
                 words[hole] = words[from];
-                words[from] = NONE;
+                words[from] = none;
                 hole = from;
             }
         }
@@ -1633,14 +1984,14 @@ mod tests {
     fn usage_node(pool: &ExtentTreePool, index: u32, height: u8, usage: &mut TreeUsage) {
         let node = pool.read(index);
         if height == 0 {
-            let count = count_non_none(node.words());
+            let count = count_non_none(node.words(), NONE);
             usage.leaves += 1;
             usage.leaf_id_bytes += count * size_of::<u32>();
             usage.occupied_slots += count;
             return;
         }
         let words = node.words();
-        let count = count_non_none(&words[BRANCH_SLOTS..]);
+        let count = count_non_none(&words[BRANCH_SLOTS..], NONE);
         usage.branches += 1;
         usage.occupied_slots += count * 2;
         for &child in &words[BRANCH_SLOTS..] {
@@ -1653,7 +2004,7 @@ mod tests {
     fn tree_usage(tree: &DiskExtentTree, pool: &ExtentTreePool) -> TreeUsage {
         let mut usage = TreeUsage::default();
         if tree.height == 0 {
-            let count = count_non_none(tree.root.words());
+            let count = count_non_none(tree.root.words(), NONE);
             if count != 0 {
                 usage.leaves = 1;
                 usage.leaf_id_bytes = count * size_of::<u32>();
@@ -1661,7 +2012,7 @@ mod tests {
             }
         } else {
             let words = tree.root.words();
-            let count = count_non_none(&words[BRANCH_SLOTS..]);
+            let count = count_non_none(&words[BRANCH_SLOTS..], NONE);
             usage.occupied_slots += count * 2;
             for &child in &words[BRANCH_SLOTS..] {
                 if child != NONE {
@@ -1865,7 +2216,7 @@ mod tests {
 
         assert!(tree.remove(&mut pool, ExtentId::new(values[trigger_slot])).unwrap());
         assert_eq!(tree.height, 0);
-        assert_eq!(count_non_none(tree.root.words()), NODE_LEAF_CAPACITY);
+        assert_eq!(count_non_none(tree.root.words(), NONE), NODE_LEAF_CAPACITY);
         let expected: Vec<u32> = values
             .iter()
             .copied()
@@ -1882,7 +2233,7 @@ mod tests {
     fn merge_packs_a_then_spreads_b() {
         let mut a = [10, NONE, NONE, 20];
         let b = [NONE, 30, NONE, NONE];
-        assert_eq!(merge_items_spread_b(&mut a, &b, 2, 1), 3);
+        assert_eq!(merge_items_spread_b(&mut a, &b, 2, 1, NONE), 3);
         assert_eq!(a, [10, 20, NONE, 30]);
     }
 
@@ -1897,7 +2248,7 @@ mod tests {
             let mut a = original;
             let mut b = [NONE; 4];
 
-            split_sparse_items(&mut a, &mut b, insert_at, inserted, 2, |index, count| {
+            split_sparse_items(&mut a, &mut b, insert_at, inserted, 2, NONE, |index, count| {
                 index * (capacity - 1) / (count - 1)
             });
 
@@ -1917,8 +2268,9 @@ mod tests {
         }
         assert_eq!(tree.height, 1);
 
-        let mut cursor = Cursor::new(ROOT_LEAF_CAPACITY as u32);
-        tree.find(&pool, ROOT_LEAF_CAPACITY as u32, &mut cursor);
+        let key = ExtentId::new(ROOT_LEAF_CAPACITY as u32);
+        let mut cursor = Cursor::new(key);
+        tree.find(&pool, key, &mut cursor);
         let right_leaf = pool.index_of(cursor.leaf().node);
         let mut leaf_keys = [0; KEY_SCRATCH];
         let count = pool.read(right_leaf).leaf_parts(&mut leaf_keys);
@@ -2009,7 +2361,7 @@ mod tests {
             assert_eq!(key % 2, 0);
             assert!(tree.insert(&mut pool, ExtentId::new(key + 1)).unwrap());
         }
-        assert_eq!(count_non_none(pool.words_ptr(pool.ptr(next_leaf))), NODE_LEAF_CAPACITY);
+        assert_eq!(count_non_none(pool.words_ptr(pool.ptr(next_leaf)), NONE), NODE_LEAF_CAPACITY);
         let before = collect(&tree, &pool);
 
         let removed = delete_leaf_highest_to_lowest(&mut tree, &mut pool, children[0]);

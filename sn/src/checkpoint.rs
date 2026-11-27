@@ -3,8 +3,8 @@ use super::{
     DeleteTask, DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
     FailureDomainLevel, FailureDomainMap, MAX_STREAMS, PendingDelete, SNState, Stream,
 };
+use common::btree::DiskExtentTree;
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
-use common::extent_tree::DiskExtentTree;
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StreamId};
 use common::info::StreamName;
 use common::offset::{ECoff, ELoff, ERoff, SRoff};
@@ -123,9 +123,13 @@ struct EnDiskRow {
     status: u8,
     warm_next_sync: u64,
     warm_scn: u64,
+    warm_start_timestamp: u64,
+    warm_replay_timestamp: Option<u64>,
     warm_start_extent: u32,
     cold_next_sync: u64,
     cold_scn: u64,
+    cold_start_timestamp: u64,
+    cold_replay_timestamp: Option<u64>,
     cold_start_extent: u32,
 }
 impl codec::Wire for EnDiskRow {
@@ -137,9 +141,19 @@ impl codec::Wire for EnDiskRow {
             writer.number_u8(self.status);
             writer.number_u64(self.warm_next_sync);
             writer.number_u64(self.warm_scn);
+            writer.number_u64(self.warm_start_timestamp);
+            writer.flag(self.warm_replay_timestamp.is_some());
+            if let Some(timestamp) = self.warm_replay_timestamp {
+                writer.number_u64(timestamp);
+            }
             writer.number_u32(self.warm_start_extent);
             writer.number_u64(self.cold_next_sync);
             writer.number_u64(self.cold_scn);
+            writer.number_u64(self.cold_start_timestamp);
+            writer.flag(self.cold_replay_timestamp.is_some());
+            if let Some(timestamp) = self.cold_replay_timestamp {
+                writer.number_u64(timestamp);
+            }
             writer.number_u32(self.cold_start_extent);
         });
     }
@@ -154,22 +168,34 @@ impl codec::Wire for EnDiskRow {
                     let total = reader.number_u64()? as f64;
                     let used = reader.number_u64()? as f64;
                     let status = reader.number_u8()?;
-                    let cursor = (0, 0, 0);
+                    let cursor = (0, 0, 0, None, 0);
                     (total, used, status, cursor, cursor)
                 }
                 Op::SnCkEnDiskDouble => {
                     let total = reader.number_f64()?;
                     let used = reader.number_f64()?;
                     let status = reader.number_u8()?;
-                    let cursor = (0, 0, 0);
+                    let cursor = (0, 0, 0, None, 0);
                     (total, used, status, cursor, cursor)
                 }
                 Op::SnCkEnDiskSync => {
                     let total = reader.number_f64()?;
                     let used = reader.number_f64()?;
                     let status = reader.number_u8()?;
-                    let warm = (reader.number_u64()?, reader.number_u64()?, reader.number_u32()?);
-                    let cold = (reader.number_u64()?, reader.number_u64()?, reader.number_u32()?);
+                    let warm = (
+                        reader.number_u64()?,
+                        reader.number_u64()?,
+                        reader.number_u64()?,
+                        if reader.flag()? { Some(reader.number_u64()?) } else { None },
+                        reader.number_u32()?,
+                    );
+                    let cold = (
+                        reader.number_u64()?,
+                        reader.number_u64()?,
+                        reader.number_u64()?,
+                        if reader.flag()? { Some(reader.number_u64()?) } else { None },
+                        reader.number_u32()?,
+                    );
                     (total, used, status, warm, cold)
                 }
                 _ => return Err(Error::new("invalid SN checkpoint EN disk row")),
@@ -188,10 +214,14 @@ impl codec::Wire for EnDiskRow {
                 status,
                 warm_next_sync: warm.0,
                 warm_scn: warm.1,
-                warm_start_extent: warm.2,
+                warm_start_timestamp: warm.2,
+                warm_replay_timestamp: warm.3,
+                warm_start_extent: warm.4,
                 cold_next_sync: cold.0,
                 cold_scn: cold.1,
-                cold_start_extent: cold.2,
+                cold_start_timestamp: cold.2,
+                cold_replay_timestamp: cold.3,
+                cold_start_extent: cold.4,
             })
         })
     }
@@ -586,9 +616,13 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
                 status: info.status as u8,
                 warm_next_sync: info.warm.next_sync.number(),
                 warm_scn: info.warm.scn.number(),
+                warm_start_timestamp: info.warm.start_timestamp.number(),
+                warm_replay_timestamp: info.warm.replay_timestamp.map(TimeSec::number),
                 warm_start_extent: info.warm.start_extent.get(),
                 cold_next_sync: info.cold.next_sync.number(),
                 cold_scn: info.cold.scn.number(),
+                cold_start_timestamp: info.cold.start_timestamp.number(),
+                cold_replay_timestamp: info.cold.replay_timestamp.map(TimeSec::number),
                 cold_start_extent: info.cold.start_extent.get(),
             })
             .collect();
@@ -1264,11 +1298,15 @@ fn read_en_states(
                 warm: super::EnInstanceSyncCursor {
                     next_sync: TimeSec::new(disk.warm_next_sync),
                     scn: Scn::new(disk.warm_scn),
+                    start_timestamp: TimeSec::new(disk.warm_start_timestamp),
+                    replay_timestamp: disk.warm_replay_timestamp.map(TimeSec::new),
                     start_extent: ExtentId::new(disk.warm_start_extent),
                 },
                 cold: super::EnInstanceSyncCursor {
                     next_sync: TimeSec::new(disk.cold_next_sync),
                     scn: Scn::new(disk.cold_scn),
+                    start_timestamp: TimeSec::new(disk.cold_start_timestamp),
+                    replay_timestamp: disk.cold_replay_timestamp.map(TimeSec::new),
                     start_extent: ExtentId::new(disk.cold_start_extent),
                 },
             };
