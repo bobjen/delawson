@@ -342,8 +342,10 @@ impl<const SLOTS: usize> Node<SLOTS> {
         debug_assert!(keys[..count].windows(2).all(|pair| pair[0] < pair[1]));
         count
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl Node<NODE_SLOTS> {
     fn branch_parts(&self) -> (BranchKeys, BranchChildren, usize) {
         branch_parts(self.words())
     }

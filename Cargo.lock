@@ -226,6 +226,7 @@ dependencies = [
  "aegis",
  "aes-gcm",
  "crc64-nvme",
+ "delawson-permute",
  "delawson-pool",
  "delawson-random",
  "hkdf",

@@ -3309,7 +3309,7 @@ impl EN {
         #[cfg(not(test))]
         let disks: Vec<Option<Arc<Disk>>> = Vec::new();
         #[cfg(test)]
-        let disks = (0..5)
+        let disks = (0u32..5)
             .map(|id| {
                 Some(Arc::new(Disk::new(
                     Arc::clone(&daily_cache),

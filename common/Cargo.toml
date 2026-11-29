@@ -31,3 +31,6 @@ toml.workspace = true
 
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tempfile = "3"
+
+[dev-dependencies]
+permute = { package = "delawson-permute", path = "../permute" }
