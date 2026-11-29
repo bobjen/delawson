@@ -1,7 +1,7 @@
 //! Per-disk EN checkpoint state.
 use super::*;
 
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 pub(super) fn decode(
     data: &[u8],
@@ -120,6 +120,7 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
                 updated: extent.updated,
                 deletion: extent.deletion,
                 sealed: extent.sealed,
+                instance_flags: extent.instance_flags,
                 open_record: extent.open_record,
                 end: extent.end,
                 logical_end: extent.logical_end,
@@ -210,7 +211,9 @@ pub(super) fn write_next(storage: &Arc<journal::DiskFiles>) -> Result<()> {
         }
         match record.op {
             Op::EnJAppend => state.restore_append(record)?,
-            Op::EnJExtent | Op::EnJDelete | Op::EnJSeal => state.restore_state(record)?,
+            Op::EnJExtent | Op::EnJDelete | Op::EnJSeal | Op::EnJSync => {
+                state.restore_state(record)?
+            }
             op => return Err(Error::new(format!("unsupported EN journal operation {op}"))),
         }
     }

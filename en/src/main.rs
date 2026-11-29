@@ -287,6 +287,8 @@ struct Extent {
     updated: TimeSec,
     /// Closed: no more appends, however much room is left.
     sealed: bool,
+    /// EN-owned status of this local instance, including its local seal state.
+    instance_flags: u8,
     /// Where the next append starts, in stored bytes.
     end: ECoff,
     /// And where it starts in the canonical logical numbering (payload bytes only).
@@ -595,11 +597,34 @@ struct ExtentState {
     updated: TimeSec,
     deletion: common::deletion::Flags,
     sealed: bool,
+    instance_flags: u8,
     open_record: bool,
     end: ECoff,
     logical_end: ELoff,
     records: ERoff,
     retain_until: TimeSec,
+}
+
+#[derive(Clone, Copy)]
+enum SyncCorrectionKind {
+    Seal { logical: ELoff, compressed: ECoff, records: ERoff },
+    Corrupt,
+}
+
+#[derive(Clone, Copy)]
+struct SyncCorrection {
+    sequence: u64,
+    id: ExtentId,
+    created: TimeSec,
+    kind: SyncCorrectionKind,
+}
+
+struct SyncRequestDisk {
+    nonce: [u8; 16],
+    start_frame: u64,
+    scan_until: Option<u64>,
+    start_extent: ExtentId,
+    updates: Vec<SyncCorrection>,
 }
 
 fn put_extent_state(bytes: &mut Vec<u8>, state: ExtentState) {
@@ -609,6 +634,7 @@ fn put_extent_state(bytes: &mut Vec<u8>, state: ExtentState) {
     put_u64(bytes, state.updated.number());
     bytes.push(state.deletion.bits());
     bytes.push(u8::from(state.sealed));
+    bytes.push(state.instance_flags);
     bytes.push(u8::from(state.open_record));
     put_u32(bytes, state.end.get());
     put_u32(bytes, state.logical_end.get());
@@ -624,6 +650,7 @@ fn read_extent_state(input: &mut JournalRead<'_>) -> Result<ExtentState> {
         updated: TimeSec::new(input.u64()?),
         deletion: common::deletion::Flags::from_bits(input.u8()?)?,
         sealed: input.flag()?,
+        instance_flags: input.u8()?,
         open_record: input.flag()?,
         end: ECoff::new(input.u32()?),
         logical_end: ELoff::new(input.u32()?),
@@ -1079,6 +1106,7 @@ impl Extents {
                 updated: extent.updated,
                 deletion: extent.deletion,
                 sealed: extent.sealed,
+                instance_flags: extent.instance_flags,
                 open_record: extent.open_record,
                 end: extent.end,
                 logical_end: extent.logical_end,
@@ -1141,6 +1169,7 @@ impl Extents {
             updated: extent.updated,
             deletion: extent.deletion,
             sealed: extent.sealed,
+            instance_flags: extent.instance_flags,
             open_record: extent.open_record,
             end: extent.end,
             logical_end: extent.logical_end,
@@ -1164,6 +1193,11 @@ impl Extents {
     }
 
     fn apply_state(&mut self, state: ExtentState) -> Result<usize> {
+        if state.instance_flags & !common::instance::ALL != 0
+            || state.sealed != (state.instance_flags & common::instance::SEALED != 0)
+        {
+            return Err(Error::new("EN journal seal state disagrees with instance flags"));
+        }
         let key = (state.sn, state.id, state.created);
         let (place, previous_updated, was_present) =
             if let Some(&place) = self.at.get(&(state.sn, state.id)) {
@@ -1182,6 +1216,7 @@ impl Extents {
                     created: state.created,
                     updated: state.updated,
                     sealed: state.sealed,
+                    instance_flags: state.instance_flags,
                     end: state.end,
                     logical_end: state.logical_end,
                     records: state.records,
@@ -1196,6 +1231,7 @@ impl Extents {
         extent.deletion = state.deletion;
         extent.updated = updated;
         extent.sealed = state.sealed;
+        extent.instance_flags = state.instance_flags;
         extent.end = state.end;
         extent.logical_end = state.logical_end;
         extent.records = state.records;
@@ -1216,6 +1252,54 @@ impl Extents {
         }
         self.marks.entry(key).or_default();
         Ok(place)
+    }
+
+    fn apply_sync_correction(
+        &mut self,
+        sn: SnId,
+        correction: SyncCorrection,
+    ) -> Result<(Option<JournalEvent>, bool)> {
+        let Some(&place) = self.at.get(&(sn, correction.id)) else {
+            return Ok((None, false));
+        };
+        let extent = &mut self.extents[place];
+        if extent.created != correction.created || extent.deletion.retired() {
+            return Ok((None, false));
+        }
+        let was_sealed = extent.sealed;
+        let changed = match correction.kind {
+            SyncCorrectionKind::Corrupt => {
+                if extent.instance_flags & common::instance::CORRUPT != 0 {
+                    false
+                } else {
+                    extent.instance_flags |= common::instance::CORRUPT;
+                    true
+                }
+            }
+            SyncCorrectionKind::Seal { logical, compressed, records } => {
+                if extent.instance_flags & common::instance::CORRUPT != 0 {
+                    false
+                } else if extent.logical_end != logical
+                    || extent.end != compressed
+                    || extent.records != records
+                {
+                    extent.instance_flags |= common::instance::CORRUPT;
+                    true
+                } else if extent.sealed {
+                    false
+                } else {
+                    extent.sealed = true;
+                    extent.instance_flags |= common::instance::SEALED;
+                    true
+                }
+            }
+        };
+        if !changed {
+            return Ok((None, false));
+        }
+        self.touch_extent(place, TimeSec::now())?;
+        self.journal_state(sn, correction.id, false)
+            .map(|event| (Some(event), !was_sealed && self.extents[place].sealed))
     }
 
     fn advance(&self, place: usize, written: bool) -> Result<Mark> {
@@ -1544,6 +1628,7 @@ impl Extents {
             created,
             updated: created,
             sealed: false,
+            instance_flags: common::instance::STAGED,
             end: ECoff::ZERO,
             logical_end: ELoff::ZERO,
             records: ERoff::ZERO,
@@ -1625,6 +1710,9 @@ impl Extents {
         let logical_size = appending.holds.logical;
         let place = self.place(appending.sn, appending.extent, appending.created)?;
         let extent = &mut self.extents[place];
+        if extent.instance_flags & (common::instance::CORRUPT | common::instance::INCOMPLETE) != 0 {
+            return Err(Error::new("extent instance is corrupt or incomplete"));
+        }
 
         let offset = extent.end;
         let logical_offset = extent.logical_end;
@@ -1685,6 +1773,7 @@ impl Extents {
         if extent.sealed || (sealable && full) {
             let closing = !extent.sealed;
             extent.sealed = true;
+            extent.instance_flags |= common::instance::SEALED;
             let came_to = Filled {
                 records: extent.records,
                 logical: extent.logical_end,
@@ -1938,6 +2027,7 @@ impl Extents {
         {
             let extent = &mut self.extents[place];
             extent.sealed = true;
+            extent.instance_flags |= common::instance::SEALED;
             extent.end = length;
             extent.logical_end = logical;
             extent.records = records;
@@ -2212,7 +2302,9 @@ impl Disk {
             for record in records {
                 match record.op {
                     Op::EnJAppend => held.restore_append(record)?,
-                    Op::EnJExtent | Op::EnJDelete | Op::EnJSeal => held.restore_state(record)?,
+                    Op::EnJExtent | Op::EnJDelete | Op::EnJSeal | Op::EnJSync => {
+                        held.restore_state(record)?
+                    }
                     op => return Err(Error::new(format!("unsupported EN journal operation {op}"))),
                 }
             }
@@ -2363,6 +2455,53 @@ impl Disk {
         }
     }
 
+    fn apply_sync_corrections_wait(&self, sn: SnId, corrections: &[SyncCorrection]) -> Result<()> {
+        let storage = self.storage.read().expect("disk storage").clone();
+        let events = {
+            let mut held = if let Some(storage) = storage.as_deref() {
+                self.lock_journaled(storage)
+                    .ok_or_else(|| Error::new("EN disk is unavailable during instance sync"))?
+            } else {
+                self.held.lock().expect("extents")
+            };
+            let mut events = Vec::new();
+            for &correction in corrections {
+                let (event, sealed_transition) = held.apply_sync_correction(sn, correction)?;
+                if let Some(event) = event {
+                    events.push((event, sealed_transition));
+                }
+            }
+            events
+        };
+        if events.is_empty() {
+            return Ok(());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let count = events.len();
+        for (event, sealed_transition) in events {
+            let send = send.clone();
+            self.persist_record(Op::EnJSync, Some(event), move |result| {
+                let _ = send.send((result, sealed_transition));
+            });
+        }
+        drop(send);
+        let mut error = None;
+        for _ in 0..count {
+            let (result, sealed_transition) = receive
+                .recv()
+                .map_err(|_| Error::new("EN instance-sync journal completion was lost"))?;
+            match result {
+                Ok(()) if sealed_transition => self.sealed.fetch_add(1, Ordering::Relaxed),
+                Ok(()) => 0,
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                    0
+                }
+            };
+        }
+        error.map_or(Ok(()), Err)
+    }
+
     fn delete_wait(
         self: &Arc<Self>,
         sn: SnId,
@@ -2441,6 +2580,7 @@ impl Disk {
                 let current = &mut held.extents[place];
                 let closing = !current.sealed;
                 current.sealed = true;
+                current.instance_flags |= common::instance::SEALED;
                 let filled = Filled {
                     records: current.records,
                     logical: current.logical_end,
@@ -3069,6 +3209,12 @@ impl Disk {
         if !held.extents[place].deletion.readable(include) {
             return Resp::error(Status::NotFound, "extent is deleted");
         }
+        if held.extents[place].instance_flags
+            & (common::instance::CORRUPT | common::instance::INCOMPLETE)
+            != 0
+        {
+            return Resp::error(Status::NotFound, "extent instance is corrupt or incomplete");
+        }
         if let ExtentStart::Payload(_, skip) = range.start {
             let Budget::Logical(amount) = range.budget else {
                 return Resp::error(Status::BadRequest, "payload seek needs a byte budget");
@@ -3477,7 +3623,7 @@ impl EN {
             return reply
                 .send(Resp::error(Status::BadRequest, "instance sync disk count exceeds request"));
         }
-        let mut requested: Vec<Option<([u8; 16], u64, Option<u64>, ExtentId)>> = Vec::new();
+        let mut requested: Vec<Option<SyncRequestDisk>> = Vec::new();
         for _ in 0..count {
             let parsed = payload.nested(Op::EnInstanceSyncDisk, "an instance-sync disk", |row| {
                 let disk = row.disk_id()?;
@@ -3492,15 +3638,65 @@ impl EN {
                 let start_frame = row.number_u64()?;
                 let scan_until = if row.flag()? { Some(row.number_u64()?) } else { None };
                 let start = row.extent_id()?;
+                let update_count = usize::try_from(row.number_u64()?)
+                    .map_err(|_| Error::new("instance-sync correction count overflow"))?;
+                if update_count > row.remaining() / 2 {
+                    return Err(Error::new("instance-sync correction count exceeds request"));
+                }
+                let mut updates = Vec::with_capacity(update_count);
+                for _ in 0..update_count {
+                    let correction =
+                        row.nested(Op::EnInstanceSyncUpdate, "an SN instance correction", |row| {
+                            let sequence = row.number_u64()?;
+                            let id = row.extent_id()?;
+                            let created = row.time_sec()?;
+                            let kind = match row.number_u8()? {
+                                1 => SyncCorrectionKind::Seal {
+                                    logical: row.eloff()?,
+                                    compressed: row.ecoff()?,
+                                    records: row.eroff()?,
+                                },
+                                2 => SyncCorrectionKind::Corrupt,
+                                code => {
+                                    return Err(Error::new(format!(
+                                        "unknown SN instance correction {code}"
+                                    )));
+                                }
+                            };
+                            if sequence == 0 || id.is_none() {
+                                return Err(Error::new(
+                                    "SN instance correction has an invalid identity",
+                                ));
+                            }
+                            Ok(SyncCorrection { sequence, id, created, kind })
+                        })?;
+                    if updates
+                        .last()
+                        .is_some_and(|old: &SyncCorrection| old.sequence >= correction.sequence)
+                    {
+                        return Err(Error::new("SN instance corrections are unordered"));
+                    }
+                    updates.push(correction);
+                }
                 if (start.is_none()
                     && (kind == 2 || start_frame != u64::MAX || scan_until.is_some()))
                     || scan_until.is_some_and(|frame| frame < start_frame)
+                    || (kind == 2 && !updates.is_empty())
                 {
                     return Err(Error::new("instance-sync cursor has no starting extent"));
                 }
-                Ok((disk, nonce, start_frame, scan_until, start))
+                Ok((
+                    disk,
+                    SyncRequestDisk {
+                        nonce,
+                        start_frame,
+                        scan_until,
+                        start_extent: start,
+                        updates,
+                    },
+                ))
             });
-            let (disk, nonce, start_frame, scan_until, start) = match parsed {
+            let (disk, sync_request) = match parsed {
                 Ok(row) => row,
                 Err(error) => return reply.send(bad(error)),
             };
@@ -3512,7 +3708,7 @@ impl EN {
             if requested.len() <= at {
                 requested.resize_with(at + 1, || None);
             }
-            if requested[at].replace((nonce, start_frame, scan_until, start)).is_some() {
+            if requested[at].replace(sync_request).is_some() {
                 return reply.send(Resp::error(Status::BadRequest, "instance sync repeats a disk"));
             }
         }
@@ -3526,7 +3722,26 @@ impl EN {
             return reply.send(bad(error));
         }
 
-        let disks = self.disks.read().expect("EN disks");
+        let disks = self.disks.read().expect("EN disks").clone();
+        let mut update_acks = vec![0; requested.len()];
+        for (at, request) in requested.iter().enumerate() {
+            let Some(request) = request else { continue };
+            let Some(disk) = disks.get(at).and_then(Option::as_ref) else { continue };
+            let storage = disk.storage.read().expect("disk storage").clone();
+            let Some(storage) = storage else { continue };
+            if request.nonce != storage.history_nonce()
+                || disk.cold_sync_required.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if let Err(error) = disk.apply_sync_corrections_wait(sn, &request.updates) {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    format!("EN could not persist SN instance corrections: {error}"),
+                ));
+            }
+            update_acks[at] = request.updates.last().map_or(0, |update| update.sequence);
+        }
         let all: Vec<_> = if count == 0 {
             disks
                 .iter()
@@ -3537,7 +3752,7 @@ impl EN {
             requested
                 .iter()
                 .enumerate()
-                .filter_map(|(at, request)| request.map(|_| DiskId::new(at as u16)))
+                .filter_map(|(at, request)| request.as_ref().map(|_| DiskId::new(at as u16)))
                 .collect()
         };
         let mut replies = Vec::new();
@@ -3545,9 +3760,12 @@ impl EN {
         let mut emitted = 0usize;
         'disks: for id in all {
             let at = id.get() as usize;
-            let requested_cursor =
-                requested.get(at).copied().flatten().unwrap_or(([0; 16], 0, None, ExtentId::FIRST));
-            let (requested_nonce, start_frame, scan_until, start_extent) = requested_cursor;
+            let requested_cursor = requested.get(at).and_then(Option::as_ref);
+            let requested_nonce = requested_cursor.map_or([0; 16], |row| row.nonce);
+            let start_frame = requested_cursor.map_or(0, |row| row.start_frame);
+            let scan_until = requested_cursor.and_then(|row| row.scan_until);
+            let start_extent = requested_cursor.map_or(ExtentId::FIRST, |row| row.start_extent);
+            let update_ack = update_acks.get(at).copied().unwrap_or(0);
             let disk = disks.get(at).and_then(Option::as_ref);
             let storage = disk.and_then(|disk| disk.storage.read().expect("disk storage").clone());
             let held =
@@ -3561,6 +3779,7 @@ impl EN {
                 row.flag(false);
                 row.flag(false);
                 row.flag(true);
+                row.number_u64(0);
                 row.number_u64(0);
                 row.number_u64(0);
                 row.number_u64(0);
@@ -3610,7 +3829,7 @@ impl EN {
                     row.eloff(extent.logical_end);
                     row.ecoff(extent.end);
                     row.eroff(extent.records);
-                    row.number_u8(common::instance::STAGED);
+                    row.number_u8(extent.instance_flags);
                     replies.push(row.finish(Op::EnInstanceSyncExtent));
                 }
                 emitted += served;
@@ -3630,6 +3849,7 @@ impl EN {
                 row.flag(false);
                 write_nonce(&mut row, nonce);
                 row.number_u64(highwater);
+                row.number_u64(update_ack);
                 row.time_sec(sync_time);
                 row.scn(sync_scn);
                 replies.push(row.finish(Op::EnInstanceSyncDiskDone));
@@ -3650,6 +3870,7 @@ impl EN {
                     row.flag(true);
                     write_nonce(&mut row, nonce);
                     row.number_u64(highwater);
+                    row.number_u64(update_ack);
                     row.time_sec(sync_time);
                     row.scn(sync_scn);
                     replies.push(row.finish(Op::EnInstanceSyncDiskDone));
@@ -3709,7 +3930,7 @@ impl EN {
                     row.eloff(extent.logical_end);
                     row.ecoff(extent.end);
                     row.eroff(extent.records);
-                    row.number_u8(common::instance::STAGED);
+                    row.number_u8(extent.instance_flags);
                     replies.push(row.finish(Op::EnInstanceSyncExtent));
                 }
                 emitted += served;
@@ -3730,6 +3951,7 @@ impl EN {
                 row.flag(false);
                 write_nonce(&mut row, nonce);
                 row.number_u64(target_frame);
+                row.number_u64(update_ack);
                 row.time_sec(sync_time);
                 row.scn(sync_scn);
                 replies.push(row.finish(Op::EnInstanceSyncDiskDone));

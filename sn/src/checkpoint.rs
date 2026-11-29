@@ -168,100 +168,189 @@ struct EnDiskRow {
     status: u8,
     warm: EnCursorRow,
     cold: EnCursorRow,
+    next_update: u64,
+    pending_updates: Vec<EnUpdateRow>,
 }
+
+struct EnUpdateRow {
+    sequence: u64,
+    id: u32,
+    created: u64,
+    kind: u8,
+    logical: u32,
+    compressed: u32,
+    records: u32,
+}
+
+impl codec::Wire for EnUpdateRow {
+    fn write(&self, writer: &mut common::StructWriter) {
+        writer.nested(Op::EnInstanceSyncUpdate, |writer| {
+            writer.number_u64(self.sequence);
+            writer.number_u32(self.id);
+            writer.number_u64(self.created);
+            writer.number_u8(self.kind);
+            if self.kind == 1 {
+                writer.number_u32(self.logical);
+                writer.number_u32(self.compressed);
+                writer.number_u32(self.records);
+            }
+        });
+    }
+
+    fn read(reader: &mut common::StructReader<'_>) -> Result<Self> {
+        reader.nested(Op::EnInstanceSyncUpdate, "a checkpointed EN correction", |reader| {
+            let sequence = reader.number_u64()?;
+            let id = reader.number_u32()?;
+            let created = reader.number_u64()?;
+            let kind = reader.number_u8()?;
+            let (logical, compressed, records) = if kind == 1 {
+                (reader.number_u32()?, reader.number_u32()?, reader.number_u32()?)
+            } else if kind == 2 {
+                (0, 0, 0)
+            } else {
+                return Err(Error::new("unknown checkpointed EN correction"));
+            };
+            if sequence == 0 || id == u32::MAX {
+                return Err(Error::new("checkpointed EN correction has an invalid identity"));
+            }
+            Ok(Self { sequence, id, created, kind, logical, compressed, records })
+        })
+    }
+}
+
 impl codec::Wire for EnDiskRow {
     fn write(&self, writer: &mut common::StructWriter) {
-        writer.nested(Op::SnCkEnDiskFrameSync, |writer| {
+        writer.nested(Op::SnCkEnDiskPending, |writer| {
             writer.number_u64(self.id);
             writer.number_f64(self.total_bytes);
             writer.number_f64(self.used_bytes);
             writer.number_u8(self.status);
             self.warm.write(writer);
             self.cold.write(writer);
+            writer.number_u64(self.next_update);
+            writer.number_u64(self.pending_updates.len() as u64);
+            for update in &self.pending_updates {
+                update.write(writer);
+            }
         });
     }
 
     fn read(reader: &mut common::StructReader<'_>) -> Result<Self> {
         reader.nested_any(|op, reader| {
             let id = reader.number_u64()?;
-            let (total_bytes, used_bytes, status, warm, cold) = match op {
-                // Keep accepting checkpoints written before disk-space values
-                // moved to doubles.
-                Op::SnCkEnDisk => {
-                    let total = reader.number_u64()? as f64;
-                    let used = reader.number_u64()? as f64;
-                    let status = reader.number_u8()?;
-                    let cursor = EnCursorRow {
-                        next_sync: 0,
-                        scn: 0,
-                        nonce: [0; 16],
-                        start_frame: 0,
-                        scan_until: None,
-                        start_extent: 0,
-                    };
-                    (total, used, status, cursor, cursor)
-                }
-                Op::SnCkEnDiskDouble => {
-                    let total = reader.number_f64()?;
-                    let used = reader.number_f64()?;
-                    let status = reader.number_u8()?;
-                    let cursor = EnCursorRow {
-                        next_sync: 0,
-                        scn: 0,
-                        nonce: [0; 16],
-                        start_frame: 0,
-                        scan_until: None,
-                        start_extent: 0,
-                    };
-                    (total, used, status, cursor, cursor)
-                }
-                // Previous warm cursors used timestamp+SCN positions. They
-                // cannot be translated to journal frames, so request a cold
-                // inventory before trusting a new frame cursor.
-                Op::SnCkEnDiskSync => {
-                    let total = reader.number_f64()?;
-                    let used = reader.number_f64()?;
-                    let status = reader.number_u8()?;
-                    let _warm_next = reader.number_u64()?;
-                    let warm_scn = reader.number_u64()?;
-                    let _warm_start = reader.number_u64()?;
-                    let _warm_replay =
-                        if reader.flag()? { Some(reader.number_u64()?) } else { None };
-                    let _warm_extent = reader.number_u32()?;
-                    let _cold_next = reader.number_u64()?;
-                    let cold_scn = reader.number_u64()?;
-                    let _cold_start = reader.number_u64()?;
-                    let _cold_replay =
-                        if reader.flag()? { Some(reader.number_u64()?) } else { None };
-                    let _cold_extent = reader.number_u32()?;
-                    let warm = EnCursorRow {
-                        next_sync: u64::MAX,
-                        scn: warm_scn,
-                        nonce: [0; 16],
-                        start_frame: 0,
-                        scan_until: None,
-                        start_extent: 0,
-                    };
-                    let cold = EnCursorRow {
-                        next_sync: 0,
-                        scn: cold_scn,
-                        nonce: [0; 16],
-                        start_frame: 0,
-                        scan_until: None,
-                        start_extent: 0,
-                    };
-                    (total, used, status, warm, cold)
-                }
-                Op::SnCkEnDiskFrameSync => {
-                    let total = reader.number_f64()?;
-                    let used = reader.number_f64()?;
-                    let status = reader.number_u8()?;
-                    let warm = EnCursorRow::read(reader)?;
-                    let cold = EnCursorRow::read(reader)?;
-                    (total, used, status, warm, cold)
-                }
-                _ => return Err(Error::new("invalid SN checkpoint EN disk row")),
-            };
+            let (total_bytes, used_bytes, status, warm, cold, next_update, pending_updates) =
+                match op {
+                    // Keep accepting checkpoints written before disk-space values
+                    // moved to doubles.
+                    Op::SnCkEnDisk => {
+                        let total = reader.number_u64()? as f64;
+                        let used = reader.number_u64()? as f64;
+                        let status = reader.number_u8()?;
+                        let cursor = EnCursorRow {
+                            next_sync: 0,
+                            scn: 0,
+                            nonce: [0; 16],
+                            start_frame: 0,
+                            scan_until: None,
+                            start_extent: 0,
+                        };
+                        (total, used, status, cursor, cursor, 1, Vec::new())
+                    }
+                    Op::SnCkEnDiskDouble => {
+                        let total = reader.number_f64()?;
+                        let used = reader.number_f64()?;
+                        let status = reader.number_u8()?;
+                        let cursor = EnCursorRow {
+                            next_sync: 0,
+                            scn: 0,
+                            nonce: [0; 16],
+                            start_frame: 0,
+                            scan_until: None,
+                            start_extent: 0,
+                        };
+                        (total, used, status, cursor, cursor, 1, Vec::new())
+                    }
+                    // Previous warm cursors used timestamp+SCN positions. They
+                    // cannot be translated to journal frames, so request a cold
+                    // inventory before trusting a new frame cursor.
+                    Op::SnCkEnDiskSync => {
+                        let total = reader.number_f64()?;
+                        let used = reader.number_f64()?;
+                        let status = reader.number_u8()?;
+                        let _warm_next = reader.number_u64()?;
+                        let warm_scn = reader.number_u64()?;
+                        let _warm_start = reader.number_u64()?;
+                        let _warm_replay =
+                            if reader.flag()? { Some(reader.number_u64()?) } else { None };
+                        let _warm_extent = reader.number_u32()?;
+                        let _cold_next = reader.number_u64()?;
+                        let cold_scn = reader.number_u64()?;
+                        let _cold_start = reader.number_u64()?;
+                        let _cold_replay =
+                            if reader.flag()? { Some(reader.number_u64()?) } else { None };
+                        let _cold_extent = reader.number_u32()?;
+                        let warm = EnCursorRow {
+                            next_sync: u64::MAX,
+                            scn: warm_scn,
+                            nonce: [0; 16],
+                            start_frame: 0,
+                            scan_until: None,
+                            start_extent: 0,
+                        };
+                        let cold = EnCursorRow {
+                            next_sync: 0,
+                            scn: cold_scn,
+                            nonce: [0; 16],
+                            start_frame: 0,
+                            scan_until: None,
+                            start_extent: 0,
+                        };
+                        (total, used, status, warm, cold, 1, Vec::new())
+                    }
+                    Op::SnCkEnDiskFrameSync | Op::SnCkEnDiskPending => {
+                        let total = reader.number_f64()?;
+                        let used = reader.number_f64()?;
+                        let status = reader.number_u8()?;
+                        let warm = EnCursorRow::read(reader)?;
+                        let cold = EnCursorRow::read(reader)?;
+                        if op == Op::SnCkEnDiskPending {
+                            let next_update = reader.number_u64()?;
+                            let count = usize::try_from(reader.number_u64()?).map_err(|_| {
+                                Error::new("checkpointed EN correction count overflow")
+                            })?;
+                            if count > reader.remaining() / 2 {
+                                return Err(Error::new(
+                                    "checkpointed EN correction count exceeds row",
+                                ));
+                            }
+                            let mut updates = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                let update = EnUpdateRow::read(reader)?;
+                                if updates.last().is_some_and(|old: &EnUpdateRow| {
+                                    old.sequence >= update.sequence
+                                }) {
+                                    return Err(Error::new(
+                                        "checkpointed EN corrections are unordered",
+                                    ));
+                                }
+                                updates.push(update);
+                            }
+                            if next_update == 0
+                                || updates
+                                    .last()
+                                    .is_some_and(|update| update.sequence >= next_update)
+                            {
+                                return Err(Error::new(
+                                    "checkpointed EN correction sequence is invalid",
+                                ));
+                            }
+                            (total, used, status, warm, cold, next_update, updates)
+                        } else {
+                            (total, used, status, warm, cold, 1, Vec::new())
+                        }
+                    }
+                    _ => return Err(Error::new("invalid SN checkpoint EN disk row")),
+                };
             if cold.start_extent == u32::MAX {
                 return Err(Error::new(
                     "SN checkpoint cold-sync cursor uses the warm terminal marker",
@@ -274,7 +363,16 @@ impl codec::Wire for EnDiskRow {
             {
                 return Err(Error::new("invalid SN checkpoint EN disk space value"));
             }
-            Ok(Self { id, total_bytes, used_bytes, status, warm, cold })
+            Ok(Self {
+                id,
+                total_bytes,
+                used_bytes,
+                status,
+                warm,
+                cold,
+                next_update,
+                pending_updates,
+            })
         })
     }
 }
@@ -682,6 +780,28 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
                     scan_until: info.cold.scan_until,
                     start_extent: info.cold.start_extent.get(),
                 },
+                next_update: info.next_update,
+                pending_updates: info
+                    .pending_updates
+                    .iter()
+                    .map(|update| {
+                        let (kind, logical, compressed, records) = match update.kind {
+                            super::EnInstanceUpdateKind::Seal { logical, compressed, records } => {
+                                (1, logical.get(), compressed.get(), records.get())
+                            }
+                            super::EnInstanceUpdateKind::Corrupt => (2, 0, 0, 0),
+                        };
+                        EnUpdateRow {
+                            sequence: update.sequence,
+                            id: update.id.get(),
+                            created: update.created.number(),
+                            kind,
+                            logical,
+                            compressed,
+                            records,
+                        }
+                    })
+                    .collect(),
             })
             .collect();
         let retired_disks = en.disks.retired_ids().map(|id| u64::from(id.get())).collect();
@@ -1369,6 +1489,25 @@ fn read_en_states(
                     scan_until: disk.cold.scan_until,
                     start_extent: ExtentId::new(disk.cold.start_extent),
                 },
+                next_update: disk.next_update,
+                pending_updates: disk
+                    .pending_updates
+                    .into_iter()
+                    .map(|update| super::EnInstanceUpdate {
+                        sequence: update.sequence,
+                        id: ExtentId::new(update.id),
+                        created: TimeSec::new(update.created),
+                        kind: match update.kind {
+                            1 => super::EnInstanceUpdateKind::Seal {
+                                logical: ELoff::new(update.logical),
+                                compressed: ECoff::new(update.compressed),
+                                records: ERoff::new(update.records),
+                            },
+                            2 => super::EnInstanceUpdateKind::Corrupt,
+                            _ => unreachable!("checkpoint update kind validated"),
+                        },
+                    })
+                    .collect(),
             };
             if en.disks.insert(disk_id, info).is_some() {
                 return Err(Error::new("duplicate SN checkpoint EN disk state"));

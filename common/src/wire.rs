@@ -372,6 +372,7 @@ ops! {
     EnJAppend = 197, "en-journal-append";
     EnJDelete = 198, "en-journal-delete";
     EnJSeal = 199, "en-journal-seal";
+    EnJSync = 200, "en-journal-sync-correction";
     WriteDurable = 201, "write-durable";
     EnMasterKey = 202, "en-master-key";
     EnKeyResp = 203, "en-key-response";
@@ -407,6 +408,8 @@ ops! {
     EnInstanceSyncReply = 234, "en-instance-sync-reply";
     EnInstanceSyncExtent = 235, "en-instance-sync-extent";
     EnInstanceSyncDiskDone = 236, "en-instance-sync-disk-done";
+    EnInstanceSyncUpdate = 237, "en-instance-sync-update";
+    SnCkEnDiskPending = 238, "sn-checkpoint-en-disk-pending";
     SnCkEnDiskFrameSync = 230, "sn-checkpoint-en-disk-frame-sync";
 }
 
