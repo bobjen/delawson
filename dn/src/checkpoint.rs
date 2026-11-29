@@ -1103,6 +1103,7 @@ fn read_stream_extras(
                     soft: AtomicU32::new(soft),
                     hard: AtomicU32::new(hard),
                     max_retention: TimeIntSec32::new(retention),
+                    auxiliary: None,
                 },
             },
         );

@@ -955,6 +955,16 @@ fn write_extents(
                 .ok_or_else(|| Error::new("extent chunk exceeds the table"))?;
             let mut rows = Vec::new();
             for extent in table[first..end].iter().filter(|extent| extent.deletion.is_valid()) {
+                let extra = extras.get(&(extent.id, extent.created));
+                if extent.deletion.extra() != extra.is_some() {
+                    return Err(Error::new(
+                        "SN extent extra flag does not match its checkpoint data",
+                    ));
+                }
+                let overflow = extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+                let instances: Vec<_> = extent.instances(overflow)?.collect();
+                let instance_disks: Vec<_> = instances.iter().map(|(disk, _)| *disk).collect();
+                let instance_flags: Vec<_> = instances.iter().map(|(_, flags)| *flags).collect();
                 rows.push(ExtentRow {
                     id: u64::from(extent.id.get()),
                     flags: extent.deletion.bits(),
@@ -963,8 +973,8 @@ fn write_extents(
                     compressed: extent.compressed.number(),
                     records: extent.records.number(),
                     created: extent.created.number(),
-                    disks: disk_indices(&extent.disks, disks)?,
-                    instance_flags: extent.instance_flags.clone(),
+                    disks: disk_indices(&instance_disks, disks)?,
+                    instance_flags,
                     extra: ext_extra(extras, extent)?,
                 });
             }
@@ -1658,7 +1668,11 @@ fn restore_extent(
         disks,
         instance_flags: row.instance_flags,
     };
-    table.restore(id, Extent::from_data(extent))?;
+    let (restored_extent, overflow) = Extent::from_data_with_overflow(extent)?;
+    if !overflow.is_empty() && !flags.extra() {
+        return Err(Error::new("SN checkpoint overflow instances have no EXTRA record"));
+    }
+    table.restore(id, restored_extent)?;
     let extra = if let Some(extra) = row.extra {
         let soft =
             u32::try_from(extra.soft).map_err(|_| Error::new("checkpoint soft refs overflow"))?;
@@ -1676,6 +1690,7 @@ fn restore_extent(
                 soft: AtomicU32::new(soft),
                 hard: AtomicU32::new(hard),
                 max_retention: TimeIntSec32::new(max_retention),
+                auxiliary: (!overflow.is_empty()).then(|| Box::new(overflow)),
             },
         };
         Some(((id, created), value))
@@ -1765,6 +1780,7 @@ fn read_disk_extent_indexes(
     {
         let tree_pool = &state.disk_extent_indexes.pool;
         let extent_table = &state.extent_table;
+        let extent_extras = &state.extent_extras;
         raft::checkpoint::read_chunks(
             &*file,
             chunks,
@@ -1821,20 +1837,24 @@ fn read_disk_extent_indexes(
                                 Some(disk_name),
                                 Some(item.0),
                             )),
-                            Some(extent)
-                                if !extent.disks.iter().any(|sn_disk| {
-                                    disk_roster
-                                        .get(sn_disk.get() as usize)
-                                        .is_some_and(|name| *name == disk_name)
-                                }) =>
-                            {
-                                row_mismatches.push(DiskExtentMismatch::new(
-                                    DiskExtentMismatchKind::WrongDisk,
-                                    Some(disk_name),
-                                    Some(item.0),
-                                ));
+                            Some(extent) => {
+                                let overflow = extent_extras
+                                    .auxiliary(&(extent.id, extent.created))
+                                    .unwrap_or(&[]);
+                                let has_instance =
+                                    extent.instances(overflow)?.any(|(sn_disk, _)| {
+                                        disk_roster
+                                            .get(sn_disk.get() as usize)
+                                            .is_some_and(|name| *name == disk_name)
+                                    });
+                                if !has_instance {
+                                    row_mismatches.push(DiskExtentMismatch::new(
+                                        DiskExtentMismatchKind::WrongDisk,
+                                        Some(disk_name),
+                                        Some(item.0),
+                                    ));
+                                }
                             }
-                            Some(_) => {}
                         }
                         if !tree.insert_with_reservation(
                             tree_pool,
@@ -1925,6 +1945,7 @@ fn check_extent_chunks_against_disk_indexes(
             let chunks = chunks;
             let table = &state.extent_table;
             let indexes = &state.disk_extent_indexes;
+            let extras = &state.extent_extras;
             handles.push(scope.spawn(move || -> Result<Vec<DiskExtentMismatch>> {
                 let mut mismatches = Vec::new();
                 loop {
@@ -1938,7 +1959,9 @@ fn check_extent_chunks_against_disk_indexes(
                         if !extent.deletion.is_valid() {
                             continue;
                         }
-                        for &sn_disk in &extent.disks {
+                        let overflow =
+                            extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+                        for (sn_disk, _) in extent.instances(overflow)? {
                             let disk =
                                 *disk_roster.get(sn_disk.get() as usize).ok_or_else(|| {
                                     Error::new("SN extent disk index is outside its roster")
@@ -2007,10 +2030,11 @@ fn verify_or_repair_disk_extent_indexes(
 
     // Extent rows are the source of truth for this derived reverse index.
     // Complete both parallel scans before rebuilding it single-threadedly.
-    let SNState { extent_table, disk_extent_indexes, .. } = state;
+    let SNState { extent_table, disk_extent_indexes, extent_extras, .. } = state;
     disk_extent_indexes.clear();
     for extent in extent_table.iter().filter(|extent| extent.deletion.is_valid()) {
-        for &sn_disk in &extent.disks {
+        let overflow = extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+        for (sn_disk, _) in extent.instances(overflow)? {
             let disk = *disk_roster
                 .get(sn_disk.get() as usize)
                 .ok_or_else(|| Error::new("SN extent disk index is outside its roster"))?;

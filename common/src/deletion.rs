@@ -183,6 +183,9 @@ impl Flags {
     pub fn extra(self) -> bool {
         self.0 & Self::EXTRA != 0
     }
+    pub fn set_extra(&mut self) {
+        self.0 |= Self::EXTRA;
+    }
     pub fn soft_deleted(self) -> bool {
         self.0 & Self::SOFT_DELETED != 0
     }
@@ -349,11 +352,18 @@ pub struct ReferenceCounts {
     pub soft: AtomicU32,
     pub hard: AtomicU32,
     pub max_retention: TimeIntSec32,
+    /// Rare, owner-specific data kept in the same sparse EXTRA sidecar.
+    pub auxiliary: Option<Box<Vec<u8>>>,
 }
 
 impl Default for ReferenceCounts {
     fn default() -> Self {
-        Self { soft: AtomicU32::new(1), hard: AtomicU32::new(1), max_retention: TimeIntSec32::MIN }
+        Self {
+            soft: AtomicU32::new(1),
+            hard: AtomicU32::new(1),
+            max_retention: TimeIntSec32::MIN,
+            auxiliary: None,
+        }
     }
 }
 
@@ -410,10 +420,33 @@ impl<K: Eq + Hash> SharedExtras<K> {
             && self.get(key).is_some_and(|extra| {
                 extra.references.counts() == (1, 1)
                     && extra.references.max_retention == TimeIntSec32::MIN
+                    && extra.references.auxiliary.is_none()
             })
         {
             self.drop_extra(key, flags);
         }
+    }
+
+    /// Attach sparse owner-specific data to this record's EXTRA sidecar.
+    pub fn set_auxiliary(&mut self, key: K, flags: &mut Flags, payload: Vec<u8>) {
+        if payload.is_empty() {
+            self.clear_auxiliary(&key, flags);
+            return;
+        }
+        self.0.entry(key).or_default().references.auxiliary = Some(Box::new(payload));
+        flags.0 |= Flags::EXTRA;
+    }
+
+    /// Remove sparse owner-specific data and demote the sidecar if nothing else needs it.
+    pub fn clear_auxiliary(&mut self, key: &K, flags: &mut Flags) {
+        if let Some(extra) = self.0.get_mut(key) {
+            extra.references.auxiliary = None;
+        }
+        self.drop_if_unused(key, flags);
+    }
+
+    pub fn auxiliary(&self, key: &K) -> Option<&[u8]> {
+        self.get(key).and_then(|extra| extra.references.auxiliary.as_deref()).map(Vec::as_slice)
     }
 
     /// No map lookup for the ordinary, implicitly singly referenced record.
@@ -522,7 +555,9 @@ impl<K: Eq + Hash> SharedExtras<K> {
         }
         if hard_last {
             flags.0 |= Flags::DELETED;
-            self.drop_extra(key, flags);
+            if !self.get(key).is_some_and(|extra| extra.references.auxiliary.is_some()) {
+                self.drop_extra(key, flags);
+            }
         } else {
             self.drop_if_unused(key, flags);
         }
@@ -638,8 +673,8 @@ mod tests {
             extras.release_soft(7, &mut flags, TimeSec::new(10), TimeIntSec64::MIN, CAP).unwrap()
         );
         assert_eq!(extras.get(&7).unwrap().retain_until, TimeSec::new(9));
-        assert_eq!(std::mem::size_of::<ReferenceCounts>(), 12);
-        assert_eq!(std::mem::size_of::<Extra<ReferenceCounts>>(), 24);
+        assert_eq!(std::mem::size_of::<ReferenceCounts>(), 20);
+        assert_eq!(std::mem::size_of::<Extra<ReferenceCounts>>(), 32);
     }
 
     #[test]
