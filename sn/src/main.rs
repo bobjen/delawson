@@ -3256,7 +3256,15 @@ fn reconcile_cold_instance_sync(
             .iter()
             .find(|request| request.disk == disk)
             .ok_or_else(|| Error::new("cold-sync partial disk was not requested"))?;
-        if next <= request.cursor.start_extent {
+        // A page can use its entire budget on a preceding disk, then encounter
+        // the next disk with no room left to send its first instance. In that
+        // case the next disk's cursor stays put, but the earlier disk completed
+        // and the next message will have a fresh page budget.
+        let no_prior_progress = !command.disks.iter().any(|completed| *completed < disk);
+        let repeated_instance = command.extents.iter().any(|extent| extent.disk == disk);
+        if next < request.cursor.start_extent
+            || next == request.cursor.start_extent && (no_prior_progress || repeated_instance)
+        {
             return Err(Error::new("cold-sync partial cursor did not advance"));
         }
     }
@@ -7452,10 +7460,947 @@ mod tests {
         assert_eq!(size_of::<Extent>(), 56);
     }
 
+    #[test]
+    fn cold_instance_sync_discovers_an_en_instance() {
+        let (mut state, roster, id, mut modeled_en, now, scn, _) = sync_test_fixture(1);
+        let en = EnId::FIRST;
+        let append =
+            Filled { records: ERoff::new(2), logical: ELoff::new(8), compressed: ECoff::new(6) };
+        for disk in [DiskId::FIRST, DiskId::new(1)] {
+            assert_eq!(modeled_en.append(disk, id, MADE, append, true, now).unwrap(), append);
+        }
+        let EnInstanceSyncPlan::Sync(kind, requests) =
+            plan_en_instance_sync(state.ens.get(&en), now, 100)
+        else {
+            panic!("new EN disks should need cold sync");
+        };
+        assert!(matches!(kind, EnSyncKind::Cold));
+        assert!(requests.iter().all(|request| request.updates.is_empty()));
+
+        let response = modeled_en.receive_sync(kind, now, &requests, 100).unwrap();
+        apply_modeled_sync(&mut state, &roster, en, kind, now, scn, response).unwrap();
+
+        let extent = &state.extent_table[id.get() as usize];
+        assert_eq!(extent.disks, [SnDiskId::new(0), SnDiskId::new(1)]);
+        assert!(state.disk_extent_indexes.contains((en, DiskId::new(1)), id));
+        assert_eq!(
+            (extent.logical, extent.compressed, extent.records),
+            (append.logical, append.compressed, append.records)
+        );
+        assert!(extent.instance_flags.iter().all(|flags| flags & common::instance::STAGED != 0));
+    }
+
+    #[test]
+    fn warm_instance_sync_applies_and_acknowledges_sn_seal_correction() {
+        let (mut state, roster, id, mut modeled_en, cold_at, scn, name) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        let EnInstanceSyncPlan::Sync(cold_kind, cold_requests) =
+            plan_en_instance_sync(state.ens.get(&en), cold_at, 100)
+        else {
+            panic!("new EN disks should need cold sync");
+        };
+        assert!(matches!(cold_kind, EnSyncKind::Cold));
+        let cold_response =
+            modeled_en.receive_sync(cold_kind, cold_at, &cold_requests, 100).unwrap();
+        apply_modeled_sync(&mut state, &roster, en, cold_kind, cold_at, scn, cold_response)
+            .unwrap();
+
+        let warm_at = after_seconds(
+            cold_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        let appended =
+            Filled { records: ERoff::new(3), logical: ELoff::new(12), compressed: ECoff::new(8) };
+        for disk in [DiskId::FIRST, DiskId::new(1)] {
+            modeled_en.append(disk, id, name.created, appended, true, warm_at).unwrap();
+        }
+        let EnInstanceSyncPlan::Sync(append_kind, append_requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("new EN appends should make warm sync due");
+        };
+        assert!(matches!(append_kind, EnSyncKind::Warm));
+        let append_response =
+            modeled_en.receive_sync(append_kind, warm_at, &append_requests, 100).unwrap();
+        apply_modeled_sync(&mut state, &roster, en, append_kind, warm_at, scn, append_response)
+            .unwrap();
+        let extent = &state.extent_table[id.get() as usize];
+        assert_eq!(
+            (extent.logical, extent.compressed, extent.records),
+            (appended.logical, appended.compressed, appended.records)
+        );
+
+        let seal_at = after_seconds(
+            warm_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        let totals = modeled_en.force_seal_local(DiskId::FIRST, id, name.created, seal_at).unwrap();
+        assert_eq!(totals, appended);
+        let seal = sn_action(
+            Op::SnSeal,
+            &SealCmd { name, id, came_to: totals, per_stream: 10, next: None },
+        )
+        .unwrap();
+        let mut local_used = false;
+        apply_sn_slot(&mut state, 3, seal_at, &seal, &roster, None, &mut local_used).unwrap();
+
+        let secondary = state.ens.get(&en).unwrap().disks.get(DiskId::new(1)).unwrap();
+        assert_eq!(secondary.pending_updates.len(), 1);
+        let EnInstanceSyncPlan::Sync(warm_kind, warm_requests) =
+            plan_en_instance_sync(state.ens.get(&en), seal_at, 100)
+        else {
+            panic!("seal correction should make warm sync due");
+        };
+        assert!(matches!(warm_kind, EnSyncKind::Warm));
+        assert_eq!(warm_requests[1].updates.len(), 1);
+
+        let warm_response =
+            modeled_en.receive_sync(warm_kind, seal_at, &warm_requests, 100).unwrap();
+        assert!(warm_response.cold_sync_required.is_empty());
+        assert_eq!(warm_response.statuses[1].update_ack, warm_requests[1].updates[0].sequence);
+        apply_modeled_sync(&mut state, &roster, en, warm_kind, seal_at, scn, warm_response)
+            .unwrap();
+
+        let extent = &state.extent_table[id.get() as usize];
+        assert!(extent.sealed);
+        assert_eq!(
+            (extent.logical, extent.compressed, extent.records),
+            (totals.logical, totals.compressed, totals.records)
+        );
+        assert!(extent.instance_flags.iter().all(|flags| flags & common::instance::SEALED != 0));
+        assert!(
+            state
+                .ens
+                .get(&en)
+                .unwrap()
+                .disks
+                .get(DiskId::new(1))
+                .unwrap()
+                .pending_updates
+                .is_empty()
+        );
+        let secondary = modeled_en.disks.get(&DiskId::new(1)).unwrap();
+        assert!(secondary.extents[0].sync.sealed);
+        assert_eq!(secondary.extents[0].sync.logical, totals.logical);
+    }
+
+    #[test]
+    fn unchanged_sync_nonce_allows_warm_sync() {
+        let (mut state, roster, _, mut modeled_en, cold_at, scn, _) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        complete_modeled_cold_sync(&mut state, &roster, en, &mut modeled_en, cold_at, scn);
+
+        let warm_at = after_seconds(
+            cold_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        let EnInstanceSyncPlan::Sync(kind, requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("unchanged nonce should leave warm sync due");
+        };
+        assert!(matches!(kind, EnSyncKind::Warm));
+        for request in &requests {
+            assert_eq!(request.cursor.nonce, modeled_en.disks.get(&request.disk).unwrap().nonce);
+        }
+        let response = modeled_en.receive_sync(kind, warm_at, &requests, 100).unwrap();
+        assert!(response.cold_sync_required.is_empty());
+        assert_eq!(response.completed, vec![DiskId::FIRST, DiskId::new(1)]);
+        apply_modeled_sync(&mut state, &roster, en, kind, warm_at, scn, response).unwrap();
+        assert!(matches!(
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100),
+            EnInstanceSyncPlan::None
+        ));
+    }
+
+    #[test]
+    fn en_nonce_change_forces_cold_sync() {
+        let (mut state, roster, _, mut modeled_en, cold_at, scn, _) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        complete_modeled_cold_sync(&mut state, &roster, en, &mut modeled_en, cold_at, scn);
+
+        let changed_disk = DiskId::FIRST;
+        modeled_en.change_nonce(changed_disk, [0xa5; 16]);
+        let warm_at = after_seconds(
+            cold_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        let EnInstanceSyncPlan::Sync(warm_kind, warm_requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("EN nonce change should be detected by the due warm sync");
+        };
+        assert!(matches!(warm_kind, EnSyncKind::Warm));
+        assert_ne!(
+            warm_requests.iter().find(|request| request.disk == changed_disk).unwrap().cursor.nonce,
+            modeled_en.disks.get(&changed_disk).unwrap().nonce
+        );
+        let warm_response =
+            modeled_en.receive_sync(warm_kind, warm_at, &warm_requests, 100).unwrap();
+        assert_eq!(warm_response.cold_sync_required, vec![changed_disk]);
+        assert_eq!(warm_response.completed, vec![DiskId::new(1)]);
+        apply_modeled_sync(&mut state, &roster, en, warm_kind, warm_at, scn, warm_response)
+            .unwrap();
+
+        let EnInstanceSyncPlan::Sync(cold_kind, cold_requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("EN nonce mismatch should schedule an immediate cold sync");
+        };
+        assert!(matches!(cold_kind, EnSyncKind::Cold));
+        assert_eq!(cold_requests.len(), 1);
+        assert_eq!(cold_requests[0].disk, changed_disk);
+    }
+
+    #[test]
+    fn sn_nonce_change_forces_cold_sync() {
+        let (mut state, roster, _, mut modeled_en, cold_at, scn, _) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        complete_modeled_cold_sync(&mut state, &roster, en, &mut modeled_en, cold_at, scn);
+
+        let changed_disk = DiskId::FIRST;
+        let disk = state.ens.get_mut(&en).unwrap().disks.get_mut(changed_disk).unwrap();
+        disk.warm.nonce = [0x5a; 16];
+        let warm_at = after_seconds(
+            cold_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        let EnInstanceSyncPlan::Sync(warm_kind, warm_requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("SN nonce change should leave warm sync due");
+        };
+        assert!(matches!(warm_kind, EnSyncKind::Warm));
+        assert_ne!(
+            warm_requests.iter().find(|request| request.disk == changed_disk).unwrap().cursor.nonce,
+            modeled_en.disks.get(&changed_disk).unwrap().nonce
+        );
+        let warm_response =
+            modeled_en.receive_sync(warm_kind, warm_at, &warm_requests, 100).unwrap();
+        assert_eq!(warm_response.cold_sync_required, vec![changed_disk]);
+        assert_eq!(warm_response.completed, vec![DiskId::new(1)]);
+        apply_modeled_sync(&mut state, &roster, en, warm_kind, warm_at, scn, warm_response)
+            .unwrap();
+
+        let EnInstanceSyncPlan::Sync(cold_kind, cold_requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("SN nonce mismatch should schedule an immediate cold sync");
+        };
+        assert!(matches!(cold_kind, EnSyncKind::Cold));
+        assert_eq!(cold_requests.len(), 1);
+        assert_eq!(cold_requests[0].disk, changed_disk);
+    }
+
+    #[test]
+    fn cold_instance_sync_continues_across_pages() {
+        const PAGE_SIZE: usize = 2;
+        let (mut state, roster, _, mut modeled_en, cold_at, scn, _) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        let ids = [ExtentId::FIRST, ExtentId::new(1), ExtentId::new(2)];
+        add_sync_test_extent(
+            &mut state,
+            &roster,
+            &mut modeled_en,
+            ExtentId::new(1),
+            &[DiskId::FIRST, DiskId::new(1)],
+        );
+        add_sync_test_extent(
+            &mut state,
+            &roster,
+            &mut modeled_en,
+            ExtentId::new(2),
+            &[DiskId::new(1)],
+        );
+
+        let mut pages = 0;
+        loop {
+            let EnInstanceSyncPlan::Sync(kind, requests) =
+                plan_en_instance_sync(state.ens.get(&en), cold_at, PAGE_SIZE)
+            else {
+                panic!("cold sync should remain due until all pages are applied");
+            };
+            assert!(matches!(kind, EnSyncKind::Cold));
+            let response = modeled_en.receive_sync(kind, cold_at, &requests, PAGE_SIZE).unwrap();
+            assert!(response.extents.len() <= PAGE_SIZE);
+            if pages == 0 {
+                assert_eq!(response.completed.as_slice(), &[DiskId::FIRST]);
+                assert_eq!(response.partial.map(|partial| partial.0), Some(DiskId::new(1)));
+                assert!(!response.extents.iter().any(|extent| extent.disk == DiskId::new(1)));
+            }
+            let partial = response.partial.is_some();
+            apply_modeled_sync(&mut state, &roster, en, kind, cold_at, scn, response).unwrap();
+            pages += 1;
+            if !partial {
+                break;
+            }
+            assert_eq!(state.ens.get(&en).unwrap().next_cold_sync, Some(cold_at));
+        }
+
+        assert_eq!(pages, 3, "cold inventory should require three small pages");
+        assert_eq!(
+            state.ens.get(&en).unwrap().next_cold_sync,
+            Some(after_seconds(cold_at, testing::sn_config().en_cold_sync_interval_sec))
+        );
+        for id in ids.into_iter().take(2) {
+            assert!(state.disk_extent_indexes.contains((en, DiskId::FIRST), id));
+            assert!(state.disk_extent_indexes.contains((en, DiskId::new(1)), id));
+        }
+        assert!(!state.disk_extent_indexes.contains((en, DiskId::FIRST), ids[2]));
+        assert!(state.disk_extent_indexes.contains((en, DiskId::new(1)), ids[2]));
+    }
+
+    #[test]
+    fn warm_instance_sync_continues_across_pages() {
+        const PAGE_SIZE: usize = 2;
+        let (mut state, roster, _, mut modeled_en, cold_at, scn, _) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        let ids = [ExtentId::FIRST, ExtentId::new(1), ExtentId::new(2)];
+        add_sync_test_extent(
+            &mut state,
+            &roster,
+            &mut modeled_en,
+            ExtentId::new(1),
+            &[DiskId::FIRST, DiskId::new(1)],
+        );
+        add_sync_test_extent(
+            &mut state,
+            &roster,
+            &mut modeled_en,
+            ExtentId::new(2),
+            &[DiskId::new(1)],
+        );
+        complete_modeled_cold_sync(&mut state, &roster, en, &mut modeled_en, cold_at, scn);
+
+        let warm_at = after_seconds(
+            cold_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        assert!(state.ens.get(&en).unwrap().next_warm_sync.unwrap().past(warm_at));
+        let mut expected = HashMap::new();
+        for (index, id) in ids.into_iter().enumerate() {
+            let addition = Filled {
+                records: ERoff::new(1),
+                logical: ELoff::new(10 + index as u32),
+                compressed: ECoff::new(7 + index as u32),
+            };
+            expected.insert(id, addition);
+            let disks: &[DiskId] = if id == ExtentId::new(2) {
+                &[DiskId::new(1)]
+            } else {
+                &[DiskId::FIRST, DiskId::new(1)]
+            };
+            for &disk in disks {
+                modeled_en.append(disk, id, MADE, addition, true, warm_at).unwrap();
+            }
+        }
+
+        let mut pages = 0;
+        loop {
+            let EnInstanceSyncPlan::Sync(kind, requests) =
+                plan_en_instance_sync(state.ens.get(&en), warm_at, PAGE_SIZE)
+            else {
+                panic!("warm sync should remain due until all pages are applied");
+            };
+            assert!(matches!(kind, EnSyncKind::Warm));
+            let response = modeled_en.receive_sync(kind, warm_at, &requests, PAGE_SIZE).unwrap();
+            assert!(response.extents.len() <= PAGE_SIZE);
+            if pages == 0 {
+                assert_eq!(response.completed.as_slice(), &[DiskId::FIRST]);
+                assert_eq!(response.partial.map(|partial| partial.0), Some(DiskId::new(1)));
+                assert!(!response.extents.iter().any(|extent| extent.disk == DiskId::new(1)));
+            }
+            let partial = response.partial.is_some();
+            apply_modeled_sync(&mut state, &roster, en, kind, warm_at, scn, response).unwrap();
+            pages += 1;
+            if !partial {
+                break;
+            }
+            assert!(state.ens.get(&en).unwrap().next_warm_sync.unwrap().past(warm_at));
+        }
+
+        assert_eq!(pages, 3, "warm changes should require three small pages");
+        assert_eq!(
+            state.ens.get(&en).unwrap().next_warm_sync,
+            Some(after_seconds(warm_at, testing::sn_config().en_warm_sync_interval_sec))
+        );
+        for (id, expected) in expected {
+            let extent = &state.extent_table[id.get() as usize];
+            assert_eq!(
+                (extent.logical, extent.compressed, extent.records),
+                (expected.logical, expected.compressed, expected.records)
+            );
+        }
+    }
+
+    #[test]
+    fn modeled_en_tracks_marks_and_needs_seal_for_failure_mode_tests() {
+        let (_, _, id, mut modeled_en, now, _, name) = sync_test_fixture(2);
+        let disk = DiskId::new(1);
+        let append =
+            Filled { records: ERoff::new(4), logical: ELoff::new(16), compressed: ECoff::new(9) };
+        modeled_en.append(disk, id, name.created, append, false, now).unwrap();
+        assert_eq!(
+            modeled_en.local_marks(disk, id, name.created).unwrap(),
+            (append, Filled::default())
+        );
+
+        modeled_en
+            .set_instance_flags(
+                disk,
+                id,
+                name.created,
+                common::instance::STAGED | common::instance::NEEDS_SEAL,
+                after_seconds(now, 1),
+            )
+            .unwrap();
+        assert!(
+            modeled_en
+                .append(disk, id, name.created, came(1, 1), false, after_seconds(now, 2))
+                .is_err()
+        );
+
+        let force_sealed =
+            modeled_en.force_seal_local(disk, id, name.created, after_seconds(now, 3)).unwrap();
+        assert_eq!(force_sealed, append);
+        let extent = &modeled_en.disks.get(&disk).unwrap().extents[0].sync;
+        assert!(extent.sealed);
+        assert_eq!(extent.instance_flags & common::instance::NEEDS_SEAL, 0);
+        assert_ne!(extent.instance_flags & common::instance::SEALED, 0);
+
+        let deleted_id = ExtentId::new(2);
+        modeled_en.create_extent(disk, deleted_id, name.created, after_seconds(now, 4)).unwrap();
+        modeled_en
+            .set_deletion(
+                disk,
+                deleted_id,
+                name.created,
+                Flags::from_bits(0x0a).unwrap(),
+                after_seconds(now, 5),
+            )
+            .unwrap();
+        assert!(
+            modeled_en
+                .append(disk, deleted_id, name.created, came(1, 1), false, after_seconds(now, 6))
+                .is_err()
+        );
+    }
+
     use super::*;
     use common::ids::RangeId;
     use common::offset::{ECoff, ELoff};
     use common::testing;
+
+    struct ModeledEnDisk {
+        nonce: [u8; 16],
+        cold_sync_required: bool,
+        highwater: u64,
+        last_update: u64,
+        extents: Vec<ModeledExtent>,
+    }
+
+    struct ModeledExtent {
+        sync: EnSyncExtent,
+        durable: Filled,
+    }
+
+    struct ModeledEn {
+        disks: HashMap<DiskId, ModeledEnDisk>,
+    }
+
+    impl ModeledEn {
+        fn new(disks: &[DiskId]) -> Self {
+            Self {
+                disks: disks
+                    .iter()
+                    .copied()
+                    .map(|disk| {
+                        (
+                            disk,
+                            ModeledEnDisk {
+                                nonce: [disk.get() as u8 + 1; 16],
+                                cold_sync_required: false,
+                                highwater: 0,
+                                last_update: 0,
+                                extents: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        }
+
+        fn change_nonce(&mut self, disk: DiskId, nonce: [u8; 16]) {
+            let held = self.disks.get_mut(&disk).expect("modeled EN disk");
+            held.nonce = nonce;
+            held.cold_sync_required = true;
+        }
+
+        fn create_extent(
+            &mut self,
+            disk: DiskId,
+            id: ExtentId,
+            created: TimeSec,
+            updated: TimeSec,
+        ) -> Result<()> {
+            let held = self.disks.get_mut(&disk).expect("modeled EN disk");
+            if id.is_none() {
+                return Err(Error::new("modeled EN cannot create ExtentId::NONE"));
+            }
+            if let Some(existing) = held.extents.iter().find(|row| row.sync.id == id) {
+                return if existing.sync.created == created {
+                    Ok(())
+                } else {
+                    Err(Error::new("modeled EN extent ID was reused while live"))
+                };
+            }
+            held.highwater += 1;
+            held.extents.push(ModeledExtent {
+                sync: EnSyncExtent {
+                    disk,
+                    frame: held.highwater,
+                    updated,
+                    id,
+                    created,
+                    deletion: Flags::live(),
+                    sealed: false,
+                    logical: ELoff::ZERO,
+                    compressed: ECoff::ZERO,
+                    records: ERoff::ZERO,
+                    instance_flags: common::instance::STAGED,
+                },
+                durable: Filled::default(),
+            });
+            held.extents.sort_by_key(|row| (row.sync.frame, row.sync.id));
+            Ok(())
+        }
+
+        fn append(
+            &mut self,
+            disk: DiskId,
+            id: ExtentId,
+            created: TimeSec,
+            addition: Filled,
+            locally_durable: bool,
+            updated: TimeSec,
+        ) -> Result<Filled> {
+            let held = self.disks.get_mut(&disk).expect("modeled EN disk");
+            let at = held
+                .extents
+                .iter()
+                .position(|row| row.sync.id == id && row.sync.created == created)
+                .ok_or_else(|| Error::new("modeled EN append names no extent"))?;
+            let current = &held.extents[at];
+            if current.sync.sealed
+                || !current.sync.deletion.readable(false)
+                || current.sync.instance_flags
+                    & (common::instance::CORRUPT
+                        | common::instance::INCOMPLETE
+                        | common::instance::NEEDS_SEAL)
+                    != 0
+            {
+                return Err(Error::new("modeled EN extent is not appendable"));
+            }
+            let totals = Filled {
+                records: current.sync.records.plus(addition.records)?,
+                logical: current.sync.logical.plus(addition.logical)?,
+                compressed: current.sync.compressed.plus(addition.compressed)?,
+            };
+            held.highwater += 1;
+            let frame = held.highwater;
+            let extent = &mut held.extents[at];
+            extent.sync.frame = frame;
+            extent.sync.updated = updated;
+            extent.sync.logical = totals.logical;
+            extent.sync.compressed = totals.compressed;
+            extent.sync.records = totals.records;
+            if locally_durable {
+                extent.durable = totals;
+            }
+            Ok(totals)
+        }
+
+        fn local_marks(
+            &self,
+            disk: DiskId,
+            id: ExtentId,
+            created: TimeSec,
+        ) -> Result<(Filled, Filled)> {
+            let held = self.disks.get(&disk).expect("modeled EN disk");
+            let extent = held
+                .extents
+                .iter()
+                .find(|row| row.sync.id == id && row.sync.created == created)
+                .ok_or_else(|| Error::new("modeled EN mark request names no extent"))?;
+            let written = Filled {
+                records: extent.sync.records,
+                logical: extent.sync.logical,
+                compressed: extent.sync.compressed,
+            };
+            Ok((written, extent.durable))
+        }
+
+        fn set_instance_flags(
+            &mut self,
+            disk: DiskId,
+            id: ExtentId,
+            created: TimeSec,
+            flags: u8,
+            updated: TimeSec,
+        ) -> Result<()> {
+            if flags & !common::instance::ALL != 0 {
+                return Err(Error::new("modeled EN instance has unknown flags"));
+            }
+            let held = self.disks.get_mut(&disk).expect("modeled EN disk");
+            let at = held
+                .extents
+                .iter()
+                .position(|row| row.sync.id == id && row.sync.created == created)
+                .ok_or_else(|| Error::new("modeled EN flag update names no extent"))?;
+            held.highwater += 1;
+            let frame = held.highwater;
+            let extent = &mut held.extents[at].sync;
+            extent.instance_flags = flags;
+            extent.sealed = flags & common::instance::SEALED != 0;
+            extent.frame = frame;
+            extent.updated = updated;
+            Ok(())
+        }
+
+        fn set_deletion(
+            &mut self,
+            disk: DiskId,
+            id: ExtentId,
+            created: TimeSec,
+            deletion: Flags,
+            updated: TimeSec,
+        ) -> Result<()> {
+            if !deletion.is_valid() {
+                return Err(Error::new("modeled EN deletion flags are invalid"));
+            }
+            let held = self.disks.get_mut(&disk).expect("modeled EN disk");
+            let at = held
+                .extents
+                .iter()
+                .position(|row| row.sync.id == id && row.sync.created == created)
+                .ok_or_else(|| Error::new("modeled EN deletion names no extent"))?;
+            held.highwater += 1;
+            let frame = held.highwater;
+            let extent = &mut held.extents[at].sync;
+            extent.deletion = deletion;
+            extent.frame = frame;
+            extent.updated = updated;
+            Ok(())
+        }
+
+        /// Simulate the EN-local part of normal or failure-mode sealing. Callers
+        /// can inspect written and durable marks before choosing the SN seal point.
+        fn force_seal_local(
+            &mut self,
+            disk: DiskId,
+            id: ExtentId,
+            created: TimeSec,
+            updated: TimeSec,
+        ) -> Result<Filled> {
+            let (written, _) = self.local_marks(disk, id, created)?;
+            let held = self.disks.get_mut(&disk).expect("modeled EN disk");
+            let at = held
+                .extents
+                .iter()
+                .position(|row| row.sync.id == id && row.sync.created == created)
+                .expect("EN extent was found for its marks");
+            held.highwater += 1;
+            let frame = held.highwater;
+            let extent = &mut held.extents[at].sync;
+            extent.sealed = true;
+            extent.instance_flags &= !common::instance::NEEDS_SEAL;
+            extent.instance_flags |= common::instance::SEALED;
+            extent.frame = frame;
+            extent.updated = updated;
+            Ok(written)
+        }
+
+        /// In-memory EN action model: consume SN's per-disk cursors and corrections,
+        /// apply them to EN-owned instance state, then derive the sync result from it.
+        fn receive_sync(
+            &mut self,
+            kind: EnSyncKind,
+            sync_time: TimeSec,
+            requests: &[EnInstanceSyncDisk],
+            maximum: usize,
+        ) -> Result<EnInstanceSyncResult> {
+            let mut result = EnInstanceSyncResult {
+                completed: Vec::new(),
+                cold_sync_required: Vec::new(),
+                partial: None,
+                requested: requests.to_vec(),
+                statuses: Vec::new(),
+                extents: Vec::new(),
+            };
+            let maximum = maximum.clamp(1, 10_000);
+            let mut emitted = 0;
+
+            for request in requests {
+                let held = self
+                    .disks
+                    .get_mut(&request.disk)
+                    .ok_or_else(|| Error::new("sync request names an unknown modeled EN disk"))?;
+                if kind == EnSyncKind::Warm
+                    && (request.cursor.nonce != held.nonce || held.cold_sync_required)
+                {
+                    result.cold_sync_required.push(request.disk);
+                    result.statuses.push(EnSyncDiskStatus {
+                        disk: request.disk,
+                        nonce: held.nonce,
+                        highwater: held.highwater,
+                        update_ack: 0,
+                    });
+                    continue;
+                }
+
+                let mut update_ack = 0;
+                if kind == EnSyncKind::Warm {
+                    for update in &request.updates {
+                        if update.sequence <= held.last_update {
+                            update_ack = update.sequence;
+                            continue;
+                        }
+                        let at = held
+                            .extents
+                            .iter()
+                            .position(|row| {
+                                row.sync.id == update.id && row.sync.created == update.created
+                            })
+                            .ok_or_else(|| {
+                                Error::new("SN correction names no modeled EN instance")
+                            })?;
+                        held.highwater += 1;
+                        let frame = held.highwater;
+                        let extent = &mut held.extents[at].sync;
+                        match update.kind {
+                            EnInstanceUpdateKind::Seal { logical, compressed, records } => {
+                                extent.sealed = true;
+                                extent.logical = logical;
+                                extent.compressed = compressed;
+                                extent.records = records;
+                                extent.instance_flags |= common::instance::SEALED;
+                            }
+                            EnInstanceUpdateKind::Corrupt => {
+                                extent.instance_flags |= common::instance::CORRUPT;
+                            }
+                        }
+                        extent.frame = frame;
+                        extent.updated = sync_time;
+                        held.last_update = update.sequence;
+                        update_ack = update.sequence;
+                    }
+                } else if !request.updates.is_empty() {
+                    return Err(Error::new("cold sync request unexpectedly has corrections"));
+                }
+
+                let target_frame = request.cursor.scan_until.unwrap_or(held.highwater);
+                let mut extents: Vec<_> = held
+                    .extents
+                    .iter()
+                    .map(|extent| extent.sync)
+                    .filter(|extent| match kind {
+                        EnSyncKind::Cold => extent.id >= request.cursor.start_extent,
+                        EnSyncKind::Warm => {
+                            !request.cursor.start_extent.is_none()
+                                && (extent.frame, extent.id)
+                                    >= (request.cursor.start_frame, request.cursor.start_extent)
+                                && extent.frame <= target_frame
+                        }
+                        EnSyncKind::Disks => false,
+                    })
+                    .collect();
+                match kind {
+                    EnSyncKind::Cold => extents.sort_by_key(|extent| extent.id),
+                    EnSyncKind::Warm => extents.sort_by_key(|extent| (extent.frame, extent.id)),
+                    EnSyncKind::Disks => {
+                        return Err(Error::new("disk sync is not an instance sync"));
+                    }
+                }
+                let remaining = maximum.saturating_sub(emitted);
+                let complete = extents.len() <= remaining;
+                let served = extents.len().min(remaining);
+                result.extents.extend(extents.iter().take(served).copied());
+                emitted += served;
+                result.statuses.push(EnSyncDiskStatus {
+                    disk: request.disk,
+                    nonce: held.nonce,
+                    highwater: if kind == EnSyncKind::Warm { target_frame } else { held.highwater },
+                    update_ack,
+                });
+                if complete {
+                    result.completed.push(request.disk);
+                } else {
+                    let next = extents[served];
+                    result.partial = Some(match kind {
+                        EnSyncKind::Cold => (request.disk, 0, held.highwater, next.id),
+                        EnSyncKind::Warm => (request.disk, next.frame, target_frame, next.id),
+                        EnSyncKind::Disks => {
+                            return Err(Error::new("disk sync is not an instance sync"));
+                        }
+                    });
+                }
+                if kind == EnSyncKind::Cold && complete {
+                    held.cold_sync_required = false;
+                }
+                if !complete {
+                    break;
+                }
+            }
+            Ok(result)
+        }
+    }
+
+    fn sync_test_fixture(
+        known_disks: usize,
+    ) -> (SNState, Vec<(EnId, DiskId)>, ExtentId, ModeledEn, TimeSec, Scn, StreamName) {
+        let en = EnId::FIRST;
+        let disks = [DiskId::FIRST, DiskId::new(1)];
+        let roster = vec![(en, disks[0]), (en, disks[1])];
+        let sync_time = TimeSec::new(1_000_000);
+        let sync_scn = Scn::new(11);
+        let mut state = SNState::new(16).unwrap();
+        apply_en_disk_sync(
+            &mut state,
+            EnDiskSyncCmd {
+                en,
+                sync_time,
+                sync_scn,
+                disks: disks
+                    .iter()
+                    .copied()
+                    .map(|disk| EnDiskSyncRow {
+                        disk,
+                        total_bytes: 1024.0,
+                        used_bytes: 0.0,
+                        status: EnDiskStatus::Ready,
+                    })
+                    .collect(),
+            },
+            &roster,
+        )
+        .unwrap();
+
+        let name = named(17, 23);
+        put_stream(&mut state.stream_map, name, empty_stream());
+        state.streams = 1;
+        let known_sn_disks: Vec<_> = (0..known_disks).map(|at| SnDiskId::new(at as u32)).collect();
+        let extent = ExtentData {
+            deletion: Flags::live(),
+            sealed: false,
+            logical: ELoff::ZERO,
+            compressed: ECoff::ZERO,
+            id: ExtentId::FIRST,
+            records: ERoff::ZERO,
+            created: name.created,
+            disks: known_sn_disks,
+            instance_flags: vec![common::instance::STAGED; known_disks],
+        };
+        let open = sn_action(
+            Op::SnOpen,
+            &OpenCmd { name, extent: ExtentRef::from_data(extent, &roster).unwrap() },
+        )
+        .unwrap();
+        apply_sn_action_with_disks(&mut state, 1, &open, &roster).unwrap();
+
+        let id = ExtentId::FIRST;
+        let mut modeled_en = ModeledEn::new(&disks);
+        for disk in disks {
+            modeled_en.create_extent(disk, id, name.created, name.created).unwrap();
+        }
+        (state, roster, id, modeled_en, sync_time, sync_scn, name)
+    }
+
+    fn add_sync_test_extent(
+        state: &mut SNState,
+        roster: &[(EnId, DiskId)],
+        modeled_en: &mut ModeledEn,
+        id: ExtentId,
+        instance_disks: &[DiskId],
+    ) {
+        let name = named(1000 + id.get() as u64, 100 + id.get());
+        put_stream(&mut state.stream_map, name, empty_stream());
+        state.streams += 1;
+        let disks: Vec<_> = instance_disks
+            .iter()
+            .map(|disk| {
+                let at = roster.iter().position(|row| row.1 == *disk).expect("test EN disk");
+                SnDiskId::new(at as u32)
+            })
+            .collect();
+        let extent = ExtentData {
+            deletion: Flags::live(),
+            sealed: false,
+            logical: ELoff::ZERO,
+            compressed: ECoff::ZERO,
+            id,
+            records: ERoff::ZERO,
+            created: name.created,
+            disks: disks.clone(),
+            instance_flags: vec![common::instance::STAGED; disks.len()],
+        };
+        let action = sn_action(
+            Op::SnOpen,
+            &OpenCmd { name, extent: ExtentRef::from_data(extent, roster).unwrap() },
+        )
+        .unwrap();
+        apply_sn_action_with_disks(state, 2, &action, roster).unwrap();
+        for &disk in instance_disks {
+            modeled_en.create_extent(disk, id, name.created, name.created).unwrap();
+        }
+    }
+
+    fn apply_modeled_sync(
+        state: &mut SNState,
+        roster: &[(EnId, DiskId)],
+        en: EnId,
+        kind: EnSyncKind,
+        sync_time: TimeSec,
+        sync_scn: Scn,
+        result: EnInstanceSyncResult,
+    ) -> Result<()> {
+        let config = testing::sn_config();
+        let command = EnInstanceSyncCmd {
+            en,
+            kind,
+            sync_time,
+            sync_scn,
+            next_warm_sync: Some(after_seconds(sync_time, config.en_warm_sync_interval_sec)),
+            next_cold_sync: (kind == EnSyncKind::Cold)
+                .then(|| after_seconds(sync_time, config.en_cold_sync_interval_sec)),
+            disks: result.completed,
+            cold_sync_required: result.cold_sync_required,
+            requested: result.requested,
+            statuses: result.statuses,
+            partial: result.partial,
+            extents: result.extents,
+        };
+        let action = sn_action(Op::SnEnInstanceSync, &command)?;
+        apply_sn_action_with_disks(state, 2, &action, roster)
+    }
+
+    fn complete_modeled_cold_sync(
+        state: &mut SNState,
+        roster: &[(EnId, DiskId)],
+        en: EnId,
+        modeled_en: &mut ModeledEn,
+        sync_time: TimeSec,
+        sync_scn: Scn,
+    ) {
+        let EnInstanceSyncPlan::Sync(kind, requests) =
+            plan_en_instance_sync(state.ens.get(&en), sync_time, 100)
+        else {
+            panic!("new EN disks should need cold sync");
+        };
+        assert!(matches!(kind, EnSyncKind::Cold));
+        let response = modeled_en.receive_sync(kind, sync_time, &requests, 100).unwrap();
+        assert!(response.cold_sync_required.is_empty());
+        apply_modeled_sync(state, roster, en, kind, sync_time, sync_scn, response).unwrap();
+    }
 
     /// Extents enough that a stream does not seal in the tests that are not about
     /// a stream sealing.
