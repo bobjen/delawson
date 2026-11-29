@@ -1958,7 +1958,8 @@ fn read_en_instance_sync_response(
         return Err(Error::new("invalid EN instance sync response kind"));
     }
     if response.status != Status::Ok {
-        return Err(Error::new(format!("EN returned {}", response.status)));
+        let detail = response.message().map(|message| format!(": {message}")).unwrap_or_default();
+        return Err(Error::new(format!("EN returned {}{}", response.status, detail)));
     }
     let mut result = EnInstanceSyncResult {
         completed: Vec::new(),
@@ -7303,13 +7304,23 @@ impl Host for SN {
             None
         };
         let disks = match action.op {
-            Op::SnEnDiskSync => {
-                let command: EnDiskSyncCmd = raft::codec::decode(&action.fields)?;
+            Op::SnEnDiskSync | Op::SnEnInstanceSync => {
+                let en = match action.op {
+                    Op::SnEnDiskSync => {
+                        let command: EnDiskSyncCmd = raft::codec::decode(&action.fields)?;
+                        command.en
+                    }
+                    Op::SnEnInstanceSync => {
+                        let command: EnInstanceSyncCmd = raft::codec::decode(&action.fields)?;
+                        command.en
+                    }
+                    _ => unreachable!(),
+                };
                 self.disks
                     .lock()
                     .map_err(|_| Error::new("SN disk lock poisoned"))?
                     .iter()
-                    .filter(|(en, _)| *en == command.en)
+                    .filter(|(disk_en, _)| *disk_en == en)
                     .copied()
                     .collect()
             }

@@ -1294,7 +1294,14 @@ fn start_writer(
     let sync_progress = Arc::clone(&progress);
     let sync_checkpoint_signal = checkpoint_signal.clone();
     std::thread::Builder::new().name("en-journal-sync".into()).spawn(move || {
-        sync_loop(done_rx, stage_sync, journal_sync, sync_progress, sync_checkpoint_signal);
+        sync_loop(
+            done_rx,
+            stage_sync,
+            journal_sync,
+            next_frame,
+            sync_progress,
+            sync_checkpoint_signal,
+        );
     })?;
     std::thread::Builder::new().name("en-journal-write".into()).spawn(move || {
         write_loop(rx, done_tx, stage, journal, key_lookup, en, disk, next_frame, progress);
@@ -1680,10 +1687,10 @@ fn sync_loop(
     rx: Receiver<BatchDone>,
     stage: Arc<RwLock<StageTable>>,
     journal: Arc<RwLock<BTreeMap<u32, Arc<File>>>>,
+    mut next: u64,
     progress: Arc<SyncProgress>,
     checkpoint_signal: Sender<()>,
 ) {
-    let mut next = 0u64;
     let mut ready = BTreeMap::new();
     let mut failed: Option<String> = None;
     while let Ok(batch) = rx.recv() {

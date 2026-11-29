@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Opt-in end-to-end test for EN warm instance sync.
+
+This is intentionally not part of `cargo test` or any regular test runner. It
+starts a disposable one-KS, one-DN, one-SN, one-EN, one-FE cluster and exercises
+the first cold inventory followed by a warm update after an append.
+"""
+import argparse
+import random
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(args, *, cwd=None, timeout=90):
+    result = subprocess.run(
+        [str(arg) for arg in args], cwd=cwd, capture_output=True, text=True, timeout=timeout
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(map(str, args))}\n"
+            f"{result.stdout}{result.stderr}"
+        )
+    return result.stdout + result.stderr
+
+
+def free_port_range(count):
+    for _ in range(1000):
+        base = random.randrange(20000, 50000 - count)
+        listeners = []
+        try:
+            for port in range(base, base + count):
+                listener = socket.socket()
+                listeners.append(listener)
+                listener.bind(("127.0.0.1", port))
+            return base
+        except OSError:
+            pass
+        finally:
+            for listener in listeners:
+                listener.close()
+    raise RuntimeError("could not find an available local port range")
+
+
+def one_service(text, kind):
+    pattern = re.compile(
+        rf'(?ms)(\[\[service\]\]\s*\nkind = "{re.escape(kind)}"\s*\n)'
+        r"(.*?)(?=\n\[\[service\]\]|\Z)"
+    )
+    match = pattern.search(text)
+    if match is None:
+        raise RuntimeError(f"cluster config has no {kind} service")
+    body, replaced = re.subn(r"(?m)^count = \d+$", "count = 1", match.group(2), count=1)
+    if replaced != 1:
+        raise RuntimeError(f"{kind} service does not have a count")
+    return text[:match.start(2)] + body + text[match.end(2):]
+
+
+def set_number(text, key, value):
+    updated, replaced = re.subn(rf"(?m)^{re.escape(key)} = \d+$", f"{key} = {value}", text, count=1)
+    if replaced != 1:
+        raise RuntimeError(f"config is missing {key}")
+    return updated
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--keep", action="store_true", help="keep the temporary cluster and logs")
+    args = parser.parse_args()
+
+    work = Path(tempfile.mkdtemp(prefix="delawson-warm-sync-"))
+    config = work / "config"
+    run_dir = work / "run"
+    shutil.copytree(ROOT / "config", config)
+    started = False
+    succeeded = False
+    try:
+        base = free_port_range(16)
+        cluster = config / "cluster.toml"
+        text = cluster.read_text()
+        text = text.replace('127.0.0.1:9601', f'127.0.0.1:{base}', 1)
+        text = text.replace("port_base = 9602", f"port_base = {base + 1}", 1)
+        text = set_number(text, "request_ms", 30000)
+        for kind in ("ks", "dn", "sn", "en", "fe"):
+            text = one_service(text, kind)
+        cluster.write_text(text)
+
+        # The new disk's first instance sync is cold. Its next sync is warm after
+        # five seconds; cold sync is not due again for a week.
+        sn = config / "sn.toml"
+        sn_text = sn.read_text()
+        sn_text = set_number(sn_text, "sync_loop_interval_sec", 1)
+        sn_text = set_number(sn_text, "en_disk_sync_interval_sec", 3600)
+        sn_text = set_number(sn_text, "en_warm_sync_interval_sec", 5)
+        sn_text = set_number(sn_text, "en_cold_sync_interval_sec", 604800)
+        sn.write_text(sn_text)
+
+        # Start with one usable KS key so EN can accept the first append.
+        ks = config / "ks.toml"
+        ks_text = set_number(ks.read_text(), "master_key_delay_secs", 0)
+        ks.write_text(ks_text)
+
+        # EN reads its service config relative to its working directory. Run the
+        # launcher from this temporary config root so the copied five-disk
+        # inventory is the one the process actually loads.
+        started = True
+        run([ROOT / "scripts/start-laws", "--release", "--run-dir", run_dir,
+             "--config", config], cwd=work, timeout=600)
+        binary = ROOT / "target/release"
+        laws = [binary / "laws", "--config", run_dir / "cluster-effective.toml"]
+
+        def en_log():
+            return run([
+                binary / "laws", "log-lines", "--path", run_dir / "EN0" / "logs",
+                "--log-name", "en0", "--limit", "1000",
+            ])
+
+        def sn_log():
+            return run([
+                binary / "laws", "log-lines", "--path", run_dir / "SN0" / "logs",
+                "--log-name", "sn0", "--limit", "1000",
+            ])
+
+        def sync_answers(log):
+            return len(re.findall(r"answered,op en-sync-extents,", log))
+
+        def wait_until(check, description, timeout=30):
+            deadline = time.monotonic() + timeout
+            last = None
+            while time.monotonic() < deadline:
+                last = check()
+                if last:
+                    return last
+                time.sleep(0.1)
+            raise RuntimeError(f"timed out waiting for {description}; last value: {last}")
+
+        # Wait for the newly discovered five-disk EN to finish its initial cold
+        # reconciliation before making a post-baseline change.
+        wait_until(lambda: sync_answers(en_log()), "initial EN instance sync")
+        baseline = sync_answers(en_log())
+        if baseline < 1:
+            raise RuntimeError("EN did not complete its initial cold instance sync")
+
+        path = "/warm-sync-e2e"
+        value = "written-after-cold-sync"
+        syncs_before_append = sync_answers(en_log())
+        commits_before_append = len(re.findall(r"Raft entry committed,", sn_log()))
+        run(laws + ["append", path, "--data", value, "--seal"], timeout=60)
+        syncs_after_append = sync_answers(en_log())
+        commits_after_append = len(re.findall(r"Raft entry committed,", sn_log()))
+
+        # Since the just-completed cold sync scheduled warm in five seconds and
+        # the next cold sync is a week away, the next EN instance-sync response
+        # must be served by the warm path.
+        if syncs_after_append == syncs_before_append:
+            wait_until(
+                lambda: sync_answers(en_log()) > syncs_before_append,
+                "post-append warm EN instance sync",
+                timeout=30,
+            )
+            wait_until(
+                lambda: len(re.findall(r"Raft entry committed,", sn_log())) > commits_after_append,
+                "SN Raft application of the warm-sync update",
+                timeout=10,
+            )
+        elif commits_after_append == commits_before_append:
+            wait_until(
+                lambda: len(re.findall(r"Raft entry committed,", sn_log())) > commits_before_append,
+                "SN Raft application of the warm-sync update",
+                timeout=10,
+            )
+        sn_text = sn_log()
+        if "SN EN instance sync response rejected" in sn_text:
+            raise RuntimeError("SN rejected an EN instance-sync response")
+        if "SN EN instance-sync Raft update failed" in sn_text:
+            raise RuntimeError("SN failed to apply an EN instance-sync update")
+
+        info = run(laws + ["object-info", path, "--want", "instances"])
+        disk_rows = re.findall(r"on disks \[([^\]]*)\] at ENs \[([^\]]*)\]", info)
+        if len(disk_rows) != 1:
+            raise RuntimeError(f"expected one extent instance row in object-info:\n{info}")
+        disks = [int(value.strip()) for value in disk_rows[0][0].split(",") if value.strip()]
+        ens = [int(value.strip()) for value in disk_rows[0][1].split(",") if value.strip()]
+        if len(disks) != 4 or len(set(disks)) != 4 or set(ens) != {0}:
+            raise RuntimeError(f"expected four instances on distinct disks of EN0: {disk_rows[0]}")
+
+        record = run(laws + ["read", path, "--record", "0"])
+        if value not in record:
+            raise RuntimeError(f"readback did not contain the appended record: {record!r}")
+
+        print("PASS: one EN with five disks cold-synced, then warm-synced a sealed four-instance append; readback succeeded.")
+        succeeded = True
+    finally:
+        if started:
+            subprocess.run(
+                [str(ROOT / "scripts/stop-laws"), "--run-dir", str(run_dir), "--grace", "1"],
+                cwd=work, capture_output=True, text=True, timeout=60,
+            )
+        if args.keep or not succeeded:
+            print(f"warm-sync test artifacts: {work}")
+        else:
+            shutil.rmtree(work)
+
+
+if __name__ == "__main__":
+    main()
