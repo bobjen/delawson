@@ -479,6 +479,62 @@ impl Extent {
         Ok(overflow)
     }
 
+    fn replace_instances(
+        &mut self,
+        extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+        instances: &[(SnDiskId, u8)],
+    ) -> Result<()> {
+        let key = (self.id, self.created);
+        let overflow = self.set_instances(instances)?;
+        if overflow.is_empty() {
+            extras.clear_auxiliary(&key, &mut self.deletion);
+        } else {
+            extras.set_auxiliary(key, &mut self.deletion, overflow);
+        }
+        Ok(())
+    }
+
+    fn set_instance(
+        &mut self,
+        extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+        disk: SnDiskId,
+        flags: u8,
+    ) -> Result<()> {
+        if disk.is_none() {
+            return Err(Error::new("cannot add the NONE SN disk to an extent"));
+        }
+        let key = (self.id, self.created);
+        let mut instances: Vec<_> = {
+            let overflow = extras.auxiliary(&key).unwrap_or(&[]);
+            self.instances(overflow)?.collect()
+        };
+        if let Some((_, existing_flags)) =
+            instances.iter_mut().find(|(existing, _)| *existing == disk)
+        {
+            *existing_flags = flags;
+        } else {
+            instances.push((disk, flags));
+        }
+        self.replace_instances(extras, &instances)
+    }
+
+    fn remove_instance(
+        &mut self,
+        extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+        disk: SnDiskId,
+    ) -> Result<()> {
+        let key = (self.id, self.created);
+        let mut instances: Vec<_> = {
+            let overflow = extras.auxiliary(&key).unwrap_or(&[]);
+            self.instances(overflow)?.collect()
+        };
+        let Some(at) = instances.iter().position(|&(existing, _)| existing == disk) else {
+            return Err(Error::new("SN disk is not an instance of the extent"));
+        };
+        instances.remove(at);
+        self.replace_instances(extras, &instances)
+    }
+
     fn holds(&self, first: SRoff, record: SRoff) -> bool {
         let records = SRoff::from_extent(self.records);
         record >= first && record < first.plus(records).expect("stream record position fits")
@@ -2741,19 +2797,12 @@ impl SNState {
         extent.snapshot(overflow)
     }
 
-    fn set_extent_instances(&mut self, id: ExtentId, instances: &[(SnDiskId, u8)]) -> Result<()> {
+    fn set_extent_instance(&mut self, id: ExtentId, disk: SnDiskId, flags: u8) -> Result<()> {
         let extent = self
             .extent_table
             .get_mut(id.get() as usize)
             .ok_or_else(|| Error::new("SN extent instance update names an unknown extent"))?;
-        let key = (extent.id, extent.created);
-        let overflow = extent.set_instances(instances)?;
-        if overflow.is_empty() {
-            self.extent_extras.clear_auxiliary(&key, &mut extent.deletion);
-        } else {
-            self.extent_extras.set_auxiliary(key, &mut extent.deletion, overflow);
-        }
-        Ok(())
+        extent.set_instance(&mut self.extent_extras, disk, flags)
     }
 
     fn new(max_extents: u32) -> Result<Self> {
@@ -3143,13 +3192,11 @@ fn remove_extent_instance(
         return Ok(());
     }
     let extent = &state.extent_table[id.get() as usize];
-    let mut instances: Vec<_> = state.extent_instances(extent)?.collect();
-    let Some(at) = instances.iter().position(|&(candidate, _)| candidate == sn_disk) else {
+    if !state.extent_instances(extent)?.any(|(candidate, _)| candidate == sn_disk) {
         return Err(Error::new("SN disk extent index has no matching extent instance"));
-    };
+    }
     state.disk_extent_indexes.remove_one((en, disk), id)?;
-    instances.remove(at);
-    state.set_extent_instances(id, &instances)?;
+    state.extent_table[id.get() as usize].remove_instance(&mut state.extent_extras, sn_disk)?;
     Ok(())
 }
 
@@ -3308,24 +3355,23 @@ fn reconcile_reported_instance(
     sn_disk: SnDiskId,
     disk_roster: &[(EnId, DiskId)],
 ) -> Result<()> {
-    let mut instances: Vec<_> = {
+    let (created, deletion, sealed, logical, compressed, records, flags) = {
         let extent = &state.extent_table[row.id.get() as usize];
-        state.extent_instances(extent)?.collect()
+        let flags = state
+            .extent_instances(extent)?
+            .find(|(disk, _)| *disk == sn_disk)
+            .map(|(_, flags)| flags)
+            .ok_or_else(|| Error::new("synced EN instance is missing from its extent"))?;
+        (
+            extent.created,
+            extent.deletion,
+            extent.sealed,
+            extent.logical,
+            extent.compressed,
+            extent.records,
+            flags,
+        )
     };
-    let extent = &state.extent_table[row.id.get() as usize];
-    let (created, deletion, sealed, logical, compressed, records) = (
-        extent.created,
-        extent.deletion,
-        extent.sealed,
-        extent.logical,
-        extent.compressed,
-        extent.records,
-    );
-    let at = instances
-        .iter()
-        .position(|&(disk, _)| disk == sn_disk)
-        .ok_or_else(|| Error::new("synced EN instance is missing from its extent"))?;
-    let flags = instances[at].1;
     if created != row.created {
         return Err(Error::new("synced EN instance creation second changed"));
     }
@@ -3353,8 +3399,7 @@ fn reconcile_reported_instance(
     if should_mark_corrupt {
         local_flags |= common::instance::CORRUPT;
     }
-    instances[at].1 = local_flags;
-    state.set_extent_instances(row.id, &instances)?;
+    state.set_extent_instance(row.id, sn_disk, local_flags)?;
 
     if should_mark_corrupt && row.instance_flags & common::instance::CORRUPT == 0 {
         let (en, disk) = *disk_roster
@@ -3654,11 +3699,11 @@ fn reconcile_cold_instance_sync(
         if !state.extent_table.is_live(row.id) && row.deletion.retired() {
             continue;
         }
-        let (was_sealed, became_sealed, instances) = {
+        let (was_sealed, became_sealed) = {
             let extent = &mut state.extent_table[row.id.get() as usize];
             let overflow =
                 state.extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
-            let mut instances: Vec<_> = extent.instances(overflow)?.collect();
+            let instances: Vec<_> = extent.instances(overflow)?.collect();
             if !instances.iter().any(|&(disk, _)| disk == sn_disk) && row.deletion.retired() {
                 continue;
             }
@@ -3683,17 +3728,12 @@ fn reconcile_cold_instance_sync(
                 extent.compressed = row.compressed;
                 extent.records = row.records;
             }
-            if let Some((_, flags)) = instances.iter_mut().find(|(disk, _)| *disk == sn_disk) {
-                *flags = row.instance_flags;
-            } else {
-                instances.push((sn_disk, row.instance_flags));
-            }
-            (was_sealed, extent.sealed, instances)
+            (was_sealed, extent.sealed)
         };
         if !was_sealed && became_sealed {
             state.sealed += 1;
         }
-        state.set_extent_instances(row.id, &instances)?;
+        state.set_extent_instance(row.id, sn_disk, row.instance_flags)?;
         if !was_sealed && became_sealed {
             enqueue_extent_seal_for_other_instances(
                 state,
@@ -3938,14 +3978,7 @@ fn reconcile_warm_instance_sync(
         {
             continue;
         }
-        let mut instances: Vec<_> =
-            state.extent_instances(&state.extent_table[row.id.get() as usize])?.collect();
-        if let Some((_, flags)) = instances.iter_mut().find(|(disk, _)| *disk == sn_disk) {
-            *flags = row.instance_flags;
-        } else {
-            instances.push((sn_disk, row.instance_flags));
-        }
-        state.set_extent_instances(row.id, &instances)?;
+        state.set_extent_instance(row.id, sn_disk, row.instance_flags)?;
     }
     for row in &command.extents {
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)
@@ -7573,6 +7606,56 @@ mod tests {
         assert_eq!(std::mem::size_of::<Extent>(), 56);
         assert_eq!(align_of::<Extent>(), 8);
         assert!(!Flags::default().is_valid());
+    }
+
+    #[test]
+    fn extent_instances_spill_to_extra_and_return_inline() {
+        let mut extent = Extent::blank();
+        extent.deletion = Flags::live();
+        extent.id = ExtentId::FIRST;
+        extent.created = TimeSec::new(42);
+        let key = (extent.id, extent.created);
+        let mut extras = SharedExtras::default();
+
+        assert_eq!(extent.instance_count, 0);
+        assert!(!extent.deletion.extra());
+        assert!(extras.auxiliary(&key).is_none());
+        assert!(extent.instances(&[]).unwrap().next().is_none());
+
+        for disk in 0..4 {
+            extent
+                .set_instance(&mut extras, SnDiskId::new(disk), common::instance::STAGED)
+                .unwrap();
+        }
+        assert_eq!(extent.instance_count, 4);
+        assert!(!extent.deletion.extra());
+        assert!(extras.auxiliary(&key).is_none());
+
+        extent.set_instance(&mut extras, SnDiskId::new(4), common::instance::STAGED).unwrap();
+        assert_eq!(extent.instance_count, 5);
+        assert!(extent.deletion.extra());
+        assert_eq!(extras.auxiliary(&key).unwrap().len(), EXTENT_INSTANCE_BYTES);
+
+        extent.set_instance(&mut extras, SnDiskId::new(5), common::instance::STAGED).unwrap();
+        assert_eq!(extent.instance_count, 6);
+        assert!(extent.deletion.extra());
+        assert_eq!(extras.auxiliary(&key).unwrap().len(), 2 * EXTENT_INSTANCE_BYTES);
+
+        extent.remove_instance(&mut extras, SnDiskId::new(5)).unwrap();
+        assert_eq!(extent.instance_count, 5);
+        assert!(extent.deletion.extra());
+        assert_eq!(extras.auxiliary(&key).unwrap().len(), EXTENT_INSTANCE_BYTES);
+
+        extent.remove_instance(&mut extras, SnDiskId::new(4)).unwrap();
+        assert_eq!(extent.instance_count, 4);
+        assert!(!extent.deletion.extra());
+        assert!(extras.auxiliary(&key).is_none());
+
+        let instances: Vec<_> = extent.instances(&[]).unwrap().collect();
+        assert_eq!(
+            instances,
+            (0..4).map(|disk| (SnDiskId::new(disk), common::instance::STAGED)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
