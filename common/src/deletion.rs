@@ -673,7 +673,9 @@ mod tests {
             extras.release_soft(7, &mut flags, TimeSec::new(10), TimeIntSec64::MIN, CAP).unwrap()
         );
         assert_eq!(extras.get(&7).unwrap().retain_until, TimeSec::new(9));
-        assert_eq!(std::mem::size_of::<ReferenceCounts>(), 20);
+        // The pointer requires eight-byte alignment, so 20 bytes of fields
+        // occupy 24 bytes. The enclosing Extra is still 32 bytes.
+        assert_eq!(std::mem::size_of::<ReferenceCounts>(), 24);
         assert_eq!(std::mem::size_of::<Extra<ReferenceCounts>>(), 32);
     }
 

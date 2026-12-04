@@ -101,7 +101,8 @@ impl Authentication {
         }
         let key: Arc<dyn SigningKey> = if let Some(path) = &self.private_key {
             let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(path)?));
-            rustls::crypto::ring::sign::any_supported_type(&der).context("loading machine key")?
+            rustls::crypto::aws_lc_rs::sign::any_supported_type(&der)
+                .context("loading machine key")?
         } else if self.tpm_unique.is_some() {
             Arc::new(TpmKey { config: self.clone() })
         } else {
@@ -144,7 +145,7 @@ fn signature(
         message,
         &SubjectPublicKeyInfoDer::from(cert.as_ref()),
         dss,
-        &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
     )
 }
 impl ServerCertVerifier for Pins {
@@ -186,7 +187,7 @@ impl ServerCertVerifier for Pins {
         signature(m, c, d)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -391,7 +392,11 @@ impl Stream {
         let old_write = socket.write_timeout()?;
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;
         socket.set_write_timeout(Some(Duration::from_secs(30)))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        provider.cipher_suites =
+            vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
+        let provider = Arc::new(provider);
         let pins = auth.verifier()?;
         let key = auth.key()?;
         let mut conn = if server {

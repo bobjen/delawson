@@ -51,7 +51,6 @@ use crate::scn::Scn;
 use crate::seal::{self, Seal};
 use crate::time::TimeSec;
 use crate::{Context, Error, Result};
-use random::Rng;
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2184,9 +2183,7 @@ impl Link {
     }
 }
 
-/// The connecting side picks the nonce prefix and states it before anything is
-/// sealed. Directions differ by a byte in the nonce, so one prefix is enough for
-/// both and no two segments under one key can share a nonce.
+/// Both sides contribute fresh randomness to each direction's connection key.
 pub fn connect(stream: TcpStream, config: &Messaging) -> Result<Link> {
     connect_with_keep(stream, config, 1)
 }
@@ -2199,10 +2196,11 @@ fn connect_with_keep(stream: TcpStream, config: &Messaging, keep: u32) -> Result
     let pool = buffer::shared_pool(config.buffer_pool)?;
     stream.set_nodelay(true)?;
     let stream = crate::machine::Stream::new(stream, config, false)?;
-    let mut prefix = [0u8; 8];
-    Rng::new().fill_bytes(&mut prefix);
+    let mut prefix = [0u8; 64];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut prefix[..32])?;
     let mut writing = stream.try_clone()?;
-    writing.write_all(&prefix)?;
+    writing.write_all(&prefix[..32])?;
+    stream.try_clone()?.read_exact(&mut prefix[32..])?;
     crate::ring::connect(&mut writing, config)?;
     Ok(Link {
         reader: Reader {
@@ -2230,9 +2228,11 @@ pub fn accept(stream: TcpStream, config: &Messaging) -> Result<(Reader, Wire)> {
     let pool = buffer::shared_pool(config.buffer_pool)?;
     stream.set_nodelay(true)?;
     let stream = crate::machine::Stream::new(stream, config, true)?;
-    let mut prefix = [0u8; 8];
+    let mut prefix = [0u8; 64];
     let mut reading = stream.try_clone()?;
-    reading.read_exact(&mut prefix)?;
+    reading.read_exact(&mut prefix[..32])?;
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut prefix[32..])?;
+    stream.try_clone()?.write_all(&prefix[32..])?;
     crate::ring::accept(&mut reading, config)?;
     Ok((
         Reader {

@@ -201,11 +201,10 @@ pub fn link() -> (crate::wire::Wire, crate::wire::Reader) {
     let addr = listener.local_addr().unwrap();
     let client = std::net::TcpStream::connect(addr).unwrap();
     let server = listener.incoming().next().unwrap().unwrap();
-    let messaging = messaging();
-    (
-        crate::wire::connect(client, &messaging).unwrap().wire,
-        crate::wire::accept(server, &messaging).unwrap().0,
-    )
+    let worker =
+        std::thread::spawn(move || crate::wire::connect(client, &messaging()).unwrap().wire);
+    let reader = crate::wire::accept(server, &messaging()).unwrap().0;
+    (worker.join().unwrap(), reader)
 }
 
 /// A reply that sends to a dummy wire.

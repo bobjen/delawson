@@ -11,6 +11,8 @@
 use crate::config::{Compress, Messaging};
 use crate::{Context, Error, Result};
 use aegis::aegis128x2::Aegis128X2;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,8 +34,7 @@ pub fn totals() -> (u64, u64) {
 const PLAIN: u8 = 0;
 const LZ4: u8 = 1;
 
-/// One direction of one connection. The nonce is the connection's prefix, the
-/// direction, and a counter, so no two segments under one key share one.
+/// Each connection direction has its own key and uses a counter as its nonce.
 /// A sample is only worth taking when it is small against the batch it stands
 /// for. At an eighth, a wasted sample costs an eighth of the attempt it was
 /// meant to avoid, and a batch smaller than that is cheap to compress outright.
@@ -54,14 +55,22 @@ pub struct Seal {
     sample_buf: Vec<u8>,
     /// Fallback for platforms without compatible shared-page aliases.
     compression_input: Vec<u8>,
-    prefix: [u8; 8],
-    dir: u8,
     counter: u64,
 }
 
 impl Seal {
-    pub fn new(config: &Messaging, prefix: [u8; 8], dir: u8) -> Result<Seal> {
-        let key = if config.encrypt { Some(config.key()?) } else { None };
+    pub fn new(config: &Messaging, prefix: [u8; 64], dir: u8) -> Result<Seal> {
+        let key = if config.encrypt {
+            let master = config.key()?;
+            let hk = Hkdf::<Sha256>::new(Some(&prefix), &master);
+            let mut key = [0u8; 16];
+            let mut info = b"delawson-message-key-v1\0".to_vec();
+            info.push(dir);
+            hk.expand(&info, &mut key).expect("16 bytes is valid for HKDF-SHA256");
+            Some(key)
+        } else {
+            None
+        };
         Ok(Seal {
             key,
             compress: config.compress,
@@ -69,17 +78,13 @@ impl Seal {
             compress_sample: config.compress_sample,
             sample_buf: Vec::with_capacity(config.compress_sample),
             compression_input: Vec::new(),
-            prefix,
-            dir,
             counter: 0,
         })
     }
 
     fn nonce(&self, counter: u64) -> [u8; 16] {
         let mut nonce = [0u8; 16];
-        nonce[..8].copy_from_slice(&self.prefix);
-        nonce[8] = self.dir;
-        nonce[9..].copy_from_slice(&counter.to_le_bytes()[..7]);
+        nonce[..8].copy_from_slice(&counter.to_le_bytes());
         nonce
     }
 
@@ -91,7 +96,8 @@ impl Seal {
     /// Write the unchanged segment format to a contiguous or segmented sink.
     pub fn seal_to(&mut self, plain: &[u8], out: &mut impl Write) -> Result<()> {
         let counter = self.counter;
-        self.counter += 1;
+        self.counter =
+            counter.checked_add(1).ok_or_else(|| Error::new("segment counter exhausted"))?;
 
         let attempt = self.compress == Compress::Lz4
             && plain.len() >= self.compress_min
@@ -151,7 +157,9 @@ impl Seal {
             && size >= self.compress_min
             && self.worth_trying_segmented(plain, range.start, size)?;
         let counter = self.counter;
-        self.counter += 1; // A failed write must not reuse this nonce.
+        // A failed write must not reuse this nonce.
+        self.counter =
+            counter.checked_add(1).ok_or_else(|| Error::new("segment counter exhausted"))?;
         let start = out.end();
         let result = (|| -> Result<()> {
             let mut header = [0; HEADER];
@@ -361,7 +369,8 @@ impl Seal {
                 self.counter
             )));
         }
-        self.counter += 1;
+        self.counter =
+            counter.checked_add(1).ok_or_else(|| Error::new("segment counter exhausted"))?;
 
         let body = match &self.key {
             Some(key) => {
@@ -484,8 +493,30 @@ mod tests {
 
     /// Seal on one side, open on the other, as the two ends of a connection do.
     fn pair(config: &Messaging) -> (Seal, Seal) {
-        let prefix = [7u8; 8];
+        let prefix = [7u8; 64];
         (Seal::new(config, prefix, 0).unwrap(), Seal::new(config, prefix, 0).unwrap())
+    }
+
+    #[test]
+    fn connection_keys_bind_both_peers_and_direction() {
+        let config = messaging(true, Compress::None);
+        let prefix = [7u8; 64];
+        let mut sender = Seal::new(&config, prefix, 0).unwrap();
+        let mut wire = Vec::new();
+        sender.seal(&mut b"message".to_vec(), &mut wire).unwrap();
+        let header: [u8; HEADER] = wire[..HEADER].try_into().unwrap();
+        for index in [0, 32] {
+            let mut changed = prefix;
+            changed[index] ^= 1;
+            let mut reader = Seal::new(&config, changed, 0).unwrap();
+            assert!(reader.open(&header, &wire[HEADER..], &mut Vec::new()).is_err());
+        }
+        let mut wrong_dir = Seal::new(&config, prefix, 1).unwrap();
+        assert!(wrong_dir.open(&header, &wire[HEADER..], &mut Vec::new()).is_err());
+        let mut reader = Seal::new(&config, prefix, 0).unwrap();
+        let mut plain = Vec::new();
+        reader.open(&header, &wire[HEADER..], &mut plain).unwrap();
+        assert_eq!(plain, b"message");
     }
 
     fn round_trip(config: Messaging, message: &[u8]) {
@@ -856,7 +887,7 @@ mod sampling {
 
     fn sealed_size(config: &Messaging, plain: &[u8]) -> usize {
         let mut out = Vec::new();
-        Seal::new(config, [1u8; 8], 0).unwrap().seal(&mut plain.to_vec(), &mut out).unwrap();
+        Seal::new(config, [1u8; 64], 0).unwrap().seal(&mut plain.to_vec(), &mut out).unwrap();
         out.len()
     }
 

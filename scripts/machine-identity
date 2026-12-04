@@ -30,7 +30,7 @@ def main():
         if args.software:
             pem = str(Path(work) / "key.pem")
             private = directory / "private.der"
-            run("openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", pem)
+            run("openssl", "genpkey", "-algorithm", "ML-DSA-87", "-out", pem)
             run("openssl", "pkcs8", "-topk8", "-nocrypt", "-in", pem, "-outform", "DER", "-out", str(private))
             run("openssl", "pkey", "-in", pem, "-pubout", "-outform", "DER", "-out", str(public))
             config["private_key"] = str(private)

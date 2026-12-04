@@ -14,7 +14,7 @@ use std::{
 const A: &[u8] = include_bytes!("fixtures/machine-a.der");
 const B: &[u8] = include_bytes!("fixtures/machine-b.der");
 fn member(private: &[u8], services: &[&str]) -> Member {
-    let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
         PrivatePkcs8KeyDer::from(private.to_vec()),
     ))
     .unwrap();
