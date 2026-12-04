@@ -10,7 +10,7 @@
 
 use crate::config::{Compress, Messaging};
 use crate::{Context, Error, Result};
-use aegis::aegis128x2::Aegis128X2;
+use aegis::aegis256x2::Aegis256X2;
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::io::Write;
@@ -47,7 +47,7 @@ const SAMPLE_SHARE: usize = 8;
 const SAMPLE_PIECES: usize = 4;
 
 pub struct Seal {
-    key: Option<[u8; 16]>,
+    key: Option<[u8; 32]>,
     compress: Compress,
     compress_min: usize,
     compress_sample: usize,
@@ -63,10 +63,10 @@ impl Seal {
         let key = if config.encrypt {
             let master = config.key()?;
             let hk = Hkdf::<Sha256>::new(Some(&prefix), &master);
-            let mut key = [0u8; 16];
+            let mut key = [0u8; 32];
             let mut info = b"delawson-message-key-v1\0".to_vec();
             info.push(dir);
-            hk.expand(&info, &mut key).expect("16 bytes is valid for HKDF-SHA256");
+            hk.expand(&info, &mut key).expect("32 bytes is valid for HKDF-SHA256");
             Some(key)
         } else {
             None
@@ -82,8 +82,8 @@ impl Seal {
         })
     }
 
-    fn nonce(&self, counter: u64) -> [u8; 16] {
-        let mut nonce = [0u8; 16];
+    fn nonce(&self, counter: u64) -> [u8; 32] {
+        let mut nonce = [0u8; 32];
         nonce[..8].copy_from_slice(&counter.to_le_bytes());
         nonce
     }
@@ -128,7 +128,7 @@ impl Seal {
 
         match &self.key {
             Some(key) => {
-                let cipher = Aegis128X2::<TAG>::new(key, &self.nonce(counter));
+                let cipher = Aegis256X2::<TAG>::new(key, &self.nonce(counter));
                 let tag = cipher.encrypt_in_place(&mut body, &header);
                 out.write_all(&body)?;
                 out.write_all(&tag)?;
@@ -205,7 +205,7 @@ impl Seal {
             header[..4].copy_from_slice(&(length as u32).to_le_bytes());
             out.write_at(start, &header).context("sealed segment header")?;
             if let Some(key) = &self.key {
-                let cipher = Aegis128X2::<TAG>::new(key, &self.nonce(counter));
+                let cipher = Aegis256X2::<TAG>::new(key, &self.nonce(counter));
                 let body_end = out.end();
                 let body_len = (body_end - body_start) as usize;
                 let tag = if out.chunk(body_start).expect("nonempty sealed body").len() == body_len
@@ -379,7 +379,7 @@ impl Seal {
                 }
                 let (cipher_text, tag) = sealed.split_at(sealed.len() - TAG);
                 let tag: [u8; TAG] = tag.try_into().expect("tag");
-                let cipher = Aegis128X2::<TAG>::new(key, &self.nonce(counter));
+                let cipher = Aegis256X2::<TAG>::new(key, &self.nonce(counter));
                 std::borrow::Cow::Owned(
                     cipher
                         .decrypt(cipher_text, &tag, header)
@@ -487,7 +487,7 @@ mod tests {
             buffer_pool: Default::default(),
             compress_sample: 4096,
             peer_conns: 2,
-            key: "000102030405060708090a0b0c0d0e0f".to_string(),
+            key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string(),
         }
     }
 
@@ -881,7 +881,7 @@ mod sampling {
             buffer_pool: Default::default(),
             compress_sample: sample,
             peer_conns: 2,
-            key: "000102030405060708090a0b0c0d0e0f".to_string(),
+            key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string(),
         }
     }
 

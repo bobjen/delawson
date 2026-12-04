@@ -1,7 +1,7 @@
 use crate::ids::{DiskId, EnId, ExtentId, SnId};
 use crate::time::TimeSec;
 use crate::{Error, Result};
-use aegis::aegis128x2::Aegis128X2;
+use aegis::aegis256x2::Aegis256X2;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -58,17 +58,17 @@ pub fn derive_block_secrets(
     extent_key: &[u8; 32],
     offset: u64,
     record: u64,
-) -> ([u8; 16], [u8; 16]) {
+) -> ([u8; 32], [u8; 32]) {
     let mut info = [0u8; 16];
     info[..8].copy_from_slice(&offset.to_le_bytes());
     info[8..].copy_from_slice(&record.to_le_bytes());
     let hk = Hkdf::<Sha256>::new(None, extent_key);
-    let mut okm = [0u8; 32];
-    hk.expand(&info, &mut okm).expect("32 bytes is valid for HKDF-SHA256");
-    let mut key = [0u8; 16];
-    let mut nonce = [0u8; 16];
-    key.copy_from_slice(&okm[..16]);
-    nonce.copy_from_slice(&okm[16..32]);
+    let mut okm = [0u8; 64];
+    hk.expand(&info, &mut okm).expect("64 bytes is valid for HKDF-SHA256");
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 32];
+    key.copy_from_slice(&okm[..32]);
+    nonce.copy_from_slice(&okm[32..]);
     (key, nonce)
 }
 
@@ -80,7 +80,7 @@ pub fn derive_stage_secrets(
     disk_id: DiskId,
     stage_id: u16,
     offset: u32,
-) -> ([u8; 16], [u8; 16]) {
+) -> ([u8; 32], [u8; 32]) {
     let mut info = [0u8; 24];
     info[..8].copy_from_slice(&stage_time.number().to_le_bytes());
     info[8..16].copy_from_slice(&en_id.get().to_le_bytes());
@@ -88,33 +88,33 @@ pub fn derive_stage_secrets(
     info[18..20].copy_from_slice(&stage_id.to_le_bytes());
     info[20..24].copy_from_slice(&offset.to_le_bytes());
     let hk = Hkdf::<Sha256>::new(Some(b"en-stage-batch"), en_daily_key);
-    let mut okm = [0u8; 32];
-    hk.expand(&info, &mut okm).expect("32 bytes is valid for HKDF-SHA256");
-    let mut key = [0u8; 16];
-    let mut nonce = [0u8; 16];
-    key.copy_from_slice(&okm[..16]);
-    nonce.copy_from_slice(&okm[16..]);
+    let mut okm = [0u8; 64];
+    hk.expand(&info, &mut okm).expect("64 bytes is valid for HKDF-SHA256");
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 32];
+    key.copy_from_slice(&okm[..32]);
+    nonce.copy_from_slice(&okm[32..]);
     (key, nonce)
 }
 
 pub fn encrypt_block(
-    key: &[u8; 16],
-    nonce: &[u8; 16],
+    key: &[u8; 32],
+    nonce: &[u8; 32],
     ad: &[u8],
     body: &[u8],
 ) -> (Vec<u8>, [u8; 16]) {
-    let cipher = Aegis128X2::<16>::new(key, nonce);
+    let cipher = Aegis256X2::<16>::new(key, nonce);
     cipher.encrypt(body, ad)
 }
 
 pub fn decrypt_block(
-    key: &[u8; 16],
-    nonce: &[u8; 16],
+    key: &[u8; 32],
+    nonce: &[u8; 32],
     ad: &[u8],
     sealed: &[u8],
     tag: &[u8; 16],
 ) -> Result<Vec<u8>> {
-    let cipher = Aegis128X2::<16>::new(key, nonce);
+    let cipher = Aegis256X2::<16>::new(key, nonce);
     cipher.decrypt(sealed, tag, ad).map_err(|e| Error::new(format!("decryption failed: {e}")))
 }
 
@@ -130,5 +130,18 @@ mod tests {
         assert_ne!(base, derive_block_secrets(&extent, 1, 0));
         assert_ne!(derive_block_secrets(&extent, 0, 1), derive_block_secrets(&extent, 1, 0));
         assert_eq!(base, derive_block_secrets(&extent, 0, 0));
+    }
+
+    #[test]
+    fn block_encryption_uses_full_key_and_nonce() {
+        let (key, nonce) = derive_block_secrets(&[7; 32], 12, 34);
+        let (cipher, tag) = encrypt_block(&key, &nonce, b"metadata", b"data");
+        assert_eq!(decrypt_block(&key, &nonce, b"metadata", &cipher, &tag).unwrap(), b"data");
+        let mut wrong_key = key;
+        wrong_key[31] ^= 1;
+        assert!(decrypt_block(&wrong_key, &nonce, b"metadata", &cipher, &tag).is_err());
+        let mut wrong_nonce = nonce;
+        wrong_nonce[31] ^= 1;
+        assert!(decrypt_block(&key, &wrong_nonce, b"metadata", &cipher, &tag).is_err());
     }
 }

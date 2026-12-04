@@ -50,7 +50,7 @@ fn config(private: Option<&[u8]>, members: Vec<Member>) -> (tempfile::TempDir, M
         buffer_pool: Default::default(),
         compress_sample: 0,
         peer_conns: 1,
-        key: "00".repeat(16),
+        key: "00".repeat(32),
     };
     (dir, config)
 }

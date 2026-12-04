@@ -225,12 +225,12 @@ pub struct Messaging {
 }
 
 impl Messaging {
-    pub fn key(&self) -> Result<[u8; 16]> {
+    pub fn key(&self) -> Result<[u8; 32]> {
         let hex = self.key.as_bytes();
-        if hex.len() != 32 {
-            return Err(Error::new("messaging.key is 32 hex digits, for 16 bytes"));
+        if hex.len() != 64 {
+            return Err(Error::new("messaging.key is 64 hex digits, for 32 bytes"));
         }
-        let mut key = [0u8; 16];
+        let mut key = [0u8; 32];
         for (byte, pair) in key.iter_mut().zip(hex.chunks(2)) {
             let digits = std::str::from_utf8(pair).map_err(|_| Error::new("messaging.key"))?;
             *byte = u8::from_str_radix(digits, 16)
@@ -1223,7 +1223,7 @@ mod tests {
         failure_domains = { levels = ["rack", "machine"] }
         extents = { instances = 4, quorum = 3, seal_bytes = 4096, per_stream = 8 }
         rings = { members = 1 }
-        messaging = { send = "direct", encrypt = false, compress = "none", compress_min = 256, compress_sample = 4096, peer_conns = 2, key = "0f1e2d3c4b5a69788796a5b4c3d2e1f0" }
+        messaging = { send = "direct", encrypt = false, compress = "none", compress_min = 256, compress_sample = 4096, peer_conns = 2, key = "0f1e2d3c4b5a69788796a5b4c3d2e1f000112233445566778899aabbccddeeff" }
         timeouts = { request_ms = 1000, shutdown_grace_ms = 1000 }
         logging = { level = "info", compress = false, disk = "hdd", compress_ratio = 6, size = 1024, full_files = 2, info_files = 2, info_share = 0.1, recount = 16 }
     "#;

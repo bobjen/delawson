@@ -274,7 +274,7 @@ type QueuedAppend = (AppendBlock, Reply);
 /// The version of the extent on-disk layout.
 pub const EXTENT_VERSION: u32 = 1;
 /// The constant difference between compressed user data length and physical block size.
-/// Plaintext Holds (12 bytes) + AEGIS-128X2 tag (16 bytes) + Encrypted Header (16 bytes: CRC u64 + Framing u32/u32).
+/// Plaintext Holds (12 bytes) + AEGIS-256X2 tag (16 bytes) + Encrypted Header (16 bytes: CRC u64 + Framing u32/u32).
 pub const APPEND_OVERHEAD: usize = 44;
 
 /// An extent instance held here.

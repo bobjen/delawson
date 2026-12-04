@@ -99,7 +99,7 @@ pub fn messaging() -> Messaging {
         buffer_pool: Default::default(),
         compress_sample: 4096,
         peer_conns: 2,
-        key: "0f1e2d3c4b5a69788796a5b4c3d2e1f0".to_string(),
+        key: "0f1e2d3c4b5a69788796a5b4c3d2e1f000112233445566778899aabbccddeeff".to_string(),
     }
 }
 

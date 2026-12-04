@@ -28,7 +28,7 @@ use crate::{Error, Result};
 pub const EXTENT_VERSION: u32 = 1;
 
 /// The fixed overhead of an append block on disk:
-/// Plaintext Holds (12 bytes) + AEGIS-128X2 tag (16 bytes) + Encrypted Header (16 bytes: CRC u64 + Framing u32/u32).
+/// Plaintext Holds (12 bytes) + AEGIS-256X2 tag (16 bytes) + Encrypted Header (16 bytes: CRC u64 + Framing u32/u32).
 pub const APPEND_OVERHEAD: usize = 44;
 
 /// What a block holds, as the writer knows it and as everything below has to be

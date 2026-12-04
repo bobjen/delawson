@@ -98,7 +98,7 @@ peer_conns = 2
 
 # ⚠️ A pre-shared test key. Every process in the cluster uses it, which is not a
 # key hierarchy — KS handing out message keys is what replaces this.
-key = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+key = "0f1e2d3c4b5a69788796a5b4c3d2e1f000112233445566778899aabbccddeeff"
 
 # Two logs per process, both rotating. The full one carries every line; the info
 # one carries a target share of them — rare lines whole, busy ones sampled at a
