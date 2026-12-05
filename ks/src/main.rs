@@ -463,6 +463,10 @@ impl Ks {
             self.application_generation.store(state.generation, Ordering::SeqCst);
             self.keys_loaded.store(true, Ordering::SeqCst);
             self.common.seed_application(state.generation, applied)?;
+        } else if self.checkpoint.is_none() && state.snapshot.index == 0 {
+            // Bootstrap has no checkpointed application state to reload. If this
+            // member is selected later, Raft can apply its journal from zero.
+            self.keys_loaded.store(true, Ordering::SeqCst);
         }
         self.ready.store(true, Ordering::SeqCst);
         // Only a leader establishes the first key, and never over an uncommitted proposal.
@@ -918,6 +922,32 @@ mod persistence_tests {
         let bytes = raft::codec::encode(&follower.journal.records).unwrap();
         let contains = bytes.windows(32).any(|w| w == key || w == epoch.key);
         assert!(!contains);
+    }
+    #[test]
+    #[ignore = "filesystem integration; run explicitly with --ignored"]
+    fn cold_bootstrap_can_apply_from_the_beginning_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ks = Ks::new(config(), dir.path()).unwrap();
+        assert!(ks.checkpoint.is_none());
+        ks.on_raft(|host, node| {
+            node.role = raft::Role::Follower;
+            host.applying.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        ks.unlock(&unlock(&[42; 32])).unwrap();
+        assert!(ks.keys_loaded.load(Ordering::SeqCst));
+        assert!(ks.global_lock.read().keys.epochs.is_empty());
+        let commit = ks
+            .on_raft(|host, node| {
+                node.role = raft::Role::Leader;
+                host.applying.store(true, Ordering::SeqCst);
+                host.refresh_application(node)?;
+                Ok(node.state().commit)
+            })
+            .unwrap();
+        ks.wait_applied(commit).unwrap();
+        assert!(!ks.restore_marker.exists());
     }
     #[test]
     #[ignore = "filesystem integration; run explicitly with --ignored"]
