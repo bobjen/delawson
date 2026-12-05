@@ -26,7 +26,9 @@ use common::config::{FEConfig, ServiceKind};
 use common::deletion::{read_soft_deleted, with_read_soft_deleted};
 use common::framing::Framing;
 use common::ids::{DiskId, DnId, EnId, ExtentId, SnId, StreamId};
-use common::info::{AppendFlags, Batch, Described, Expecting, Shape, StreamName, UNKNOWN, Wanted};
+use common::info::{
+    AppendFlags, Batch, Described, Expecting, Shape, StreamDone, StreamName, UNKNOWN, Wanted,
+};
 use common::logw;
 use common::offset::{ELoff, ERoff, OCoff, OEoff, OLoff, ORoff, SRoff};
 use common::range::{
@@ -435,13 +437,8 @@ impl FE {
                 if answer.status != Status::Ok {
                     return reply.send(answer);
                 }
-                let (mut payload, rest) =
-                    match structure(answer.args(), Op::NumberResp, "a sealed-stream response") {
-                        Ok(value) => value,
-                        Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
-                    };
-                let records = match payload.number_u64().and_then(SRoff::of_number) {
-                    Ok(records) if rest.is_empty() && payload.done().is_ok() => records,
+                let done = match StreamDone::of_args(answer.args()) {
+                    Ok((done, [])) => done,
                     _ => {
                         return reply.send(Resp::error(
                             Status::Internal,
@@ -455,7 +452,7 @@ impl FE {
                 let mut payload = StructWriter::new();
                 payload.text(&path);
                 payload.stream_id(stream.stream);
-                payload.sroff(records);
+                done.write(&mut payload);
                 let ask = Req::new(Op::SealObject).structure(payload);
                 if let Err(e) =
                     stream_process.ask(&format!("DN{}", located.dn), &ask, move |answer| {
@@ -844,26 +841,15 @@ impl FE {
     /// The stream is full. The DN gives the object another, carrying on from where
     /// this one stopped, and the append starts again there.
     fn after_stream(self: &Arc<Self>, process: &Arc<Process>, wanting: Wanting, answer: Resp) {
-        let (mut payload, rest) =
-            match structure(answer.args(), Op::NumberResp, "a sealed response") {
-                Ok(value) => value,
-                Err(_) => {
-                    return wanting.reply.send(Resp::error(
-                        Status::Internal,
-                        "a full stream said nothing about itself",
-                    ));
-                }
-            };
-        let records =
-            match payload.number_u64().and_then(|records| payload.done().map(|()| records)) {
-                Ok(records) if rest.is_empty() => records,
-                _ => {
-                    return wanting.reply.send(Resp::error(
-                        Status::Internal,
-                        "a full stream said nothing about itself",
-                    ));
-                }
-            };
+        let done = match StreamDone::of_args(answer.args()) {
+            Ok((done, [])) => done,
+            _ => {
+                return wanting.reply.send(Resp::error(
+                    Status::Internal,
+                    "a full stream said nothing about itself",
+                ));
+            }
+        };
         let Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply } =
             wanting;
         // Nothing may hand out an extent of a stream that will take no more, and what
@@ -874,7 +860,7 @@ impl FE {
         let mut payload = StructWriter::new();
         payload.text(&path);
         payload.stream_id(located.stream.stream);
-        payload.sroff(SRoff::new(records));
+        done.write(&mut payload);
         let ask = Req::new(Op::ExtendObject).structure(payload);
         let fe = Arc::clone(self);
         let onward = Arc::clone(process);

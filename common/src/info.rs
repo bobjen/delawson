@@ -480,9 +480,9 @@ impl Wanted {
 /// ⚠️ **Sums, so `u64` — unlike `Filled`, whose measures are one extent's and fit 32 bits.**
 /// A stream is many extents, so its logical total passes 4 GB in the second one.
 ///
-/// **Exact for a sealed stream and as-of for a growing one** (Asserted, Bob, 2026-08-20).
-/// That asymmetry is deliberate: a sealed stream never changes, so one refresh is correct
-/// for ever, while a growing one is only ever a point in time. `records` is the exception —
+/// Logical bytes are exact for a sealed stream and as-of for a growing one.
+/// Compressed bytes are as-of even after sealing because storage can be rewritten.
+/// A growing stream is only ever a point in time. `records` is the exception —
 /// it stays `UNKNOWN` while a stream grows rather than going stale, because §4.5's exact
 /// count is what addressing runs on and a *stale record count is a wrong read*, where a
 /// stale byte count is only a slightly wrong listing.
@@ -506,6 +506,54 @@ impl Totals {
             SCoff::NONE => UNKNOWN,
             compressed => expansion.bytes(compressed.number()),
         }
+    }
+}
+
+/// Final record count and sizes of a sealed stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamDone {
+    pub records: SRoff,
+    pub totals: Totals,
+}
+
+impl StreamDone {
+    pub fn write(self, payload: &mut StructWriter) {
+        payload.sroff(self.records);
+        payload.extent_id(self.totals.extents);
+        payload.sloff(self.totals.logical);
+        payload.scoff(self.totals.compressed);
+    }
+
+    pub fn read(payload: &mut StructReader<'_>) -> Result<Self> {
+        let done = Self {
+            records: payload.sroff()?,
+            totals: Totals {
+                extents: payload.extent_id()?,
+                logical: payload.sloff()?,
+                compressed: payload.scoff()?,
+            },
+        };
+        if done.records.is_none()
+            || done.totals.extents.is_none()
+            || done.totals.logical.is_none()
+            || done.totals.compressed.is_none()
+        {
+            return Err(Error::new("sealed stream has unknown totals"));
+        }
+        Ok(done)
+    }
+
+    pub fn arg(self) -> Arg {
+        let mut payload = StructWriter::new();
+        self.write(&mut payload);
+        payload.finish(Op::StreamDone)
+    }
+
+    pub fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
+        let (mut payload, rest) = structure(args, Op::StreamDone, "a sealed stream")?;
+        let done = Self::read(&mut payload)?;
+        payload.done()?;
+        Ok((done, rest))
     }
 }
 

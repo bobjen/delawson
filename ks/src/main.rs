@@ -77,6 +77,7 @@ impl std::ops::Deref for Ks {
 
 const SERVES: &[Op] = &[
     Op::Raft,
+    Op::ForwardRequest,
     Op::RaftMembers,
     Op::Register,
     Op::Lookup,
@@ -160,8 +161,9 @@ impl Service for Ks {
     fn answer(&self, process: &Process, request: &Req) -> Resp {
         match request.op() {
             Op::Raft => self.raft_rpc(process, request),
+            Op::ForwardRequest => self.receive_forward(process, request),
             Op::Register => self.register_request(process, request, true),
-            Op::Lookup => self.lookup(request),
+            Op::Lookup => self.forward(request).unwrap_or_else(|| self.lookup(request)),
             Op::Unlock => match self.unlock(request) {
                 Ok(()) => Resp::ok(),
                 Err(e) => Resp::error(Status::BadRequest, e.to_string()),
@@ -240,12 +242,7 @@ impl Ks {
 
     /// Direct requests and forwarded client requests share this admission boundary.
     fn client_request(&self, process: &Process, request: &Req, allow_forward: bool) -> Resp {
-        if allow_forward
-            && matches!(
-                request.op(),
-                Op::SnMasterKey | Op::EnMasterKey | Op::RotateMasterKey | Op::RaftMembers
-            )
-        {
+        if allow_forward && self.forwardable(request.op()) {
             if let Some(answer) = self.forward(request) {
                 return answer;
             }

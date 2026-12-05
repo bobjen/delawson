@@ -22,7 +22,7 @@ use common::deletion::{
     Delete, Extras, Flags, SharedExtras, Target, bad, forward, read_soft_deleted,
 };
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StreamId};
-use common::info::{ExtentRow, ExtentRun, Listing, StreamName, Totals};
+use common::info::{ExtentRow, ExtentRun, Listing, StreamDone, StreamName, Totals};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::range::Filled;
 use common::scn::Scn;
@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 const SERVES: &[Op] = &[
     Op::Raft,
+    Op::ForwardRequest,
     Op::SoftDeleteStream,
     Op::DeleteStream,
     Op::CreateStream,
@@ -2949,6 +2950,33 @@ enum OpenCheck {
     Create,
 }
 
+fn stream_totals(extents: &ExtentTable, stream: &Stream) -> Totals {
+    let count = stream.sealed.len() as u64 + u64::from(stream.open.is_some());
+    let mut totals = Totals {
+        extents: ExtentId::of_number(count).expect("stream extent count fits"),
+        logical: SLoff::ZERO,
+        compressed: SCoff::ZERO,
+    };
+    for id in &stream.sealed {
+        let extent = &extents[id.get() as usize];
+        totals.logical =
+            totals.logical.plus(SLoff::from_extent(extent.logical)).expect("stream bytes fit");
+        totals.compressed = totals
+            .compressed
+            .plus(SCoff::from_extent(extent.compressed))
+            .expect("stream bytes fit");
+    }
+    totals
+}
+
+fn sealed_reply(state: &SNState, stream: &Stream, status: Status) -> Resp {
+    let done = StreamDone {
+        records: stream.sealed_records,
+        totals: stream_totals(&state.extent_table, stream),
+    };
+    Resp::from_args(status, vec![done.arg()]).id(0)
+}
+
 fn open_check(state: &SNState, name: StreamName) -> OpenCheck {
     let Some(stream) = state.stream_map.get(&name) else {
         return OpenCheck::Answer(Resp::error(Status::NotFound, format!("no {name}")));
@@ -2963,7 +2991,7 @@ fn open_check(state: &SNState, name: StreamName) -> OpenCheck {
         );
     }
     if stream.sealed_stream {
-        return OpenCheck::Answer(Resp::number(Status::Sealed, stream.sealed_records.number()));
+        return OpenCheck::Answer(sealed_reply(state, stream, Status::Sealed));
     }
     OpenCheck::Create
 }
@@ -4906,16 +4934,13 @@ impl Service for SN {
     fn handle(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
         if request.op() == Op::Raft {
             self.raft_rpc_async(Arc::clone(process), request, move |answer| reply.send(answer));
-        } else if matches!(
-            request.op(),
-            Op::SoftDeleteStream
-                | Op::DeleteStream
-                | Op::OpenExtent
-                | Op::CreateStream
-                | Op::ConcatStreams
-                | Op::SealStream
-                | Op::SealExtent
-        ) {
+        } else if request.op() == Op::ForwardRequest {
+            self.receive_forward_async(Arc::clone(process), request, move |answer| {
+                reply.send(answer)
+            });
+        } else if self.is_primary() && matches!(request.op(), Op::LocateRecord | Op::ListExtents) {
+            reply.send(self.answer_local(process, &request));
+        } else if SERVES.contains(&request.op()) {
             let sn = Arc::clone(self);
             let onward = Arc::clone(process);
             let local = request.clone();
@@ -4938,7 +4963,7 @@ impl Service for SN {
                         }
                         Op::SealStream => sn.seal_stream_async(onward.worker_queue(), &local, done),
                         Op::SealExtent => sn.seal_async(&onward, &local, done),
-                        _ => unreachable!(),
+                        _ => done.send(sn.answer_local(&onward, &local)),
                     }
                 }
             });
@@ -6823,22 +6848,9 @@ impl SN {
         // open extent reaches is not knowable here (§6.3), and adding a zero for it would
         // make the total read as complete when it is a stream short of its tail. So a
         // growing stream's totals are *behind*, which is exactly the staleness the DN's
-        // cache is allowed (§17.25.1) — and a sealed stream has no open extent, so its
-        // totals are exact.
-        let mut totals = Totals {
-            extents: ExtentId::of_number(total).expect("stream extent count fits"),
-            logical: SLoff::ZERO,
-            compressed: SCoff::ZERO,
-        };
-        for id in &held.sealed {
-            let sealed = &extents[id.get() as usize];
-            totals.logical =
-                totals.logical.plus(SLoff::from_extent(sealed.logical)).expect("stream bytes fit");
-            totals.compressed = totals
-                .compressed
-                .plus(SCoff::from_extent(sealed.compressed))
-                .expect("stream bytes fit");
-        }
+        // cache is allowed (§17.25.1). A sealed stream's logical size is exact;
+        // compressed size may change when its stored representation is rewritten.
+        let totals = stream_totals(extents, held);
         (
             ExtentRun {
                 stream,
@@ -6864,7 +6876,7 @@ impl SN {
             return None;
         }
         if stream.sealed_stream {
-            return Some(Resp::number(Status::Sealed, stream.sealed_records.number()));
+            return Some(sealed_reply(&state, stream, Status::Sealed));
         }
         let Some(open) = stream.open else {
             return Some(Resp::error(Status::BadRequest, "stream has no open extent"));
@@ -7030,7 +7042,7 @@ impl SN {
             return Resp::error(Status::Internal, "Raft removed stream while sealing extent");
         };
         if stream.sealed_stream {
-            return Resp::number(Status::Sealed, stream.sealed_records.number());
+            return sealed_reply(&state, stream, Status::Sealed);
         }
         let Some(open) = stream.open else {
             return Resp::error(
@@ -7059,7 +7071,7 @@ impl SN {
             return Some(bad("stream is deleted"));
         }
         if stream.sealed_stream {
-            return Some(Resp::number(Status::Ok, stream.sealed_records.number()));
+            return Some(sealed_reply(&state, stream, Status::Ok));
         }
         if stream.open != Some(id) {
             return Some(Resp::error(Status::BadRequest, "seal-stream named a stale extent"));
@@ -7075,10 +7087,8 @@ impl SN {
             if let Err(error) = self.commit_action(action) {
                 return Resp::error(Status::Internal, error.to_string());
             }
-            Resp::number(
-                Status::Ok,
-                self.global_lock.read().stream_map[&name].sealed_records.number(),
-            )
+            let state = self.global_lock.read();
+            sealed_reply(&state, &state.stream_map[&name], Status::Ok)
         })
     }
 
@@ -7096,10 +7106,10 @@ impl SN {
             let reply = reply.take().expect("seal-stream reply");
             let result_sn = Arc::clone(&sn);
             sn.submit_action(workers, action, move |result| match result {
-                Ok(()) => reply.send(Resp::number(
-                    Status::Ok,
-                    result_sn.global_lock.read().stream_map[&name].sealed_records.number(),
-                )),
+                Ok(()) => {
+                    let state = result_sn.global_lock.read();
+                    reply.send(sealed_reply(&state, &state.stream_map[&name], Status::Ok));
+                }
                 Err(error) => reply.send(Resp::error(Status::Internal, error.to_string())),
             });
             Resp::ok()
@@ -7462,16 +7472,7 @@ impl Host for SN {
     }
 
     fn forwardable(&self, op: Op) -> bool {
-        matches!(
-            op,
-            Op::SoftDeleteStream
-                | Op::DeleteStream
-                | Op::CreateStream
-                | Op::ConcatStreams
-                | Op::SealStream
-                | Op::OpenExtent
-                | Op::SealExtent
-        )
+        !matches!(op, Op::Raft | Op::ForwardRequest) && SERVES.contains(&op)
     }
 
     fn registered_endpoint(&self, _name: &str) -> Option<std::net::SocketAddr> {
@@ -7741,6 +7742,11 @@ mod tests {
         assert_eq!(run.given, ExtentId::new(2));
         assert_eq!(run.totals.logical, SLoff::new(2 * ELoff::MAX.number()));
         assert_eq!(run.totals.compressed, SCoff::new(246));
+        let response = sealed_reply(&state, &stream, Status::Sealed);
+        let (done, rest) = StreamDone::of_args(response.args()).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(done.records, SRoff::new(14));
+        assert_eq!(done.totals, run.totals);
         for row in rows {
             assert_eq!(
                 (row.records, row.logical, row.length),

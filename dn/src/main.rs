@@ -25,7 +25,7 @@ use common::framing::Framing;
 use common::ids::{DnId, ExtentId, ObjectId, RangeId, SnId, StreamId};
 use common::info::{
     AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, Listing, ObjectName, Shape,
-    StreamName, StreamRow, Totals, UNKNOWN, Wanted,
+    StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
 };
 use common::logw;
 use common::offset::{OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
@@ -51,6 +51,7 @@ use std::time::Duration;
 
 const SERVES: &[Op] = &[
     Op::Raft,
+    Op::ForwardRequest,
     Op::CreateObject,
     Op::BatchCreate,
     Op::ObjectInfo,
@@ -172,7 +173,7 @@ fn detailed(
                 // not the DN's to say (§6.3), and a sealed stream may hold nothing.
                 records: held.records,
                 created: held.created,
-                // Cached totals are exact once sealed and otherwise a point in time.
+                // Logical totals are exact once sealed; compressed totals can change later.
                 // ObjectInfo reads SN totals for its reply without changing this cache.
                 totals: visible_totals(object.framing, held.totals(), held.records),
                 given: ExtentId::FIRST,
@@ -287,7 +288,7 @@ struct ObjectEvent {
 
 struct ObjectEventState {
     answer: Option<Resp>,
-    waiters: Vec<(Reply, bool)>,
+    waiters: Vec<(Respond, bool)>,
 }
 
 impl ObjectEvent {
@@ -296,7 +297,8 @@ impl ObjectEvent {
     }
 
     /// Queue while pending, or immediately replay the result if the event already fired.
-    fn subscribe(&self, reply: Reply, counted: bool) -> bool {
+    fn subscribe(&self, reply: impl Into<Respond>, counted: bool) -> bool {
+        let reply = reply.into();
         let answer = {
             let mut state = self.state.lock().expect("object event");
             if let Some(answer) = &state.answer {
@@ -391,7 +393,7 @@ impl PendingEvents {
 /// What an `extend-object` request turned out to be: the one doing the work, one
 /// waiting behind it, or one that can be answered on the spot.
 enum Next {
-    Ours(ORoff),
+    Ours(ObjectName, TimeSec),
     Wait,
     Say(Resp),
 }
@@ -433,9 +435,8 @@ struct Stream {
     created: TimeSec,
     /// Bytes the writer wrote and bytes stored, summed over the stream's extents.
     ///
-    /// ⚠️ **Exact for a sealed stream, as-of for a growing one, and unknown until refreshed
-    /// by GC or sealing.** A sealed stream cannot change, so one refresh is right for ever;
-    /// a growing one is only ever a point in time, and that is good enough for the listing.
+    /// Logical bytes are exact after sealing and as-of before it. Compressed bytes
+    /// are as-of even after sealing because the stored representation can change.
     logical: SLoff,
     compressed: SCoff,
     sn: SnId,
@@ -495,6 +496,26 @@ impl Stream {
     /// What this stream has come to, in the shape the wire carries.
     fn totals(&self) -> Totals {
         Totals { extents: self.extents, logical: self.logical, compressed: self.compressed }
+    }
+
+    fn set_done(&mut self, done: StreamDone) -> common::Result<()> {
+        self.check_done(done)?;
+        self.records = done.records;
+        self.extents = done.totals.extents;
+        self.logical = done.totals.logical;
+        self.compressed = done.totals.compressed;
+        Ok(())
+    }
+
+    fn check_done(&self, done: StreamDone) -> common::Result<()> {
+        if !self.records.is_none() && self.records != done.records {
+            return Err(common::Error::new("sealed stream record count disagrees"));
+        }
+        if !self.records.is_none() && !self.logical.is_none() && self.logical != done.totals.logical
+        {
+            return Err(common::Error::new("sealed stream logical length disagrees"));
+        }
+        Ok(())
     }
 }
 
@@ -1196,7 +1217,7 @@ struct Gather {
     /// Set when any SN refused, so the whole answer fails rather than silently omitting extents
     /// the caller asked for.
     failed: Option<Resp>,
-    reply: Option<Reply>,
+    reply: Option<Respond>,
     /// What the object looked like when the asks went out, so the answer is built from one
     /// consistent view rather than re-read after the streams may have changed.
     head: Vec<Arg>,
@@ -1209,7 +1230,7 @@ struct Gather {
 
 struct BatchCountGather {
     left: usize,
-    reply: Option<Reply>,
+    reply: Option<Respond>,
     base: Vec<Arg>,
     runs: Vec<Option<ExtentReply>>,
     failed: Option<Resp>,
@@ -1228,6 +1249,12 @@ impl Respond {
         if let Some(done) = done {
             done(response);
         }
+    }
+}
+
+impl From<Reply> for Respond {
+    fn from(reply: Reply) -> Self {
+        Self::new(move |answer| reply.send(answer))
     }
 }
 
@@ -1402,68 +1429,24 @@ impl Service for DN {
             return self
                 .raft_rpc_async(Arc::clone(process), request, move |answer| reply.send(answer));
         }
-        if matches!(request.op(), Op::CreateObject | Op::BatchCreate) {
+        if request.op() == Op::ForwardRequest {
+            return self.receive_forward_async(Arc::clone(process), request, move |answer| {
+                reply.send(answer)
+            });
+        }
+        if SERVES.contains(&request.op()) {
+            if self.is_primary() {
+                return self.dispatch(process, request, reply.into());
+            }
             let dn = Arc::clone(self);
             let onward = Arc::clone(process);
             let local = request.clone();
             return self.forward_async(Arc::clone(process), &request, move |answer| match answer {
                 Some(answer) => reply.send(answer),
-                None => dn.create_request_async(
-                    &onward,
-                    &local,
-                    Respond::new(move |answer| reply.send(answer)),
-                ),
+                None => dn.dispatch(&onward, local, Respond::from(reply)),
             });
         }
-        match request.op() {
-            Op::SoftDeleteObject | Op::DeleteObject => {
-                reply.send(self.delete_object(process, &request))
-            }
-            Op::ObjectInfo => self.info(process, &request, None, reply),
-            Op::LocateStream => {
-                let (mut payload, rest) =
-                    match structure(&request.args(), Op::LocateStream, "a locate-stream request") {
-                        Ok(value) => value,
-                        Err(e) => {
-                            return reply.send(Resp::error(Status::BadRequest, e.to_string()));
-                        }
-                    };
-                let path = match payload.text() {
-                    Ok(path) => path,
-                    Err(e) => {
-                        return reply.send(Resp::error(Status::BadRequest, e.to_string()));
-                    }
-                };
-                let record = match payload.number_u64().and_then(ORoff::of_number) {
-                    Ok(record) => record,
-                    Err(e) => {
-                        return reply.send(Resp::error(Status::BadRequest, e.to_string()));
-                    }
-                };
-                let expect = match Expecting::read(&mut payload) {
-                    Ok(expect) => expect,
-                    Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
-                };
-                let include = match read_soft_deleted(&mut payload, rest) {
-                    Ok(value) => value,
-                    Err(error) => return reply.send(bad(error)),
-                };
-                let mut payload = StructWriter::new();
-                payload.text(&path);
-                payload.flag(expect.asked());
-                if expect.asked() {
-                    Want { expect, ..Want::plain() }.write(&mut payload);
-                }
-                let request =
-                    with_read_soft_deleted(Req::new(Op::ObjectInfo).structure(payload), include);
-                self.info(process, &request, Some(record), reply)
-            }
-            Op::ExtendObject => self.extend(process, &request, reply),
-            Op::ConcatObjects => self.concat_objects(process, &request, reply, Vec::new()),
-            Op::SealObject => self.seal_object(&request, reply),
-            Op::BatchInfo => self.begin_info_many(process, &request, reply),
-            _ => reply.send(server::unbuilt(process, SERVES, &request)),
-        }
+        reply.send(server::unbuilt(process, SERVES, &request));
     }
 
     fn status(&self, _process: &Process) -> Vec<String> {
@@ -1695,7 +1678,62 @@ impl DN {
         Ok(())
     }
 
-    fn seal_object(&self, request: &Req, reply: Reply) {
+    fn dispatch(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Respond) {
+        match request.op() {
+            Op::CreateObject | Op::BatchCreate => {
+                self.create_request_async(process, &request, reply)
+            }
+            Op::SoftDeleteObject | Op::DeleteObject => {
+                reply.send(self.delete_object(process, &request))
+            }
+            Op::ObjectInfo => self.info(process, &request, None, reply),
+            Op::LocateStream => {
+                let (mut payload, rest) =
+                    match structure(&request.args(), Op::LocateStream, "a locate-stream request") {
+                        Ok(value) => value,
+                        Err(e) => {
+                            return reply.send(Resp::error(Status::BadRequest, e.to_string()));
+                        }
+                    };
+                let path = match payload.text() {
+                    Ok(path) => path,
+                    Err(e) => {
+                        return reply.send(Resp::error(Status::BadRequest, e.to_string()));
+                    }
+                };
+                let record = match payload.number_u64().and_then(ORoff::of_number) {
+                    Ok(record) => record,
+                    Err(e) => {
+                        return reply.send(Resp::error(Status::BadRequest, e.to_string()));
+                    }
+                };
+                let expect = match Expecting::read(&mut payload) {
+                    Ok(expect) => expect,
+                    Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+                };
+                let include = match read_soft_deleted(&mut payload, rest) {
+                    Ok(value) => value,
+                    Err(error) => return reply.send(bad(error)),
+                };
+                let mut payload = StructWriter::new();
+                payload.text(&path);
+                payload.flag(expect.asked());
+                if expect.asked() {
+                    Want { expect, ..Want::plain() }.write(&mut payload);
+                }
+                let request =
+                    with_read_soft_deleted(Req::new(Op::ObjectInfo).structure(payload), include);
+                self.info(process, &request, Some(record), reply)
+            }
+            Op::ExtendObject => self.extend(process, &request, reply),
+            Op::ConcatObjects => self.concat_objects(process, &request, reply, Vec::new()),
+            Op::SealObject => self.seal_object(process, &request, reply),
+            Op::BatchInfo => self.begin_info_many(process, &request, reply),
+            _ => reply.send(server::unbuilt(process, SERVES, &request)),
+        }
+    }
+
+    fn seal_object(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
         let (mut payload, rest) =
             match structure(&request.args(), Op::SealObject, "a seal-object request") {
                 Ok(value) => value,
@@ -1709,42 +1747,48 @@ impl DN {
             Ok(stream) => stream,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
-        let records = match payload.sroff() {
-            Ok(records) => records,
+        let done = match StreamDone::read(&mut payload) {
+            Ok(done) => done,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
         if !rest.is_empty() || payload.done().is_err() {
             return reply
                 .send(Resp::error(Status::BadRequest, "seal-object has trailing arguments"));
         }
-        let mut state = self.state_write();
-        let DNState { object_table, stream_table } = &mut *state;
-        let Some(object) = object_table.get_mut(name.as_str()) else {
-            return reply.send(Resp::error(Status::NotFound, format!("no object {name}")));
+        let cmd = {
+            let state = self.state_read();
+            let Some(object) = state.object_table.get(name.as_str()) else {
+                return reply.send(Resp::error(Status::NotFound, format!("no object {name}")));
+            };
+            if !object.deletion.readable(false) {
+                return reply.send(bad("object is deleted"));
+            }
+            let Some(last_id) = object.streams.last().copied() else {
+                return reply.send(Resp::error(Status::BadRequest, "object has no stream"));
+            };
+            let last = &state.stream_table[last_id.get() as usize];
+            if last.id != stream {
+                return reply.send(bad("seal-object named a non-tail stream"));
+            }
+            DnSealCmd {
+                name,
+                object: object.id,
+                object_created: object.created,
+                stream,
+                stream_created: last.created,
+                done,
+                next: None,
+            }
         };
-        if !object.deletion.readable(false) {
-            return reply.send(bad("object is deleted"));
-        }
-        let Some(last_id) = object.streams.last().copied() else {
-            return reply.send(Resp::error(Status::BadRequest, "object has no stream"));
-        };
-        let last = &mut stream_table[last_id.get() as usize];
-        if last.id != stream {
-            return reply
-                .send(Resp::error(Status::BadRequest, "seal-object named a non-tail stream"));
-        }
-        if last.records.is_none() {
-            last.records = records;
-        } else if last.records != records {
-            return reply
-                .send(Resp::error(Status::BadRequest, "seal-object record count disagrees"));
-        }
-        let answer = object.args(stream_table, self.mine, self.dn, None);
-        drop(state);
-        match answer {
-            Some(args) => reply.send(Resp::from_args(Status::Ok, args).id(0)),
-            None => reply.send(Resp::error(Status::Internal, "sealed object has no description")),
-        }
+        let dn = Arc::clone(self);
+        let check = cmd.clone();
+        self.queue_seal(process, cmd, move |result| {
+            let answer = match result {
+                Ok(()) => dn.seal_answer(&check),
+                Err(error) => Resp::error(Status::Internal, error.to_string()),
+            };
+            reply.send(answer);
+        });
     }
     /// Make a new object from sealed source objects. Source stream rows are copied
     /// by reference; the new object gets one fresh, empty stream at the end so it
@@ -1753,7 +1797,7 @@ impl DN {
         self: &Arc<Self>,
         process: &Arc<Process>,
         request: &Req,
-        reply: Reply,
+        reply: Respond,
         known: ConcatTotals,
     ) {
         let _serial = self.deleting.lock().expect("deletion");
@@ -2116,7 +2160,7 @@ impl DN {
         self: &Arc<Self>,
         process: &Arc<Process>,
         request: Req,
-        reply: Reply,
+        reply: Respond,
         refresh: Vec<(String, SnId, StreamName)>,
         at: usize,
         mut known: ConcatTotals,
@@ -2730,14 +2774,14 @@ impl DN {
         Ok((by_sn, made))
     }
 
-    /// `(name, sealed stream, records)`: that stream is full, so give the object
+    /// `(name, sealed stream, totals)`: that stream is full, so give the object
     /// another one carrying on from where it stopped.
     ///
     /// **One request does the work.** Several appends find the stream full at once,
     /// so the first to arrive asks an SN and the rest park behind it — and because
     /// asking an SN is a round trip, they park rather than hold a worker.
-    fn extend(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Reply) {
-        let (name, sealed, records) = match extension(request) {
+    fn extend(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
+        let (name, sealed, done) = match extension(request) {
             Ok(extension) => extension,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
@@ -2779,12 +2823,7 @@ impl DN {
                     Next::Say(bad("object is deleted"))
                 }
                 Some(object) => {
-                    // Whoever names the stream that filled is the one that seals it in
-                    // the list; the rest are late and have nothing to record.
                     let ours = object.streams.last().is_some_and(|last| *last == sealed);
-                    if let Some(last) = object.streams.last_mut().filter(|_| ours) {
-                        stream_table[last.get() as usize].records = records;
-                    }
                     if object.append_in_progress() {
                         pending_event = Some(
                             self.pending_events
@@ -2793,18 +2832,20 @@ impl DN {
                         );
                         Next::Wait
                     } else if ours {
-                        // The sealed stream's count was just recorded above, so the object's
-                        // total is known and is where the next stream starts. Reserve enough
-                        // headroom for the one open stream that is about to be added.
-                        let first_record = object.records(stream_table);
-                        if first_record.number() >= OPEN_STREAM_RECORD_LIMIT {
+                        let last = &stream_table[sealed.get() as usize];
+                        let at = object.streams_from(stream_table).last().expect("tail stream").0;
+                        let first_record = at.plus(ORoff::from_stream(done.records));
+                        if !first_record
+                            .as_ref()
+                            .is_ok_and(|first| first.number() < OPEN_STREAM_RECORD_LIMIT)
+                        {
                             Next::Say(Resp::error(
                                 Status::BadRequest,
                                 "append would exceed the object record limit",
                             ))
                         } else {
                             self.pending_events.start(object.pending_key(), &object.localflags);
-                            Next::Ours(first_record)
+                            Next::Ours(object.named(self.mine), last.created)
                         }
                     } else {
                         // Somebody else extended past it already, so whatever is last
@@ -2829,84 +2870,121 @@ impl DN {
         match (next, carry) {
             (Next::Wait, _) => unreachable!("pending event was handled above"),
             (Next::Say(answer), Some(reply)) => reply.send(answer),
-            (Next::Ours(first_record), Some(reply)) => {
-                self.next_stream_for(process, name, first_record, reply)
+            (Next::Ours(object, stream_created), Some(reply)) => {
+                self.next_stream_for(process, name, object, sealed, stream_created, done, reply)
             }
             (_, None) => {}
         }
     }
 
-    /// Name a stream, have an SN record it, and add it to the object.
+    /// Seal the old stream and declare the new one in Raft, then ask its SN.
     fn next_stream_for(
         self: &Arc<Self>,
         process: &Arc<Process>,
         name: String,
-        first_record: ORoff,
-        mut reply: Reply,
+        object: ObjectName,
+        sealed: StreamId,
+        stream_created: TimeSec,
+        done: StreamDone,
+        reply: Respond,
     ) {
         let created = TimeSec::now();
         let stream = match self.reserve_stream() {
             Ok(id) => id,
-            Err(e) => return reply.send(self.gave_up(&name, Status::Internal, e.to_string())),
+            Err(e) => {
+                return reply.send(self.gave_up(&name, object, Status::Internal, e.to_string()));
+            }
         };
         let sn = match process.pick(ServiceKind::Sn) {
             Ok(sn) => sn.to_string(),
-            Err(e) => return reply.send(self.gave_up(&name, Status::Internal, e.to_string())),
+            Err(e) => {
+                return reply.send(self.gave_up(&name, object, Status::Internal, e.to_string()));
+            }
         };
         let sn_number =
             SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
         let stream_name = StreamName { range: self.mine, stream, created };
-        let ask = create_streams(std::slice::from_ref(&stream_name));
-
+        let cmd = DnSealCmd {
+            name: name.clone(),
+            object: object.object,
+            object_created: object.created,
+            stream: sealed,
+            stream_created,
+            done,
+            next: Some(DnNext { stream, sn: sn_number, created }),
+        };
         let dn = Arc::clone(self);
-        let named = sn.clone();
-        reply.about(format_args!("{name} stream {stream} on {named} from record {first_record}"));
-        let asked = process.ask(&sn, &ask, move |answer| {
-            if answer.status != Status::Ok {
-                let why = format!("{named} would not make a stream");
-                let failed = dn.gave_up(&name, answer.status, why);
-                return reply.send(failed);
+        let onward = Arc::clone(process);
+        let checked = cmd.clone();
+        self.queue_seal(process, cmd, move |result| {
+            if let Err(error) = result {
+                return reply.send(dn.gave_up(&name, object, Status::Internal, error.to_string()));
             }
-            let (event, answer) = {
-                let mut state = dn.state_write();
-                let DNState { object_table, stream_table } = &mut *state;
-                if let Some(object) = object_table.get_mut(name.as_str()) {
-                    stream_table
-                        .install(Stream::new(stream, sn_number, created))
-                        .expect("prechecked DN stream slot");
-                    object.streams.push(stream);
-                    let event = dn
-                        .pending_events
-                        .finish(object.pending_key(), &object.localflags)
-                        .expect("pending extension event");
-                    let answer = match object.args(stream_table, dn.mine, dn.dn, None) {
-                        Some(args) => Resp::from_args(Status::Ok, args).id(0),
-                        None => Resp::error(Status::Internal, format!("{name} has no stream")),
-                    };
-                    (Some(event), answer)
-                } else {
-                    (None, Resp::error(Status::Internal, format!("{name} has no stream")))
+            if dn.seal_answer(&checked).status != Status::Ok {
+                return reply.send(dn.gave_up(
+                    &name,
+                    object,
+                    Status::BadRequest,
+                    "rollover was not applied".into(),
+                ));
+            }
+            let ask = create_streams(std::slice::from_ref(&stream_name));
+            let named = sn.clone();
+            let failed_dn = Arc::clone(&dn);
+            let failed_name = name.clone();
+            let failed_reply = reply.clone();
+            let asked = onward.ask(&sn, &ask, move |answer| {
+                if answer.status != Status::Ok {
+                    let why = format!("{named} would not make a stream");
+                    let failed = dn.gave_up(&name, object, answer.status, why);
+                    return reply.send(failed);
                 }
-            };
-            dn.streams.fetch_add(1, Ordering::Relaxed);
-            if let Some(event) = event {
-                dn.wake(event, answer.clone());
+                let (event, answer) = {
+                    let mut state = dn.state_write();
+                    let DNState { object_table, stream_table } = &mut *state;
+                    if let Some(object) = object_table.get_mut(name.as_str()).filter(|held| {
+                        held.id == checked.object && held.created == checked.object_created
+                    }) {
+                        let event =
+                            dn.pending_events.finish(object.pending_key(), &object.localflags);
+                        let answer = match object.args(stream_table, dn.mine, dn.dn, None) {
+                            Some(args) => Resp::from_args(Status::Ok, args).id(0),
+                            None => Resp::error(Status::Internal, format!("{name} has no stream")),
+                        };
+                        (event, answer)
+                    } else {
+                        (None, Resp::error(Status::Internal, format!("{name} has no stream")))
+                    }
+                };
+                if let Some(event) = event {
+                    dn.wake(event, answer.clone());
+                }
+                reply.send(answer);
+            });
+            if let Err(e) = asked {
+                logw!("could not reach an SN", "sn {sn},{e}");
+                failed_reply.send(failed_dn.gave_up(
+                    &failed_name,
+                    object,
+                    Status::Internal,
+                    e.to_string(),
+                ));
             }
-            reply.send(answer);
         });
-        if let Err(e) = asked {
-            logw!("could not reach an SN", "sn {sn},{e}");
-        }
     }
 
     /// An extension that could not be made: stop claiming one is in flight, or
     /// everything waiting behind it waits for ever.
-    fn gave_up(&self, name: &str, status: Status, why: String) -> Resp {
+    fn gave_up(&self, name: &str, expected: ObjectName, status: Status, why: String) -> Resp {
         let event = {
             let mut state = self.state_write();
-            state.object_table.get_mut(name).and_then(|object| {
-                self.pending_events.finish(object.pending_key(), &object.localflags)
-            })
+            state
+                .object_table
+                .get_mut(name)
+                .filter(|object| object.id == expected.object && object.created == expected.created)
+                .and_then(|object| {
+                    self.pending_events.finish(object.pending_key(), &object.localflags)
+                })
         };
         let failed = Resp::error(status, why);
         if let Some(event) = event {
@@ -2920,7 +2998,7 @@ impl DN {
         process: &Arc<Process>,
         request: &Req,
         record: Option<ORoff>,
-        reply: Reply,
+        reply: Respond,
     ) {
         let (name, want, include) = if request.args().first().is_some_and(|arg| !arg.is_group()) {
             let (mut payload, rest) =
@@ -3058,7 +3136,7 @@ impl DN {
         from: ORoff,
         limit: u64,
         include: bool,
-        reply: Reply,
+        reply: Respond,
     ) {
         // Group by SN, keeping each stream's record to start from.
         // ⚠️ The whole name per stream, not the id: the SN keys streams by
@@ -3103,7 +3181,7 @@ impl DN {
     }
 
     /// Queue a waiter and keep the status gauge correct if completion races registration.
-    fn park_event(&self, event: Arc<ObjectEvent>, reply: Reply, counted: bool) {
+    fn park_event(&self, event: Arc<ObjectEvent>, reply: impl Into<Respond>, counted: bool) {
         if counted {
             self.parked.fetch_add(1, Ordering::Relaxed);
         }
@@ -3152,7 +3230,7 @@ impl DN {
     }
 
     /// Start a rich batch-info scatter.  The replies are intentionally not interpreted yet.
-    fn begin_info_many(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Reply) {
+    fn begin_info_many(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
         let (names, want) = match Self::read_batch_info(request) {
             Ok(value) => value,
             Err(answer) => return reply.send(answer),
@@ -3374,6 +3452,111 @@ fn validate_create_names(wanted: &[Wanted]) -> Result<(), Resp> {
 }
 
 impl DN {
+    /// Apply only to the object and stream named when the action was submitted.
+    /// Stale requests are no-ops; their callers check the result after application.
+    fn apply_seal_state(&self, state: &mut DNState, cmd: &DnSealCmd) -> common::Result<()> {
+        let DNState { object_table, stream_table } = state;
+        let Some(object) = object_table.get_mut(cmd.name.as_str()) else { return Ok(()) };
+        if object.id != cmd.object
+            || object.created != cmd.object_created
+            || !object.deletion.readable(false)
+            || object.streams.last().copied() != Some(cmd.stream)
+        {
+            return Ok(());
+        }
+        let Some(held) = stream_table.get(cmd.stream.get() as usize) else { return Ok(()) };
+        if held.id != cmd.stream
+            || held.created != cmd.stream_created
+            || held.check_done(cmd.done).is_err()
+        {
+            return Ok(());
+        }
+        if let Some(next) = cmd.next {
+            if next.stream.is_none() || next.sn.is_none() || !stream_table.can_reserve(next.stream)
+            {
+                return Err(common::Error::new("DN rollover stream slot is unavailable"));
+            }
+            let first =
+                object.streams_from(stream_table).last().map(|(at, _)| at).unwrap_or(ORoff::ZERO);
+            let Ok(end) = first.plus(ORoff::from_stream(cmd.done.records)) else {
+                return Ok(());
+            };
+            if end.number() >= OPEN_STREAM_RECORD_LIMIT {
+                return Ok(());
+            }
+            stream_table
+                .install(Stream::new(next.stream, next.sn, next.created))
+                .map_err(|error| common::Error::new(error.to_string()))?;
+            object.streams.push(next.stream);
+            self.next_stream.fetch_max(next.stream.get() as u64 + 1, Ordering::Relaxed);
+            self.streams.fetch_add(1, Ordering::Relaxed);
+        }
+        stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
+        Ok(())
+    }
+
+    fn queue_seal(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        cmd: DnSealCmd,
+        finish: impl FnOnce(common::Result<()>) + Send + 'static,
+    ) {
+        let fields = match raft::codec::encode(&cmd) {
+            Ok(fields) => fields,
+            Err(error) => return finish(Err(error)),
+        };
+        let action = raft::Action::new(Op::DnSealStream, fields);
+        let dn = Arc::clone(self);
+        let workers = process.worker_queue();
+        self.queue_client_async(action, move |proposal| match proposal {
+            Ok(index) => dn.when_applied(index, move |result| workers.run(move || finish(result))),
+            Err(error) => workers.run(move || finish(Err(error))),
+        });
+    }
+
+    /// Verify that this action applied, rather than a concurrent replacement winning.
+    fn seal_answer(&self, cmd: &DnSealCmd) -> Resp {
+        let state = self.state_read();
+        let Some(object) = state.object_table.get(cmd.name.as_str()) else {
+            return Resp::error(Status::NotFound, format!("no object {}", cmd.name));
+        };
+        if object.id != cmd.object
+            || object.created != cmd.object_created
+            || !object.deletion.readable(false)
+            || !object.streams.contains(&cmd.stream)
+        {
+            return bad("object changed while sealing");
+        }
+        let Some(held) = state.stream_table.get(cmd.stream.get() as usize) else {
+            return bad("sealed stream disappeared");
+        };
+        if held.id != cmd.stream
+            || held.created != cmd.stream_created
+            || held.records != cmd.done.records
+            || held.logical != cmd.done.totals.logical
+        {
+            return bad("sealed stream totals disagree");
+        }
+        if let Some(next) = cmd.next {
+            let installed = state.stream_table.get(next.stream.get() as usize);
+            if !object.streams.contains(&next.stream)
+                || !installed.is_some_and(|stream| {
+                    stream.id == next.stream
+                        && stream.created == next.created
+                        && stream.sn == next.sn
+                })
+            {
+                return bad("rollover did not declare the next stream");
+            }
+        } else if object.streams.last().copied() != Some(cmd.stream) {
+            return bad("seal-object named a non-tail stream");
+        }
+        match object.args(&state.stream_table, self.mine, self.dn, None) {
+            Some(args) => Resp::from_args(Status::Ok, args).id(0),
+            None => Resp::error(Status::Internal, "sealed object has no description"),
+        }
+    }
+
     /// Declare objects and their initial streams together in DN's committed state.
     #[cfg(test)]
     fn apply_create(&self, cmd: DnCreateCmd) -> common::Result<Option<CreateReject>> {
@@ -3890,6 +4073,61 @@ struct DnCreateCmd {
     flags: AppendFlags,
 }
 
+/// Seal a stream and, on rollover, declare its successor in the same action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DnSealCmd {
+    name: String,
+    object: ObjectId,
+    object_created: TimeSec,
+    stream: StreamId,
+    stream_created: TimeSec,
+    done: StreamDone,
+    next: Option<DnNext>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DnNext {
+    stream: StreamId,
+    sn: SnId,
+    created: TimeSec,
+}
+
+impl Wire for DnSealCmd {
+    fn write(&self, w: &mut StructWriter) {
+        w.nested(Op::DnSealStream, |w| {
+            w.text(&self.name);
+            w.number_u32(self.object.get());
+            w.time_sec(self.object_created);
+            w.stream_id(self.stream);
+            w.time_sec(self.stream_created);
+            self.done.write(w);
+            w.flag(self.next.is_some());
+            if let Some(next) = self.next {
+                w.stream_id(next.stream);
+                w.sn_id(next.sn);
+                w.time_sec(next.created);
+            }
+        });
+    }
+
+    fn read(r: &mut common::StructReader<'_>) -> common::Result<Self> {
+        r.nested(Op::DnSealStream, "DN seal action", |r| {
+            let name = r.text()?;
+            let object = ObjectId::new(r.number_u32()?);
+            let object_created = r.time_sec()?;
+            let stream = r.stream_id()?;
+            let stream_created = r.time_sec()?;
+            let done = StreamDone::read(r)?;
+            let next = if r.flag()? {
+                Some(DnNext { stream: r.stream_id()?, sn: r.sn_id()?, created: r.time_sec()? })
+            } else {
+                None
+            };
+            Ok(Self { name, object, object_created, stream, stream_created, done, next })
+        })
+    }
+}
+
 impl Wire for DnCreateCmd {
     fn write(&self, w: &mut StructWriter) {
         w.nested(Op::DnCreate, |w| {
@@ -3966,7 +4204,7 @@ fn create_streams(names: &[StreamName]) -> Req {
     Req::new(Op::CreateStream).structure(payload)
 }
 
-fn extension(request: &Req) -> common::Result<(String, StreamId, SRoff)> {
+fn extension(request: &Req) -> common::Result<(String, StreamId, StreamDone)> {
     let (mut payload, rest) =
         structure(&request.args(), Op::ExtendObject, "an extend-object request")?;
     if !rest.is_empty() {
@@ -3974,9 +4212,9 @@ fn extension(request: &Req) -> common::Result<(String, StreamId, SRoff)> {
     }
     let name = payload.text()?;
     let sealed = payload.stream_id()?;
-    let records = payload.sroff()?;
+    let done = StreamDone::read(&mut payload)?;
     payload.done()?;
-    Ok((name, sealed, records))
+    Ok((name, sealed, done))
 }
 
 impl Host for DN {
@@ -3991,6 +4229,10 @@ impl Host for DN {
         _done: &mut Vec<Self::Done>,
     ) -> common::Result<()> {
         match action.op {
+            Op::DnSealStream => {
+                let cmd: DnSealCmd = raft::codec::decode(&action.fields)?;
+                self.apply_seal_state(state, &cmd)
+            }
             Op::DnCreate => {
                 let cmd: DnCreateCmd = raft::codec::decode(&action.fields)?;
                 let id = cmd
@@ -4103,11 +4345,11 @@ impl Host for DN {
         let Some(dn) = self.service_arc() else {
             return done(Resp::error(Status::Internal, "DN Raft host stopped"));
         };
-        dn.create_request_async(&process, &request, Respond::new(done));
+        dn.dispatch(&process, request, Respond::new(done));
     }
 
     fn forwardable(&self, op: Op) -> bool {
-        matches!(op, Op::CreateObject | Op::BatchCreate)
+        !matches!(op, Op::Raft | Op::ForwardRequest) && SERVES.contains(&op)
     }
 
     fn registered_endpoint(&self, _name: &str) -> Option<std::net::SocketAddr> {
@@ -4356,7 +4598,9 @@ mod tests {
         assert!(dn.look("/raft/one").is_some());
         assert!(dn.look("/raft/two").is_some());
         let status = dn.raft_status();
+        assert!(dn.is_primary());
         dn.stop_raft().unwrap();
+        assert!(!dn.is_primary());
         assert!(ready, "single-member DN Raft did not apply its no-op entry: {status}");
     }
 
@@ -4639,12 +4883,101 @@ mod tests {
     fn rollover_reads_a_32_bit_stream_id_and_a_64_bit_record_count() {
         let stream = StreamId::new(0x1234_5678);
         let records = SRoff::new((1 << 32) + 20);
+        let done = StreamDone {
+            records,
+            totals: Totals {
+                extents: ExtentId::new(2),
+                logical: SLoff::new(30),
+                compressed: SCoff::new(40),
+            },
+        };
         let mut payload = StructWriter::new();
         payload.text("/x");
         payload.stream_id(stream);
-        payload.sroff(records);
+        done.write(&mut payload);
         let request = Req::new(Op::ExtendObject).structure(payload);
-        assert_eq!(extension(&request).unwrap(), ("/x".to_string(), stream, records));
+        assert_eq!(extension(&request).unwrap(), ("/x".to_string(), stream, done));
+    }
+
+    #[test]
+    fn seal_updates_count_and_lengths_together() {
+        let mut stream = Stream::new(StreamId::FIRST, SnId::FIRST, TimeSec::new(1));
+        stream.logical = SLoff::new(1); // A stale value while growing is allowed.
+        let done = StreamDone {
+            records: SRoff::new(4),
+            totals: Totals {
+                extents: ExtentId::new(2),
+                logical: SLoff::new(3),
+                compressed: SCoff::new(195),
+            },
+        };
+        stream.set_done(done).unwrap();
+        assert_eq!((stream.records, stream.totals()), (done.records, done.totals));
+        let mut changed = done;
+        changed.totals.compressed = SCoff::new(100);
+        stream.set_done(changed).unwrap(); // Compression can change after seal.
+        changed.totals.logical = SLoff::new(4);
+        assert!(stream.set_done(changed).is_err());
+        assert_eq!(stream.logical, SLoff::new(3));
+    }
+
+    #[test]
+    fn raft_rollover_seals_and_declares_together() {
+        let dn = DN::new(testing::dn_config(), DnId::FIRST, RangeId::FIRST);
+        let row = DnCreateRow {
+            name: "/x".into(),
+            id: ObjectId::new(4),
+            keyed: false,
+            framing: Framing::Bytes,
+            created: TimeSec::new(5),
+            stream: StreamId::new(7),
+            sn: SnId::new(1),
+        };
+        dn.apply_create(DnCreateCmd { rows: vec![row], flags: AppendFlags::default() }).unwrap();
+        let cmd = DnSealCmd {
+            name: "/x".into(),
+            object: ObjectId::new(4),
+            object_created: TimeSec::new(5),
+            stream: StreamId::new(7),
+            stream_created: TimeSec::new(5),
+            done: StreamDone {
+                records: SRoff::new(4),
+                totals: Totals {
+                    extents: ExtentId::new(1),
+                    logical: SLoff::new(3),
+                    compressed: SCoff::new(195),
+                },
+            },
+            next: Some(DnNext {
+                stream: StreamId::new(8),
+                sn: SnId::new(2),
+                created: TimeSec::new(6),
+            }),
+        };
+        let fields = raft::codec::encode(&cmd).unwrap();
+        let read: DnSealCmd = raft::codec::decode(&fields).unwrap();
+        assert_eq!(read, cmd);
+        {
+            let mut state = dn.state_write();
+            let mut stale = read.clone();
+            stale.stream_created = TimeSec::new(4);
+            dn.apply_seal_state(&mut state, &stale).unwrap();
+            assert_eq!(state.object_table.get("/x").unwrap().streams, [StreamId::new(7)]);
+            assert!(state.stream_table[7].records.is_none());
+            dn.apply_seal_state(&mut state, &read).unwrap();
+            assert_eq!(
+                state.object_table.get("/x").unwrap().streams,
+                [StreamId::new(7), StreamId::new(8)]
+            );
+            assert_eq!(
+                (state.stream_table[7].records, state.stream_table[7].totals()),
+                (cmd.done.records, cmd.done.totals)
+            );
+            assert!(state.stream_table[8].records.is_none());
+            dn.apply_seal_state(&mut state, &read).unwrap();
+            assert_eq!(state.object_table.get("/x").unwrap().streams.len(), 2);
+        }
+        assert_eq!(dn.seal_answer(&cmd).status, Status::Ok);
     }
 
     #[test]

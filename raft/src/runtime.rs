@@ -3,7 +3,6 @@ use crate::execution::Application;
 use crate::{Action, Answer, Command, Entry, Members, Membership, Node, Role, Rpc, State};
 use crate::{Member, MemberId, MemberNames, Retirement, Storage, UNASSIGNED};
 use crate::{application, journal, lease, raft, random_bytes};
-use common::Arg;
 use common::config::{Messaging, RaftConfig};
 use common::server::{self, Process};
 use common::time::TimeSec;
@@ -34,7 +33,8 @@ const CLIENT_INTERVAL: Duration = Duration::ZERO;
 const CLIENT_BYTES: usize = 64 * 1024;
 // Fixed framing for an encoded Raft Entry containing a Client action list.
 const CLIENT_ENTRY_BYTES: usize = 39;
-const CLIENT_ACTION_BYTES: usize = 6;
+// Action tag, submitted time, and fields length precede the fields.
+const CLIENT_ACTION_BYTES: usize = 14;
 // Applied progress wakes waiters; this only rechecks leadership and failures.
 const APPLY_TICK: Duration = Duration::from_millis(100);
 struct ApplyWatch {
@@ -207,6 +207,7 @@ pub struct Runtime<S> {
     pub snapshot_task: Mutex<()>,
     pub transport: Option<common::peer::Peers>,
     pub ready: AtomicBool,
+    primary: Arc<AtomicBool>,
     pub readiness_requests: Mutex<BTreeSet<MemberId>>,
     pub proposing: Mutex<()>,
     client_proposals: Mutex<Vec<ClientProposal>>,
@@ -239,6 +240,10 @@ impl<S: Default + Application> Runtime<S> {
 }
 
 impl<S> Runtime<S> {
+    pub fn is_primary(&self) -> bool {
+        self.primary.load(Ordering::Acquire) && !self.snapshot_stopping.load(Ordering::Acquire)
+    }
+
     /// Construct a runtime around application state that needs configuration to build.
     pub fn with_state(runtime: Settings, mut node: Node, options: Options, initial: S) -> Self
     where
@@ -263,7 +268,9 @@ impl<S> Runtime<S> {
             )
         });
         let (execution_wake, execution_receive) = std::sync::mpsc::sync_channel(1);
+        let primary = node.primary_flag();
         Self {
+            primary,
             execution_wake,
             execution_receive: Mutex::new(Some(execution_receive)),
             applying: AtomicBool::new(applying),
@@ -699,7 +706,6 @@ pub enum Message {
     JournalTip { index: u64, term: u64 },
     CheckpointStart,
     Client(crate::Action),
-    Forward { op: u16, payload: common::MessageBytes, depth: u8 },
 }
 pub struct Packet {
     member: Sender,
@@ -758,12 +764,7 @@ pub fn needs_request_worker(request: &Req) -> bool {
     }
     raft_request_payload(request)
         .and_then(|(_, bytes)| crate::codec::decode_message::<Packet>(&bytes))
-        .is_ok_and(|p| {
-            matches!(
-                p.message,
-                Message::Forward { .. } | Message::Checkpoint { .. } | Message::Client(_)
-            )
-        })
+        .is_ok_and(|p| matches!(p.message, Message::Checkpoint { .. } | Message::Client(_)))
 }
 
 fn raft_request_payload(request: &Req) -> Result<(String, MessagePayload)> {
@@ -776,6 +777,32 @@ fn raft_request_payload(request: &Req) -> Result<(String, MessagePayload)> {
     let bytes = payload.raw_message_bytes(length)?;
     payload.done()?;
     Ok((sender, bytes.into()))
+}
+
+/// Forward ordinary application messages outside the Raft protocol.
+fn make_forward(sender: &str, request: &Req) -> Req {
+    let mut bytes = Vec::new();
+    request.encode(&mut bytes);
+    Req::new(Op::ForwardRequest).text(sender).bytes(bytes)
+}
+
+fn read_forward(request: &Req) -> Result<(String, Req)> {
+    let (mut payload, rest) = structure(request.args(), Op::ForwardRequest, "a forwarded request")?;
+    if !rest.is_empty() {
+        return Err(Error::new("forwarded request has trailing arguments"));
+    }
+    let sender = payload.text()?;
+    let bytes = payload.bytes()?;
+    payload.done()?;
+    Ok((sender, Req::decode(&bytes)?))
+}
+
+fn forward_member(node: &Node, sender: &str) -> bool {
+    let membership = node.state().membership();
+    membership
+        .members()
+        .iter()
+        .any(|slot| membership.identities.get(slot).is_some_and(|member| member.process == sender))
 }
 
 fn binary<T: crate::codec::Wire>(value: &T) -> Result<Vec<u8>> {
@@ -2144,15 +2171,7 @@ pub trait Host:
         target: Option<MemberId>,
         message: Message,
     ) -> Result<Resp> {
-        let timeout = if matches!(message, Message::Forward { .. }) {
-            self.options
-                .raft
-                .election_max_ms
-                .saturating_mul(2)
-                .saturating_add(self.options.raft.request_timeout_ms)
-        } else {
-            self.options.raft.request_timeout_ms
-        };
+        let timeout = self.options.raft.request_timeout_ms;
         let request = self.raft_request(target, message)?;
         self.transport
             .as_ref()
@@ -2233,6 +2252,9 @@ pub trait Host:
         Ok(connection)
     }
     fn forward(&self, request: &Req) -> Option<Resp> {
+        if self.is_primary() {
+            return None;
+        }
         let (local, target) = match self.on_raft(|_, node| {
             Ok((
                 node.role == Role::Leader,
@@ -2248,23 +2270,23 @@ pub trait Host:
         let Some(id) = target else {
             return Some(error("Raft has no known Raft leader"));
         };
-        let [arg] = request.args() else {
-            return Some(error("expected structured Raft request"));
-        };
-        if arg.is_group() {
-            return Some(error("expected structured Raft request"));
-        }
-        Some(
-            self.send_raft(
-                &id,
-                Message::Forward {
-                    op: request.op().code(),
-                    payload: arg.bytes().clone().into(),
-                    depth: arg.depth,
-                },
-            )
-            .unwrap_or_else(error),
-        )
+        let forwarded = make_forward(&self.runtime.name, request);
+        let response = (|| -> Result<Resp> {
+            let name = self.peer_name(id)?;
+            let connection = self
+                .transport
+                .as_ref()
+                .ok_or_else(|| Error::new("no transport"))?
+                .get(&name, || self.member_address(&name))?;
+            let timeout = self
+                .options
+                .raft
+                .election_max_ms
+                .saturating_mul(2)
+                .saturating_add(self.options.raft.request_timeout_ms);
+            connection.call_timeout(&forwarded, Duration::from_millis(timeout))
+        })();
+        Some(response.unwrap_or_else(error))
     }
     /// Forward a client request without holding its server worker for the response.
     /// The local-leader check and outgoing request construction do not wait for a
@@ -2275,6 +2297,10 @@ pub trait Host:
         request: &Req,
         done: impl FnOnce(Option<Resp>) + Send + 'static,
     ) {
+        if self.is_primary() {
+            done(None);
+            return;
+        }
         enum Plan {
             Local,
             Remote { name: String, request: Req },
@@ -2294,12 +2320,6 @@ pub trait Host:
                     .leader
                     .filter(|id| node.state().membership().members().contains(id))
                     .ok_or_else(|| Error::new("Raft has no known Raft leader"))?;
-                let [arg] = request.args() else {
-                    return Err(Error::new("expected structured Raft request"));
-                };
-                if arg.is_group() {
-                    return Err(Error::new("expected structured Raft request"));
-                }
                 let name = node
                     .state()
                     .membership()
@@ -2309,12 +2329,7 @@ pub trait Host:
                     .map(|member| member.process.clone())
                     .or_else(|| host.runtime.founders.get(&id).cloned())
                     .ok_or_else(|| Error::new("unknown member index"))?;
-                let message = Message::Forward {
-                    op: request.op().code(),
-                    payload: arg.bytes().clone().into(),
-                    depth: arg.depth,
-                };
-                let outbound = host.raft_request_for_node(node, Some(id), message)?;
+                let outbound = make_forward(&host.runtime.name, &request);
                 Ok(Plan::Remote { name, request: outbound })
             },
             move |result| {
@@ -2348,6 +2363,61 @@ pub trait Host:
             },
         );
     }
+
+    /// Handle an application-level forward only while this member is primary.
+    fn receive_forward(&self, process: &Process, request: &Req) -> Resp {
+        let (sender, inner) = match read_forward(request) {
+            Ok(value) => value,
+            Err(error) => return Resp::error(Status::BadRequest, error.to_string()),
+        };
+        let allowed = self.on_raft(move |host, node| {
+            Ok(node.role == Role::Leader
+                && (host.runtime.admitted.contains(&sender)
+                    || host.runtime.founders.values().any(|name| name == &sender))
+                && forward_member(node, &sender))
+        });
+        if !matches!(allowed, Ok(true)) || !self.forwardable(inner.op()) {
+            return Resp::error(
+                Status::BadRequest,
+                "forward target is not the primary or sender is not admitted",
+            );
+        }
+        self.dispatch_forwarded(process, &inner)
+    }
+
+    fn receive_forward_async(
+        self: &Arc<Self>,
+        process: Arc<Process>,
+        request: Req,
+        done: impl FnOnce(Resp) + Send + 'static,
+    ) {
+        let (sender, inner) = match read_forward(&request) {
+            Ok(value) => value,
+            Err(error) => return done(Resp::error(Status::BadRequest, error.to_string())),
+        };
+        let op = inner.op();
+        let host = Arc::clone(self);
+        self.on_raft_callback(
+            move |host, node| {
+                Ok(node.role == Role::Leader
+                    && host.forwardable(op)
+                    && (host.runtime.admitted.contains(&sender)
+                        || host.runtime.founders.values().any(|name| name == &sender))
+                    && forward_member(node, &sender))
+            },
+            move |result| {
+                let worker = Arc::clone(&process);
+                worker.run(move || match result {
+                    Ok(true) => host.dispatch_forwarded_async(process, inner, Box::new(done)),
+                    Ok(false) => done(Resp::error(
+                        Status::BadRequest,
+                        "forward target is not the primary or sender is not admitted",
+                    )),
+                    Err(error) => done(Resp::error(Status::Internal, error.to_string())),
+                });
+            },
+        );
+    }
     /// Answer a Raft RPC, allowing a forwarded client request to continue without
     /// keeping the server worker while the leader applies it.
     fn raft_rpc_async(
@@ -2364,7 +2434,6 @@ pub trait Host:
             Ok(packet) => packet,
             Err(error) => return done(Resp::error(Status::Internal, error.to_string())),
         };
-        let wait_for_journal = !matches!(&packet.message, Message::Forward { .. });
         let packet_sender = sender.clone();
         let done: Arc<Mutex<Option<Box<dyn FnOnce(Resp) + Send>>>> =
             Arc::new(Mutex::new(Some(Box::new(done))));
@@ -2374,7 +2443,7 @@ pub trait Host:
             move |host, node| {
                 let mut deferred = None;
                 let response = host.raft_packet(node, &packet_sender, packet, &mut deferred);
-                let fence = wait_for_journal.then(|| node.journal.fence()).flatten();
+                let fence = node.journal.fence();
                 Ok((response, deferred, fence))
             },
             move |result| {
@@ -2407,38 +2476,6 @@ pub trait Host:
                                         Some(Resp::error(Status::Internal, error.to_string()))
                                     }
                                     Ok(response) => match deferred {
-                                        Some(Deferred::Message(Message::Forward {
-                                            op,
-                                            payload,
-                                            depth,
-                                        })) => match Op::from_code(op) {
-                                            Ok(op) => {
-                                                let forward_reply = Arc::clone(&reply);
-                                                runtime.dispatch_forwarded_async(
-                                                    Arc::clone(&process),
-                                                    Req {
-                                                        id: 0,
-                                                        payload: Arg::new(
-                                                            op,
-                                                            payload.into(),
-                                                            depth,
-                                                        ),
-                                                    },
-                                                    Box::new(move |answer| {
-                                                        if let Some(done) =
-                                                            take_callback(&forward_reply)
-                                                        {
-                                                            done(answer);
-                                                        }
-                                                    }),
-                                                );
-                                                None
-                                            }
-                                            Err(error) => Some(Resp::error(
-                                                Status::Internal,
-                                                error.to_string(),
-                                            )),
-                                        },
                                         Some(Deferred::Message(Message::Client(action))) => Some(
                                             runtime
                                                 .receive_client(&process, action)
@@ -2490,13 +2527,6 @@ pub trait Host:
             match deferred {
                 Some(Deferred::Message(Message::Client(action))) => {
                     self.receive_client(process, action)
-                }
-                Some(Deferred::Message(Message::Forward { op, payload, depth })) => {
-                    let op = Op::from_code(op)?;
-                    Ok(self.dispatch_forwarded(
-                        process,
-                        &Req { id: 0, payload: Arg::new(op, payload.into(), depth) },
-                    ))
                 }
                 Some(Deferred::Read(read)) => Ok(Resp::bytes(read.wait()?)),
                 None => Ok(response),
@@ -2854,22 +2884,6 @@ pub trait Host:
                 *deferred = Some(Deferred::Message(Message::Client(action)));
                 Ok(Resp::ok())
             }
-            Message::Forward { op, payload, depth } => {
-                let op = Op::from_code(op)?;
-                if node.role != Role::Leader {
-                    return Err(Error::new("forward target is no longer Raft leader"));
-                }
-                let request = Req { id: 0, payload: Arg::new(op, payload.clone().into(), depth) };
-                if !self.forwardable(op) {
-                    return Err(Error::new("operation cannot be forwarded through Raft"));
-                }
-                *deferred = Some(Deferred::Message(Message::Forward {
-                    op: request.op().code(),
-                    payload,
-                    depth,
-                }));
-                Ok(Resp::ok())
-            }
         }
     }
     fn change_members(&self, request: &Req) -> Resp {
@@ -3141,6 +3155,7 @@ pub trait Host:
         Ok(())
     }
     fn stop_raft(&self) -> Result<()> {
+        self.primary.store(false, Ordering::Release);
         self.snapshot_stopping.store(true, Ordering::SeqCst);
         self.wake_execution();
         loop {
@@ -3591,11 +3606,6 @@ impl crate::codec::Wire for Message {
             Self::Client(value) => w.nested(common::Op::RaftMessageClient, |w| {
                 value.write(w);
             }),
-            Self::Forward { op, payload, depth } => w.nested(common::Op::RaftMessageForward, |w| {
-                op.write(w);
-                payload.write(w);
-                depth.write(w);
-            }),
         }
     }
     fn read(r: &mut common::StructReader<'_>) -> common::Result<Self> {
@@ -3627,11 +3637,6 @@ impl crate::codec::Wire for Message {
             }
             common::Op::RaftMessageCheckpointStart => Ok(Self::CheckpointStart),
             common::Op::RaftMessageClient => Ok(Self::Client(Wire::read(r)?)),
-            common::Op::RaftMessageForward => Ok(Self::Forward {
-                op: Wire::read(r)?,
-                payload: Wire::read(r)?,
-                depth: Wire::read(r)?,
-            }),
             _ => Err(common::Error::new("unexpected Message tag")),
         })
     }
@@ -3847,18 +3852,24 @@ mod tests {
         })));
         let transfer =
             needs_request_worker(&packet(Message::Client(crate::Action::new(Op::Ping, vec![]))));
-        let forwarded = needs_request_worker(&packet(Message::Forward {
-            op: Op::Ping.code(),
-            payload: common::MessageBytes::new(),
-            depth: 0,
-        }));
         assert!(all_clients);
         assert!(unknown_client);
 
         assert!(!registration);
         assert!(!consensus);
         assert!(transfer);
-        assert!(forwarded);
+    }
+    #[test]
+    fn forward_envelope_preserves_grouped_requests() {
+        let request = Req::from_args(
+            Op::CompoundReq,
+            vec![Req::new(Op::ObjectInfo).text("/x").payload, Req::new(Op::Ping).payload],
+        )
+        .id(17);
+        let forwarded = make_forward("DN1", &request);
+        let (sender, decoded) = read_forward(&forwarded).unwrap();
+        assert_eq!(sender, "DN1");
+        assert_eq!(decoded, request);
     }
     #[test]
     fn apply_watch_wakes_waiters_without_losing_early_signals() {

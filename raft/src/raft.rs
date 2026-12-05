@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Index;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Stable process identities within this ring. Endpoints are discovered, never voted on.
 // Low 32 bits are the logical slot; high 32 bits distinguish replacements.
@@ -1698,6 +1698,8 @@ pub struct Node<S: Storage = Journal> {
     pub identity: Option<common::ring::MemberIdentity>,
     pub journal: S,
     pub role: Role,
+    /// Lock-free admission hint, cleared before leaving the primary role.
+    primary: Arc<AtomicBool>,
     pub repairing: bool,
     pub leader: Option<MemberId>,
     pub votes: Members,
@@ -1739,6 +1741,7 @@ impl<S: Storage> Node<S> {
             repairing: journal.history_repair_required(),
             journal,
             role: Role::Follower,
+            primary: Arc::new(AtomicBool::new(false)),
             leader: None,
             votes: BTreeSet::new(),
             campaign_deadline: None,
@@ -2061,6 +2064,7 @@ impl<S: Storage> Node<S> {
         }
     }
     fn stop_primary(&mut self) -> Result<()> {
+        self.primary.store(false, Ordering::Release);
         self.role = Role::Stopped;
         self.lease.reset();
         self.leader = None;
@@ -2213,8 +2217,13 @@ impl<S: Storage> Node<S> {
                 .collect();
             self.matched.clear();
             self.advance()?;
+            self.primary.store(true, Ordering::Release);
         }
         Ok(())
+    }
+
+    pub(crate) fn primary_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.primary)
     }
     pub fn propose(&mut self, mut command: Command) -> Result<u64> {
         let submitted_at = common::time::TimeSec::now();
@@ -3880,6 +3889,8 @@ pub mod tests {
         };
         for trigger in 0..7 {
             let mut node = leader();
+            let primary = node.primary_flag();
+            assert!(primary.load(Ordering::Acquire));
             let old_term = node.state().term;
             let before = node.journal.records.len();
             let higher = old_term + 1;
@@ -3925,6 +3936,7 @@ pub mod tests {
                 _ => node.campaign(),
             };
             let stopped = node.role;
+            assert!(!primary.load(Ordering::Acquire));
             let delayed_proposal = node.propose(Command::Noop);
             let delayed_campaign = node.campaign();
             let delayed_rpc = node.receive(

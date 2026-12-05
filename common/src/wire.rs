@@ -299,7 +299,6 @@ ops! {
     RaftMessageJournal = 125, "raftmessagejournal";
     RaftMessageCheckpointStart = 126, "raftmessagecheckpointstart";
     RaftMessageClient = 127, "raftmessageclient";
-    RaftMessageForward = 128, "raftmessageforward";
     RaftSenderSlot = 129, "raftsenderslot";
     RaftSenderApplicant = 130, "raftsenderapplicant";
 
@@ -410,6 +409,9 @@ ops! {
     EnInstanceSyncUpdate = 237, "en-instance-sync-update";
     SnCkEnDiskPending = 238, "sn-checkpoint-en-disk-pending";
     SnCkEnDiskFrameSync = 230, "sn-checkpoint-en-disk-frame-sync";
+    StreamDone = 239, "stream-done";
+    DnSealStream = 240, "dn-seal-stream-action";
+    ForwardRequest = 241, "forward-request";
 }
 
 impl std::fmt::Display for Op {
@@ -1220,8 +1222,7 @@ impl Req {
         encode_arg(&self.payload, out)
     }
 
-    #[cfg(test)]
-    fn decode(payload: &[u8]) -> Result<Req> {
+    pub fn decode(payload: &[u8]) -> Result<Req> {
         Self::decode_from(payload, payload.len())
     }
 

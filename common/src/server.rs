@@ -646,6 +646,20 @@ fn read_loop<S: Service>(
                     }
                     _ => false,
                 },
+                Op::ForwardRequest => {
+                    match structure(request.args(), Op::ForwardRequest, "a forwarded request")
+                        .and_then(|(mut payload, _)| payload.text())
+                    {
+                        Ok(sender) => {
+                            process
+                                .cluster
+                                .service(&sender)
+                                .is_some_and(|entry| entry.kind == process.entry.kind)
+                                && auth.permits(input.peer_key(), &sender)
+                        }
+                        _ => false,
+                    }
+                }
                 Op::Register => Peer::from_args(&request.args())
                     .is_ok_and(|peer| auth.permits(input.peer_key(), &peer.identity)),
                 Op::SnMasterKey | Op::EnMasterKey => process

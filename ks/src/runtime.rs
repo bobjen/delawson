@@ -428,10 +428,10 @@ impl Host for Ks {
         }
     }
     fn dispatch_forwarded(&self, process: &Process, request: &Req) -> Resp {
-        if request.op() == Op::Register {
-            self.register_request(process, request, false)
-        } else {
-            self.client_request(process, request, false)
+        match request.op() {
+            Op::Register => self.register_request(process, request, false),
+            Op::Lookup => self.lookup(request),
+            _ => self.client_request(process, request, false),
         }
     }
     fn forwardable(&self, op: Op) -> bool {
@@ -442,6 +442,9 @@ impl Host for Ks {
                 | Op::EnMasterKey
                 | Op::RotateMasterKey
                 | Op::RaftMembers
+                | Op::Lookup
+                | Op::Registry
+                | Op::AssignPeers
         )
     }
     fn registered_endpoint(&self, name: &str) -> Option<std::net::SocketAddr> {
