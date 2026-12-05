@@ -266,7 +266,12 @@ impl Ks {
         Ok(())
     }
     pub fn initial_key(&self, node: &mut Node) -> Result<()> {
-        if node.role != Role::Leader || node.state().last() != node.state().commit {
+        if node.role != Role::Leader
+            || !self.keys_loaded.load(Ordering::SeqCst)
+            || self.application_generation.load(Ordering::SeqCst) != node.state().generation
+            || self.applied() < node.state().commit
+            || node.state().last() != node.state().commit
+        {
             return Ok(());
         }
         let application_has_key = match self.global_lock.try_read() {
@@ -380,6 +385,22 @@ impl Host for Ks {
         {
             process.request_stop();
         }
+    }
+    fn application_available(&self) -> bool {
+        self.keys_loaded.load(Ordering::SeqCst)
+    }
+    fn application_disabled(&self) {
+        self.keys_loaded.store(false, Ordering::SeqCst);
+    }
+    fn restart_for_application(&self) -> Result<()> {
+        let marker = std::fs::File::create(&self.restore_marker)?;
+        marker.sync_all()?;
+        if let Some(parent) = self.restore_marker.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        logn!("KS restarting to load application checkpoint", "");
+        self.request_restart();
+        Ok(())
     }
     fn can_checkpoint(&self, state: &State) -> bool {
         // A compact KS checkpoint cannot be sent as a generic Raft snapshot.

@@ -94,6 +94,7 @@ impl ClientTicket {
 pub enum PendingWork {
     Apply(crate::execution::Work),
     Unload,
+    RestartForApplication,
 }
 #[derive(Default)]
 pub struct WorkQueue {
@@ -196,6 +197,7 @@ pub struct Runtime<S> {
     pub host: std::sync::OnceLock<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
     pub placement: Mutex<application::Placement>,
     pub applying: AtomicBool,
+    placement_confirmed: AtomicBool,
     pub producing_snapshot: AtomicBool,
     pub cancel_snapshot: AtomicBool,
     pub checkpoint_lease: Mutex<application::CheckpointLease>,
@@ -274,6 +276,7 @@ impl<S> Runtime<S> {
             execution_wake,
             execution_receive: Mutex::new(Some(execution_receive)),
             applying: AtomicBool::new(applying),
+            placement_confirmed: AtomicBool::new(false),
             placement: Mutex::new(placement),
             options,
             runtime,
@@ -315,6 +318,28 @@ impl<S> Runtime<S> {
     }
     pub fn applied(&self) -> u64 {
         self.apply_watch.applied.load(Ordering::Acquire)
+    }
+    /// Record application state loaded during startup, including when placement
+    /// changed while it was being loaded so the normal unload path can run.
+    pub fn seed_application(&self, generation: u64, applied: u64) -> Result<()> {
+        let mut queue =
+            self.work_queue.lock().map_err(|_| Error::new("application queue poisoned"))?;
+        *queue = WorkQueue { generation, last: applied, enabled: true, ..WorkQueue::default() };
+        Ok(())
+    }
+    /// Honor a persisted promotion until the current primary tells us its
+    /// placement. The default placement computed at startup is only a guess.
+    pub fn restore_application_placement(&self, node: &mut Node) -> Result<()> {
+        if !self.placement_confirmed.load(Ordering::SeqCst) {
+            self.placement
+                .lock()
+                .map_err(|_| Error::new("placement lock poisoned"))?
+                .selected
+                .insert(node.id);
+            node.set_applying_state(true)?;
+            self.applying.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
     fn wake_application(&self) {
         let _ = self.execution_wake.try_send(());
@@ -915,6 +940,15 @@ pub trait Host:
         false
     }
     fn request_restart(&self) {}
+    /// Some services must reload a checkpoint at process startup before they can
+    /// apply after spending time as a non-applying member.
+    fn application_available(&self) -> bool {
+        true
+    }
+    fn application_disabled(&self) {}
+    fn restart_for_application(&self) -> Result<()> {
+        Ok(())
+    }
     /// Stream an application-specific checkpoint into the journal's atomic file publish.
     /// Returning `None` uses the generic Raft checkpoint encoding.
     fn checkpoint_writer<'a>(
@@ -1159,6 +1193,7 @@ pub trait Host:
             let applying = placement.selected.contains(&node.id);
             node.set_applying_state(applying)?;
             self.applying.store(applying, Ordering::SeqCst);
+            self.placement_confirmed.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -1575,6 +1610,7 @@ pub trait Host:
             }
             let members = node.state().membership().members();
             let producer = !node.repairing
+                && host.application_available()
                 && host.application_generation.load(Ordering::SeqCst) == node.state().generation
                 && needed <= node.state().commit
                 && (node.role == Role::Follower
@@ -1823,7 +1859,15 @@ pub trait Host:
             && (node.role == Role::Leader || self.applying.load(Ordering::SeqCst));
         let mut queue =
             self.work_queue.lock().map_err(|_| Error::new("application queue poisoned"))?;
-        queue.enqueue(node, node.journal.durable_state(), enabled)?;
+        if !enabled && queue.enabled {
+            self.application_disabled();
+        }
+        if enabled && !self.application_available() {
+            queue.enabled = false;
+            queue.pending = Some(PendingWork::RestartForApplication);
+        } else {
+            queue.enqueue(node, node.journal.durable_state(), enabled)?;
+        }
         let pending = queue.pending.is_some();
         drop(queue);
         if pending {
@@ -1906,6 +1950,10 @@ pub trait Host:
         };
         let result = (|| -> Result<bool> {
             match work {
+                PendingWork::RestartForApplication => {
+                    self.restart_for_application()?;
+                    Ok(true)
+                }
                 PendingWork::Unload => {
                     let mut cursor = self
                         .execution
@@ -2013,8 +2061,9 @@ pub trait Host:
                     lease::now()?,
                     read,
                     host.options.allow_stale_reads,
-                ) && host.application_generation.load(Ordering::SeqCst)
-                    == node.state().generation)
+                ) && host.application_available()
+                    && host.application_generation.load(Ordering::SeqCst)
+                        == node.state().generation)
                     .then_some(node.state().commit))
             })?;
             if let Some(commit) = commit {
@@ -2060,7 +2109,9 @@ pub trait Host:
                 host.refresh_application(node)?;
                 Ok((
                     node.state().commit >= index,
-                    host.application_generation.load(Ordering::SeqCst) == node.state().generation,
+                    host.application_available()
+                        && host.application_generation.load(Ordering::SeqCst)
+                            == node.state().generation,
                 ))
             })?;
             if committed
@@ -3095,6 +3146,7 @@ pub trait Host:
                             Instant::now(),
                             Duration::from_millis(host.options.raft.cold_election_delay_ms),
                         );
+                    host.placement_confirmed.store(true, Ordering::SeqCst);
                 }
                 node.advance()?;
                 node.accept_replacements()?;

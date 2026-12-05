@@ -64,6 +64,9 @@ struct Ks {
     unlock_verifier: Option<[u8; 32]>,
     unlock_key: Mutex<Option<[u8; 32]>>,
     checkpoint: Option<(PathBuf, checkpoint::Public)>,
+    keys_loaded: AtomicBool,
+    restore_marker: PathBuf,
+    restore_on_start: bool,
     process: Mutex<std::sync::Weak<Process>>,
     gc_stop: AtomicBool,
     gc_thread: Mutex<Option<JoinHandle<()>>>,
@@ -388,11 +391,16 @@ impl Ks {
         let application = KsState { keys: KeyHistory::default(), registrations };
         let common = raft::runtime::Runtime::with_state(runtime, node, options, application);
         common.seed_metadata(generation, seed_index)?;
+        let restore_marker = path.join("restore-application");
+        let restore_on_start = restore_marker.try_exists()?;
         let ks = Ks {
             config,
             unlock_verifier,
             unlock_key: Mutex::new(None),
             checkpoint,
+            keys_loaded: AtomicBool::new(false),
+            restore_marker,
+            restore_on_start,
             process: Mutex::new(std::sync::Weak::new()),
             gc_stop: AtomicBool::new(true),
             gc_thread: Mutex::new(None),
@@ -418,21 +426,28 @@ impl Ks {
         if self.ready.load(Ordering::SeqCst) {
             return Ok(());
         }
+        if self
+            .checkpoint
+            .as_ref()
+            .and_then(|(_, public)| public.verifier.as_ref())
+            .is_some_and(|verifier| !common::shamir::matches(&key, verifier))
+        {
+            return Err(common::Error::new("checkpoint unlock verifier mismatch"));
+        }
         let (state, apply) = self.on_raft(|host, node| {
+            if host.restore_on_start {
+                host.restore_application_placement(node)?;
+            }
             Ok((
                 node.state().clone(),
                 node.role == raft::Role::Leader || host.applying.load(Ordering::SeqCst),
             ))
         })?;
         // Decryption and application locking happen outside the consensus loop.
-        let (history, applied) = if let Some((path, public)) = &self.checkpoint {
+        let (history, applied) = if apply && let Some((path, public)) = &self.checkpoint {
             let mut file = File::open(path)?;
             let base = checkpoint::read_keys(&mut file, public, &key)?;
-            if apply {
-                runtime::decode_history_from(&state, &key, base, state.snapshot.index)?
-            } else {
-                (base, state.snapshot.index)
-            }
+            runtime::decode_history_from(&state, &key, base, state.snapshot.index)?
         } else if apply {
             runtime::decode_history(&state, &key)?
         } else {
@@ -446,6 +461,8 @@ impl Ks {
         self.common.publish_applied(applied);
         if apply {
             self.application_generation.store(state.generation, Ordering::SeqCst);
+            self.keys_loaded.store(true, Ordering::SeqCst);
+            self.common.seed_application(state.generation, applied)?;
         }
         self.ready.store(true, Ordering::SeqCst);
         // Only a leader establishes the first key, and never over an uncommitted proposal.
@@ -453,6 +470,9 @@ impl Ks {
             host.initial_key(node)?;
             host.refresh_application(node)
         })?;
+        if self.restore_on_start {
+            std::fs::remove_file(&self.restore_marker)?;
+        }
         drop(_active);
         if !self.execution_started.load(Ordering::SeqCst) {
             self.execute_pending()?;
@@ -548,11 +568,18 @@ impl Ks {
     }
 
     fn prepare_key_read(&self) -> Result<()> {
-        let index = self.on_raft(|host, node| {
-            host.initial_key(node)?;
-            Ok(node.state().last())
-        })?;
-        self.wait_applied(index)?;
+        loop {
+            let commit = self.on_raft(|_, node| Ok(node.state().commit))?;
+            self.wait_applied(commit)?;
+            let index = self.on_raft(|host, node| {
+                host.initial_key(node)?;
+                Ok(node.state().last())
+            })?;
+            self.wait_applied(index)?;
+            if !self.global_lock.read().keys.epochs.is_empty() {
+                break;
+            }
+        }
         self.ensure_future_key()
     }
 
@@ -925,6 +952,14 @@ mod persistence_tests {
         settings.snapshot_min_log_bytes = 1 << 30;
         let ks = std::sync::Arc::new(Ks::new(settings, dir.path()).unwrap());
         ks.unlock(&unlock(&[42; 32])).unwrap();
+        let commit = ks.on_raft(|_, node| Ok(node.state().commit)).unwrap();
+        assert!(commit > 0);
+        let history = std::mem::take(&mut ks.global_lock.write().keys);
+        ks.common.publish_applied(commit - 1);
+        ks.on_raft(|host, node| host.initial_key(node)).unwrap();
+        assert_eq!(ks.on_raft(|_, node| Ok(node.state().last())).unwrap(), commit);
+        ks.global_lock.write().keys = history;
+        ks.common.publish_applied(commit);
         ks.checkpoint_requested.store(true, Ordering::SeqCst);
         ks.start().unwrap();
 
@@ -1008,8 +1043,25 @@ mod persistence_tests {
         }
         drop(recovered);
 
+        // A non-applying member keeps the unlock key, but not checkpointed or
+        // subsequently journaled master keys. Promotion requests a restart.
+        let cold = Ks::new(config(), dir.path()).unwrap();
+        cold.on_raft(|host, node| {
+            node.role = raft::Role::Follower;
+            host.applying.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        cold.unlock(&unlock(&[42; 32])).unwrap();
+        assert_eq!(cold.global_lock.read().keys.epochs.len(), 0);
+        assert_eq!(*cold.unlock_key.lock().unwrap(), Some([42; 32]));
+        assert!(!cold.keys_loaded.load(Ordering::SeqCst));
+        cold.restart_for_application().unwrap();
+        drop(cold);
+
         let restored = Ks::new(config(), dir.path()).unwrap();
         restored.unlock(&unlock(&[42; 32])).unwrap();
+        assert!(!restored.restore_marker.exists());
         assert!(restored.on_raft(|_, node| Ok(node.state().commit)).unwrap() > checkpoint_index);
         let history = restored.global_lock.read();
         assert_eq!(history.keys.epochs.len(), 2);

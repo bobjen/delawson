@@ -189,9 +189,27 @@ def main():
                 until(lambda: command(primary, 'raft-members', '--members-file', membership_file) or True)
                 until(lambda: sum(status(id).get('raft_applying') == 'true' for id in list(children)) == 3)
                 until(lambda: all(int(status(id)['registered']) == 3 for id in list(children)))
-                cold = next(id for id in list(children) if status(id).get('raft_applying') == 'false')
+                primary = until(leader)
+                cold = until(lambda: next((id for id in list(children) if id != primary
+                                           and status(id).get('raft_applying') == 'false'), None))
+                until(lambda: status(cold).get('unlocked') == 'true' and int(status(cold)['master_keys']) == 0)
+                command(primary, 'rotate-master-key')
+                until(lambda: int(status(primary)['master_keys']) == 3)
+                until(lambda: int(status(cold)['raft_commit']) == int(status(primary)['raft_commit']))
                 assert int(status(cold)['master_keys']) == 0
-                print('PASS: replicated registrations; changed-port discovery with obsolete seeds; locked restart; primary failover; routing retained by cold member; registration does not grant a voting slot.')
+                expected = command(primary, 'sn-master-key', '--sn', '0', '--creation-second', creation)
+                until(lambda: status(cold).get('unlocked') == 'true' and
+                      command(cold, 'sn-master-key', '--sn', '0', '--creation-second', creation) == expected)
+                old_pid = children[cold].pid
+                failed = next(id for id in list(children) if id not in (primary, cold))
+                stop(failed)
+                def promoted():
+                    info = status(cold)
+                    return (children[cold].pid != old_pid and info.get('raft_applying') == 'true'
+                            and info.get('unlocked') == 'true' and int(info['master_keys']) == 3)
+                until(promoted, timeout=30)
+                assert command(cold, 'sn-master-key', '--sn', '0', '--creation-second', creation) == expected
+                print('PASS: replicated registrations; changed-port discovery; locked restart; primary failover; cold member reloads checkpoint after promotion.')
                 return
             # Corrupting the identity-selected latest journal requests replacement.
             replacing = next(id for id in members if id != primary)
