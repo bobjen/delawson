@@ -1,7 +1,7 @@
 //! Per-disk EN checkpoint state.
 use super::*;
 
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 
 pub(super) fn decode(
     data: &[u8],
@@ -31,6 +31,13 @@ pub(super) fn decode(
     }
     for (key, value) in marks {
         extents.marks.insert(key, value);
+    }
+
+    let stage_count = input.count("EN checkpoint stages")?;
+    for _ in 0..stage_count {
+        input.op(Op::EnCkStage)?;
+        let stage = input.stage_membership()?;
+        extents.restore_stage_membership(stage)?;
     }
 
     let append_count = input.count("EN checkpoint appends")?;
@@ -135,6 +142,14 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
         let marks = extents.marks.get(&key);
         put_mark(&mut bytes, marks.map_or(Mark::default(), |marks| marks.written));
         put_mark(&mut bytes, marks.map_or(Mark::default(), |marks| marks.durable));
+    }
+
+    let mut stages: Vec<_> = extents.stage_rosters.values().copied().collect();
+    stages.sort_unstable_by_key(|stage| (stage.sn, stage.id));
+    put_count(&mut bytes, stages.len(), "EN checkpoint stages")?;
+    for stage in stages {
+        bytes.extend_from_slice(&Op::EnCkStage.code().to_le_bytes());
+        put_stage_membership(&mut bytes, stage);
     }
 
     put_count(&mut bytes, extents.appends.len(), "EN checkpoint appends")?;
@@ -337,6 +352,24 @@ impl<'a> ReadCheckpoint<'a> {
             logical: ELoff::new(self.u32()?),
             records: ERoff::new(self.u32()?),
         })
+    }
+
+    fn stage_membership(&mut self) -> Result<StageMembership> {
+        let sn = SnId::new(self.u64()?);
+        let id = StageId::new(self.u32()?);
+        if id.is_none() {
+            return Err(Error::new("EN checkpoint contains a stage with no id"));
+        }
+        let mut members = [(EnId::new(0), DiskId::new(0)); STAGE_MEMBERS];
+        for member in &mut members {
+            *member = (EnId::new(self.u64()?), DiskId::new(self.u16()?));
+        }
+        for (at, member) in members.iter().enumerate() {
+            if members[..at].contains(member) {
+                return Err(Error::new("EN checkpoint stage contains duplicate members"));
+            }
+        }
+        Ok(StageMembership { sn, id, members, journaled: true })
     }
 
     fn stage_ref(&mut self) -> Result<Option<journal::StageRef>> {

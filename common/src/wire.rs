@@ -416,6 +416,7 @@ ops! {
     SnCkStage = 243, "sn-checkpoint-stage";
     SnCkStageChunk = 244, "sn-checkpoint-stage-chunk";
     SnDeleteStages = 245, "sn-delete-stages-action";
+    EnCkStage = 246, "en-checkpoint-stage";
 }
 
 impl std::fmt::Display for Op {
@@ -1388,7 +1389,12 @@ pub struct AppendBlock {
     pub sn: SnId,
     pub extent: ExtentId,
     /// SN-owned staging area containing this extent's staged instances.
-    pub staging_area: StageId,
+    /// Sent when this request may create the extent. Existing extents already
+    /// retain their StageId in EN state, so later appends need only name the extent.
+    pub stage_id: Option<StageId>,
+    /// The stage's four member disks, supplied when the EN may need to create the
+    /// stage locally. Once known, the EN resolves the stage by `(sn, stage_id)`.
+    pub stage_members: Option<Vec<(EnId, DiskId)>>,
     /// The second the extent was created in, which is part of its name.
     pub created: TimeSec,
     /// Framing of the records in this append block.
@@ -1401,8 +1407,6 @@ pub struct AppendBlock {
     pub logical_offset: Option<ELoff>,
     /// Optional expected extent record count; required when writing a secondary instance.
     pub record_offset: Option<ERoff>,
-    /// The **(EnId, DiskId)** pairs holding it, primary first.
-    pub instances: Vec<(EnId, DiskId)>,
     /// The block as stored: compressed, unless compressing it did not help.
     pub bytes: Vec<u8>,
     /// Compressed pieces belonging to this atomic append. Empty means the
@@ -1616,7 +1620,18 @@ impl AppendBlock {
         payload.disk_id(disk);
         payload.sn_id(self.sn);
         payload.extent_id(self.extent);
-        payload.stage_id(self.staging_area);
+        payload.flag(self.stage_id.is_some());
+        if let Some(stage_id) = self.stage_id {
+            payload.stage_id(stage_id);
+        }
+        payload.flag(self.stage_members.is_some());
+        if let Some(members) = &self.stage_members {
+            payload.number_u32(members.len() as u32);
+            for (en, disk) in members {
+                payload.en_id(*en);
+                payload.disk_id(*disk);
+            }
+        }
         payload.time_sec(self.created);
         payload.number_u8(kind);
         payload.number_u32(width);
@@ -1628,11 +1643,6 @@ impl AppendBlock {
         payload.eloff(self.logical_offset.unwrap_or(ELoff::ZERO));
         payload.flag(self.record_offset.is_some());
         payload.eroff(self.record_offset.unwrap_or(ERoff::ZERO));
-        payload.number_u32(self.instances.len() as u32);
-        for (en, disk) in &self.instances {
-            payload.en_id(*en);
-            payload.disk_id(*disk);
-        }
         let pieces = if self.pieces.is_empty() {
             vec![AppendPiece { holds: self.holds, crc: self.crc, bytes: self.bytes.clone() }]
         } else {
@@ -1663,7 +1673,27 @@ impl AppendBlock {
         let disk = payload.disk_id()?;
         let sn = payload.sn_id()?;
         let extent = payload.extent_id()?;
-        let staging_area = payload.stage_id()?;
+        let stage_id = if payload.flag()? { Some(payload.stage_id()?) } else { None };
+        let stage_members = if payload.flag()? {
+            if stage_id.is_none() {
+                return Err(Error::new("stage members require an extent StageId"));
+            }
+            let count = payload.number_u32()?;
+            if count != 4 {
+                return Err(Error::new("a staging area must name exactly four EN disks"));
+            }
+            let mut members = payload.checked_vec(count)?;
+            for _ in 0..count {
+                let member = (payload.en_id()?, payload.disk_id()?);
+                if members.contains(&member) {
+                    return Err(Error::new("a staging area names one EN disk more than once"));
+                }
+                members.push(member);
+            }
+            Some(members)
+        } else {
+            None
+        };
         let created = payload.time_sec()?;
         let kind = payload.number_u8()?;
         let width = payload.number_u32()?;
@@ -1677,11 +1707,6 @@ impl AppendBlock {
         let logical = payload.eloff()?;
         let has_record = payload.flag()?;
         let record = payload.eroff()?;
-        let count = payload.number_u32()?;
-        let mut instances = payload.checked_vec(count)?;
-        for _ in 0..count {
-            instances.push((payload.en_id()?, payload.disk_id()?));
-        }
         let count = payload.number_u32()?;
         if count == 0 {
             return Err(Error::new("an append block has no pieces"));
@@ -1713,12 +1738,12 @@ impl AppendBlock {
             AppendBlock {
                 sn,
                 extent,
-                staging_area,
+                stage_id,
+                stage_members,
                 created,
                 framing: crate::framing::Framing::of_wire(kind, width)?,
                 crc,
                 holds,
-                instances,
                 logical_offset: has_logical.then_some(logical),
                 record_offset: has_record.then_some(record),
                 bytes: pieces.first().map_or_else(Vec::new, |piece| piece.bytes.clone()),
@@ -2501,7 +2526,13 @@ mod tests {
         let block = AppendBlock {
             sn: SnId::new(3),
             extent: ExtentId::new(17),
-            staging_area: StageId::new(23),
+            stage_id: Some(StageId::new(23)),
+            stage_members: Some(vec![
+                (EnId::new(2), DiskId::new(0)),
+                (EnId::new(3), DiskId::new(0)),
+                (EnId::new(0), DiskId::new(0)),
+                (EnId::new(1), DiskId::new(0)),
+            ]),
             created: TimeSec::new(1_000_000),
             framing: crate::framing::Framing::Lf,
             crc: 0xae8b_1486_0a79_9888,
@@ -2512,12 +2543,6 @@ mod tests {
             },
             logical_offset: None,
             record_offset: None,
-            instances: vec![
-                (EnId::new(2), DiskId::new(0)),
-                (EnId::new(3), DiskId::new(0)),
-                (EnId::new(0), DiskId::new(0)),
-                (EnId::new(1), DiskId::new(0)),
-            ],
             bytes: b"squeezed".to_vec(),
             pieces: vec![AppendPiece {
                 holds: crate::block::Holds {
@@ -2539,7 +2564,7 @@ mod tests {
 
         // On the way to a secondary: a logical offset, and no instance list.
         let onward = AppendBlock {
-            instances: Vec::new(),
+            stage_members: None,
             logical_offset: Some(ELoff::new(512)),
             record_offset: Some(ERoff::new(9)),
             ..block.clone()
@@ -2584,7 +2609,8 @@ mod tests {
         let block = AppendBlock {
             sn: SnId::new(3),
             extent: ExtentId::new(17),
-            staging_area: StageId::new(23),
+            stage_id: None,
+            stage_members: None,
             created: TimeSec::new(1_000_000),
             framing: crate::framing::Framing::Lf,
             crc: 99,
@@ -2595,7 +2621,6 @@ mod tests {
             },
             logical_offset: Some(crate::offset::ELoff::new(7)),
             record_offset: Some(ERoff::new(2)),
-            instances: Vec::new(),
             bytes: b"one".to_vec(),
             pieces: vec![
                 AppendPiece { holds: first, crc: 11, bytes: b"one".to_vec() },

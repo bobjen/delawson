@@ -32,7 +32,7 @@ use common::config::ENConfig;
 use common::crypto;
 use common::deletion::{Delete, Target, bad, read_soft_deleted};
 use common::framing::Framing;
-use common::ids::{DiskId, EnId, ExtentId, SnId};
+use common::ids::{DiskId, EnId, ExtentId, SnId, StageId};
 use common::offset::{ECoff, ELoff, ERoff};
 use common::range::{Budget, ExtentCovered, ExtentRange, ExtentStart, Filled, Piece};
 use common::scn::Scn;
@@ -508,6 +508,15 @@ fn put_u64(bytes: &mut Vec<u8>, value: u64) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
+fn put_stage_membership(bytes: &mut Vec<u8>, stage: StageMembership) {
+    put_u64(bytes, stage.sn.get());
+    put_u32(bytes, stage.id.get());
+    for (en, disk) in stage.members {
+        put_u64(bytes, en.get());
+        bytes.extend_from_slice(&disk.get().to_le_bytes());
+    }
+}
+
 fn put_holds(bytes: &mut Vec<u8>, holds: Holds) {
     put_u32(bytes, holds.compressed.get());
     put_u32(bytes, holds.logical.get());
@@ -557,6 +566,10 @@ impl<'a> JournalRead<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
     fn flag(&mut self) -> Result<bool> {
         match self.u8()? {
             0 => Ok(false),
@@ -579,6 +592,24 @@ impl<'a> JournalRead<'a> {
             logical: ELoff::new(self.u32()?),
             records: ERoff::new(self.u32()?),
         })
+    }
+
+    fn stage_membership(&mut self) -> Result<StageMembership> {
+        let sn = SnId::new(self.u64()?);
+        let id = StageId::new(self.u32()?);
+        if id.is_none() {
+            return Err(Error::new("EN journal contains a stage with no id"));
+        }
+        let mut members = [(EnId::new(0), DiskId::new(0)); STAGE_MEMBERS];
+        for member in &mut members {
+            *member = (EnId::new(self.u64()?), DiskId::new(self.u16()?));
+        }
+        for (at, member) in members.iter().enumerate() {
+            if members[..at].contains(member) {
+                return Err(Error::new("EN journal stage contains duplicate members"));
+            }
+        }
+        Ok(StageMembership { sn, id, members, journaled: true })
     }
 
     fn done(self) -> Result<()> {
@@ -669,6 +700,12 @@ fn journal_recovery_mark(record: &journal::Record) -> Result<Option<journal::Rec
     }
     let mut input = JournalRead::new(&record.metadata);
     let state = read_extent_state(&mut input)?;
+    if record.op == Op::EnJAppend && input.flag()? {
+        let stage = input.stage_membership()?;
+        if stage.sn != state.sn || stage.id != state.stage_id {
+            return Err(Error::new("EN append stage roster disagrees with its extent"));
+        }
+    }
     let state_end = input.at;
     let marks = read_marks(&mut input)?;
     let after_marks = input.at;
@@ -724,10 +761,54 @@ struct Extents {
     /// Journal records already reflected in memory but not yet synced.
     pending_journal: Arc<PendingJournal>,
     appends: Vec<Append>,
+    /// A stage is shared by four disk instances. This per-disk roster is learned
+    /// from the first append request and checkpointed with the local extent state.
+    stage_rosters: HashMap<(SnId, StageId), StageMembership>,
     /// Physical stage location to the logical append identity stored there.
     stage_index: BTreeMap<(journal::StageId, u32), StageAppend>,
     stage: Option<Arc<journal::DiskFiles>>,
     marks: HashMap<(SnId, ExtentId, TimeSec), Marks>,
+}
+
+const STAGE_MEMBERS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StageMembership {
+    sn: SnId,
+    id: StageId,
+    members: [(EnId, DiskId); STAGE_MEMBERS],
+    /// True after an append journal record containing this roster has synced.
+    journaled: bool,
+}
+
+impl StageMembership {
+    fn new(
+        sn: SnId,
+        id: StageId,
+        members: &[(EnId, DiskId)],
+        mine: (EnId, DiskId),
+    ) -> Result<Self> {
+        if id.is_none() || members.len() != STAGE_MEMBERS || !members.contains(&mine) {
+            return Err(Error::new("stage create must name this disk and exactly four members"));
+        }
+        for (at, member) in members.iter().enumerate() {
+            if members[..at].contains(member) {
+                return Err(Error::new("stage create names one EN disk more than once"));
+            }
+        }
+        Ok(Self {
+            sn,
+            id,
+            members: members
+                .try_into()
+                .map_err(|_| Error::new("stage create does not have four members"))?,
+            journaled: false,
+        })
+    }
+
+    fn roster(self) -> Vec<(EnId, DiskId)> {
+        self.members.to_vec()
+    }
 }
 
 type ExtentName = (SnId, ExtentId, TimeSec);
@@ -845,6 +926,8 @@ struct JournalEvent {
     /// Stage header and AAD; deliberately excludes those advisory marks.
     stage_metadata: Vec<u8>,
     stage: Vec<u8>,
+    /// Present until the stage roster is represented in a synced journal record.
+    stage_membership: Option<StageMembership>,
     /// Keeps instance sync from reporting this mutation until its journal and
     /// stage writes have both completed their syncs.
     pending: PendingJournalTicket,
@@ -946,9 +1029,78 @@ impl Extents {
             tree_pool,
             pending_journal: Arc::new(PendingJournal::default()),
             appends: Vec::new(),
+            stage_rosters: HashMap::new(),
             stage_index: BTreeMap::new(),
             stage: None,
             marks: HashMap::new(),
+        }
+    }
+
+    fn resolve_stage(
+        &mut self,
+        sn: SnId,
+        stage_id: StageId,
+        members: Option<&[(EnId, DiskId)]>,
+        mine: (EnId, DiskId),
+    ) -> Result<Vec<(EnId, DiskId)>> {
+        if stage_id.is_none() {
+            return if members.is_none() {
+                Ok(Vec::new())
+            } else {
+                Err(Error::new("an un-staged extent cannot create a stage"))
+            };
+        }
+
+        let key = (sn, stage_id);
+        if let Some(existing) = self.stage_rosters.get(&key).copied() {
+            if let Some(members) = members {
+                let requested = StageMembership::new(sn, stage_id, members, mine)?;
+                if requested.members != existing.members {
+                    return Err(Error::new("stage create conflicts with the known stage roster"));
+                }
+            }
+            if !existing.members.contains(&mine) {
+                return Err(Error::new("EN disk does not belong to the referenced stage"));
+            }
+            return Ok(existing.roster());
+        }
+
+        let members = members.ok_or_else(|| {
+            Error::new("EN does not know this stage; a stage-member descriptor is required")
+        })?;
+        let stage = StageMembership::new(sn, stage_id, members, mine)?;
+        let roster = stage.roster();
+        self.stage_rosters.insert(key, stage);
+        Ok(roster)
+    }
+
+    fn pending_stage_membership(&self, sn: SnId, stage_id: StageId) -> Option<StageMembership> {
+        self.stage_rosters.get(&(sn, stage_id)).copied().filter(|stage| !stage.journaled)
+    }
+
+    fn mark_stage_journaled(&mut self, stage: StageMembership) -> Result<()> {
+        let known = self
+            .stage_rosters
+            .get_mut(&(stage.sn, stage.id))
+            .ok_or_else(|| Error::new("synced EN stage is missing from its roster table"))?;
+        if known.members != stage.members {
+            return Err(Error::new("synced EN stage roster changed before journal completion"));
+        }
+        known.journaled = true;
+        Ok(())
+    }
+
+    fn restore_stage_membership(&mut self, mut stage: StageMembership) -> Result<()> {
+        stage.journaled = true;
+        match self.stage_rosters.get(&(stage.sn, stage.id)) {
+            Some(existing) if existing.members != stage.members => {
+                Err(Error::new("EN journal contains conflicting stage rosters"))
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.stage_rosters.insert((stage.sn, stage.id), stage);
+                Ok(())
+            }
         }
     }
 
@@ -1099,6 +1251,7 @@ impl Extents {
             .ok_or_else(|| Error::new("append metadata disappeared"))?;
         let key = (extent.sn_id, extent.id, extent.created);
         let retain_until = self.extras.get(&key).map_or(TimeSec::EPOCH, |extra| extra.retain_until);
+        let stage_membership = self.pending_stage_membership(extent.sn_id, extent.stage_id);
 
         let mut stage_metadata = Vec::new();
         put_extent_state(
@@ -1119,6 +1272,10 @@ impl Extents {
                 retain_until,
             },
         );
+        stage_metadata.push(u8::from(stage_membership.is_some()));
+        if let Some(stage_membership) = stage_membership {
+            put_stage_membership(&mut stage_metadata, stage_membership);
+        }
         let mut metadata = stage_metadata.clone();
         put_marks(&mut metadata, self.marks.get(&key).copied().unwrap_or_default());
         let mut append_metadata = Vec::new();
@@ -1157,6 +1314,7 @@ impl Extents {
             metadata,
             stage_metadata,
             stage,
+            stage_membership,
             pending,
             batch_index: Arc::clone(&self.batch_index),
             batch_extent: (extent.sn_id, extent.id),
@@ -1192,6 +1350,7 @@ impl Extents {
             metadata,
             stage_metadata: Vec::new(),
             stage: Vec::new(),
+            stage_membership: None,
             pending,
             batch_index: Arc::clone(&self.batch_index),
             batch_extent: (extent.sn_id, extent.id),
@@ -1456,6 +1615,24 @@ impl Extents {
             .ok_or_else(|| Error::new("EN append has no stage metadata"))?;
         let mut input = JournalRead::new(&record.metadata);
         let state = read_extent_state(&mut input)?;
+        let stage_membership = if input.flag()? { Some(input.stage_membership()?) } else { None };
+        if let Some(stage) = stage_membership {
+            if stage.sn != state.sn || stage.id != state.stage_id {
+                return Err(Error::new("EN append stage roster disagrees with its extent"));
+            }
+            self.restore_stage_membership(stage)?;
+        }
+        if !state.stage_id.is_none()
+            && !self.stage_rosters.contains_key(&(state.sn, state.stage_id))
+        {
+            return Err(Error::new(
+                "EN append refers to a stage absent from its checkpoint and journal",
+            ));
+        }
+        if state.stage_id.is_none() && self.stage_rosters.contains_key(&(state.sn, state.stage_id))
+        {
+            return Err(Error::new("EN append uses the empty stage id"));
+        }
         let marks = read_marks(&mut input)?;
         let offset = ECoff::new(input.u32()?);
         let logical = ELoff::new(input.u32()?);
@@ -1660,6 +1837,26 @@ impl Extents {
         Ok(place)
     }
 
+    fn stage_for_append(
+        &self,
+        sn: SnId,
+        id: ExtentId,
+        requested: Option<StageId>,
+        created: TimeSec,
+    ) -> Result<StageId> {
+        if let Some(&place) = self.at.get(&(sn, id)) {
+            let extent = &self.extents[place];
+            if extent.created != created {
+                return Err(Error::new("append names an extent with the wrong creation second"));
+            }
+            if requested.is_some_and(|stage| stage != extent.stage_id) {
+                return Err(Error::new("extent append names a different staging area"));
+            }
+            return Ok(extent.stage_id);
+        }
+        requested.ok_or_else(|| Error::new("creating an EN extent requires a StageId"))
+    }
+
     /// No encrypted piece may leave both components of its identity unchanged.
     fn check_progress(appending: &AppendBlock) -> Result<()> {
         let check = |holds: Holds| {
@@ -1726,8 +1923,13 @@ impl Extents {
         scn: Scn,
     ) -> Result<Took> {
         let logical_size = appending.holds.logical;
-        let place =
-            self.place(appending.sn, appending.extent, appending.staging_area, appending.created)?;
+        let stage_id = self.stage_for_append(
+            appending.sn,
+            appending.extent,
+            appending.stage_id,
+            appending.created,
+        )?;
+        let place = self.place(appending.sn, appending.extent, stage_id, appending.created)?;
         let extent = &mut self.extents[place];
         if extent.instance_flags & (common::instance::CORRUPT | common::instance::INCOMPLETE) != 0 {
             return Err(Error::new("extent instance is corrupt or incomplete"));
@@ -1871,8 +2073,13 @@ impl Extents {
         scn: Scn,
     ) -> Result<Written> {
         let logical_size = appending.holds.logical;
-        let place =
-            self.place(appending.sn, appending.extent, appending.staging_area, appending.created)?;
+        let stage_id = self.stage_for_append(
+            appending.sn,
+            appending.extent,
+            appending.stage_id,
+            appending.created,
+        )?;
+        let place = self.place(appending.sn, appending.extent, stage_id, appending.created)?;
         if self.extents[place].sealed {
             return Err(Error::new(format!(
                 "extent {} of sn {} is sealed, so nothing more goes in it",
@@ -2385,7 +2592,7 @@ impl Disk {
     }
 
     fn persist_record(
-        &self,
+        self: &Arc<Self>,
         op: Op,
         event: Option<JournalEvent>,
         done: impl FnOnce(Result<()>) + Send + 'static,
@@ -2408,7 +2615,7 @@ impl Disk {
     }
 
     fn persist_record_at(
-        &self,
+        self: &Arc<Self>,
         scn: Scn,
         op: Op,
         event: Option<JournalEvent>,
@@ -2427,14 +2634,19 @@ impl Disk {
             metadata,
             stage_metadata,
             stage,
+            stage_membership,
             pending,
             batch_index,
             batch_extent: (sn, extent),
         } = event;
+        let disk = Arc::clone(self);
         let done = move |result: Result<(Option<journal::StageRef>, u64)>| {
-            let result = result.map(|(stage_ref, cursor)| {
+            let result = result.and_then(|(stage_ref, cursor)| {
                 batch_index.lock().expect("EN warm-sync index").set(sn, extent, cursor);
-                stage_ref
+                if let Some(stage_membership) = stage_membership {
+                    disk.held.lock().expect("extents").mark_stage_journaled(stage_membership)?;
+                }
+                Ok(stage_ref)
             });
             drop(pending);
             done(result);
@@ -2475,7 +2687,11 @@ impl Disk {
         }
     }
 
-    fn apply_sync_corrections_wait(&self, sn: SnId, corrections: &[SyncCorrection]) -> Result<()> {
+    fn apply_sync_corrections_wait(
+        self: &Arc<Self>,
+        sn: SnId,
+        corrections: &[SyncCorrection],
+    ) -> Result<()> {
         let storage = self.storage.read().expect("disk storage").clone();
         let events = {
             let mut held = if let Some(storage) = storage.as_deref() {
@@ -2656,16 +2872,25 @@ impl Disk {
         appending: AppendBlock,
         reply: Reply,
     ) -> Result<()> {
-        for i in 0..appending.instances.len() {
-            for j in i + 1..appending.instances.len() {
-                if appending.instances[i] == appending.instances[j] {
-                    reply.send(Resp::error(
-                        Status::BadRequest,
-                        format!("duplicate instance {:?} in replica set", appending.instances[i]),
-                    ));
-                    return Ok(());
-                }
+        let stage_members = match (|| {
+            let mut held = self.held.lock().expect("extents");
+            let stage_id = held.stage_for_append(
+                appending.sn,
+                appending.extent,
+                appending.stage_id,
+                appending.created,
+            )?;
+            held.resolve_stage(appending.sn, stage_id, appending.stage_members.as_deref(), mine)
+        })() {
+            Ok(members) => members,
+            Err(error) => {
+                reply.send(bad(error));
+                return Ok(());
             }
+        };
+        if !stage_members.is_empty() && stage_members.first() != Some(&mine) {
+            reply.send(bad("AppendExtent must target the primary member of its stage"));
+            return Ok(());
         }
 
         if let Err(error) = Self::check_size(&appending, process.cluster.extents.max_append_bytes) {
@@ -2684,7 +2909,7 @@ impl Disk {
             return Ok(());
         }
 
-        self.try_append(process, mine, appending, reply)
+        self.try_append(process, mine, appending, stage_members, reply)
     }
 
     fn check_size(appending: &AppendBlock, maximum: u32) -> Result<()> {
@@ -2706,6 +2931,7 @@ impl Disk {
         process: &Arc<Process>,
         mine: (EnId, DiskId),
         appending: AppendBlock,
+        stage_members: Vec<(EnId, DiskId)>,
         mut reply: Reply,
     ) -> Result<()> {
         let length: u32 = match u32::try_from(appending.bytes.len()) {
@@ -2850,7 +3076,7 @@ impl Disk {
         ));
 
         let others: Vec<(EnId, DiskId)> =
-            appending.instances.iter().filter(|&inst| *inst != mine).cloned().collect();
+            stage_members.iter().filter(|&&inst| inst != mine).copied().collect();
 
         let receipt = vec![
             EnReceipt {
@@ -2946,7 +3172,6 @@ impl Disk {
         });
 
         let mut onward = appending.clone();
-        onward.instances = Vec::new();
         onward.logical_offset = Some(landed.logical);
         onward.record_offset = Some(landed.first_record);
 
@@ -2982,7 +3207,7 @@ impl Disk {
             keys.into_iter().filter_map(|key| queue.remove(&key)).collect::<Vec<_>>()
         };
         for (next_app, next_reply) in ready {
-            self.try_append(process, mine, next_app, next_reply)?;
+            self.try_append(process, mine, next_app, stage_members.clone(), next_reply)?;
         }
 
         Ok(())
@@ -3016,13 +3241,33 @@ impl Disk {
     }
 
     #[cfg(test)]
-    fn write_append(&self, process: &Process, appending: AppendBlock) -> Resp {
+    fn write_append(
+        &self,
+        process: &Process,
+        mine: (EnId, DiskId),
+        appending: AppendBlock,
+    ) -> Resp {
         if let Err(error) = Self::check_size(&appending, process.cluster.extents.max_append_bytes) {
             return bad(error);
         }
         let storage = self.storage.read().expect("disk storage").clone();
         let scn = Scn::new(0);
-        match self.held.lock().expect("extents").write_append(
+        let mut held = self.held.lock().expect("extents");
+        let stage_id = match held.stage_for_append(
+            appending.sn,
+            appending.extent,
+            appending.stage_id,
+            appending.created,
+        ) {
+            Ok(stage_id) => stage_id,
+            Err(error) => return bad(error),
+        };
+        if let Err(error) =
+            held.resolve_stage(appending.sn, stage_id, appending.stage_members.as_deref(), mine)
+        {
+            return bad(error);
+        }
+        match held.write_append(
             &self.daily_cache,
             &self.extent_cache,
             process,
@@ -3045,6 +3290,7 @@ impl Disk {
     fn write_wait(
         self: &Arc<Self>,
         process: &Process,
+        mine: (EnId, DiskId),
         appending: AppendBlock,
         scn: Scn,
         reply: Reply,
@@ -3077,14 +3323,31 @@ impl Disk {
         let storage = self.storage.read().expect("disk storage").clone();
         let captured = {
             let mut held = self.held.lock().expect("extents");
-            match held.write_append(
-                &self.daily_cache,
-                &self.extent_cache,
-                process,
-                &appending,
-                storage.as_deref(),
-                scn,
-            ) {
+            let resolved = held
+                .stage_for_append(
+                    appending.sn,
+                    appending.extent,
+                    appending.stage_id,
+                    appending.created,
+                )
+                .and_then(|stage_id| {
+                    held.resolve_stage(
+                        appending.sn,
+                        stage_id,
+                        appending.stage_members.as_deref(),
+                        mine,
+                    )
+                });
+            match resolved.and_then(|_| {
+                held.write_append(
+                    &self.daily_cache,
+                    &self.extent_cache,
+                    process,
+                    &appending,
+                    storage.as_deref(),
+                    scn,
+                )
+            }) {
                 Err(error) => Err(error),
                 Ok(written) => {
                     let event = if storage.is_some() {
@@ -4185,7 +4448,7 @@ impl EN {
             );
         }
         match self.disk(disk_id) {
-            Ok(disk) => disk.write_append(process, appending),
+            Ok(disk) => disk.write_append(process, (en, disk_id), appending),
             Err(e) => Resp::error(Status::BadRequest, e.to_string()),
         }
     }
@@ -4206,7 +4469,7 @@ impl EN {
             ));
         }
         match self.disk(disk_id) {
-            Ok(disk) => disk.write_wait(process, appending, scn, reply),
+            Ok(disk) => disk.write_wait(process, (en, disk_id), appending, scn, reply),
             Err(e) => reply.send(Resp::error(Status::BadRequest, e.to_string())),
         }
     }
@@ -4605,6 +4868,7 @@ mod tests {
             &common::testing::process(),
             (EnId::FIRST, DiskId::FIRST),
             block(0, 1, b"two\n"),
+            Vec::new(),
             reply,
         )
         .unwrap();
@@ -4630,12 +4894,12 @@ mod tests {
         AppendBlock {
             sn: SnId::new(sn),
             extent: ExtentId::new(extent),
-            staging_area: common::ids::StageId::NONE,
+            stage_id: Some(common::ids::StageId::NONE),
+            stage_members: None,
             created: TimeSec::new(1_000_000),
             framing: Framing::Lf,
             crc: common::crc::of(bytes),
             holds,
-            instances: Vec::new(),
             logical_offset: None,
             record_offset: None,
             bytes: bytes.to_vec(),
@@ -4670,11 +4934,11 @@ mod tests {
         next.record_offset = Some(ERoff::new(1));
         assert!(matches!(disk.take(&process, &next, ROOM), Ok(Took::Landed(_))));
         // Delivery can be out of order; the replica uses the primary's record offset.
-        let response = other.write_append(&process, next.clone());
+        let response = other.write_append(&process, (EnId::FIRST, DiskId::FIRST), next.clone());
         assert_eq!(response.status, Status::Ok);
-        let response = other.write_append(&process, empty.clone());
+        let response = other.write_append(&process, (EnId::FIRST, DiskId::FIRST), empty.clone());
         assert_eq!(response.status, Status::Ok);
-        let response = other.write_append(&process, next);
+        let response = other.write_append(&process, (EnId::FIRST, DiskId::FIRST), next);
         assert_eq!(response.status, Status::Ok);
         let held = disk.held.lock().unwrap();
         let mut replicated = other.held.lock().unwrap();
@@ -5106,12 +5370,18 @@ mod tests {
     }
 
     #[test]
-    fn primary_broadcasts_to_the_instances_it_was_given() {
+    fn primary_broadcasts_to_the_members_of_its_stage() {
         let en = EN::new(testing::en_config());
         let disk = en.disk(DiskId::FIRST).unwrap();
-        let instances = vec![(EnId::new(0), DiskId::new(0)), (EnId::new(1), DiskId::new(0))];
+        let members = vec![
+            (EnId::new(0), DiskId::new(0)),
+            (EnId::new(1), DiskId::new(0)),
+            (EnId::new(2), DiskId::new(0)),
+            (EnId::new(3), DiskId::new(0)),
+        ];
         let mut appending = block(0, 1, &line("broadcast"));
-        appending.instances = instances;
+        appending.stage_id = Some(StageId::new(1));
+        appending.stage_members = Some(members);
         let process = testing::process();
         disk.append(&process, (EnId::new(0), DiskId::FIRST), appending, testing::reply()).unwrap();
     }
@@ -5198,12 +5468,18 @@ mod tests {
     }
 
     #[test]
-    fn replica_set_must_be_distinct() {
+    fn stage_members_must_be_distinct() {
         let en = EN::new(testing::en_config());
         let disk = en.disk(DiskId::FIRST).unwrap();
-        let instances = vec![(EnId::new(0), DiskId::new(0)), (EnId::new(0), DiskId::new(0))];
+        let members = vec![
+            (EnId::new(0), DiskId::FIRST),
+            (EnId::new(0), DiskId::FIRST),
+            (EnId::new(1), DiskId::new(0)),
+            (EnId::new(2), DiskId::new(0)),
+        ];
         let mut appending = block(0, 1, &line("x"));
-        appending.instances = instances;
+        appending.stage_id = Some(StageId::new(1));
+        appending.stage_members = Some(members);
         disk.append(
             &testing::process(),
             (EnId::new(0), DiskId::FIRST),

@@ -4,7 +4,7 @@
 //! Authorization does not exist yet, so what FE does today is forward and
 //! coordinate. A create or a lookup goes to a DN, and the DN goes on to an SN. An
 //! append takes three hops: the DN says which stream the object is, the SN says
-//! which extent that stream is appending to and where its instances are, and the
+//! which extent that stream is appending to and where its stage is, and the
 //! primary instance takes the bytes.
 //!
 //! **A forward holds nothing while it waits.** The request is handed on with the
@@ -14,7 +14,7 @@
 //! thread.
 //!
 //! **The extent a stream is appending to is remembered, so the SN is asked once per
-//! extent and not once per append.** The SN places instances and then gets out of
+//! extent and not once per append.** The SN places stages and then gets out of
 //! the write path, which it cannot do if every write consults it. Losing what is
 //! remembered costs one ask and nothing else, so an FE holding it is still an FE
 //! that holds no state.
@@ -45,6 +45,7 @@ use common::{
     structure,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SERVES: &[Op] = &[
@@ -99,6 +100,9 @@ struct Open {
     sn: SnId,
     id: ExtentId,
     stage: StageId,
+    /// Include the StageId and stage member descriptor until one append succeeds.
+    /// Clones share this flag while appends are in flight for the same open extent.
+    stage_metadata_pending: Arc<AtomicBool>,
     created: TimeSec,
     /// The stream-local number of this extent's first record, which is what turns an
     /// extent-local number into a durable reference.
@@ -108,13 +112,13 @@ struct Open {
     records: ERoff,
     /// The framing used for records in this extent.
     _framing: Framing,
-    /// The **disks** holding its instances, primary first, each as `(EnId, DiskId)`.
+    /// The stage's four EN disks, primary first, each as `(EnId, DiskId)`.
     disks: Vec<(EnId, DiskId)>,
 }
 
 impl Open {
-    /// The id, the second, the first record, how many records it holds, the count of instances,
-    /// then the (en, disk) pairs, which is the order the SN answers in.
+    /// The id, stage, second, first record, record count, then the stage's four
+    /// (EN, disk) members in primary-first order.
     fn of(sn: SnId, framing: Framing, args: &[Arg]) -> Option<Open> {
         let (mut payload, rest) = structure(args, Op::ExtentResp, "an extent response").ok()?;
         if !rest.is_empty() {
@@ -135,6 +139,7 @@ impl Open {
             sn,
             id,
             stage,
+            stage_metadata_pending: Arc::new(AtomicBool::new(true)),
             created,
             first_record,
             records,
@@ -780,19 +785,23 @@ impl FE {
         }
     }
 
-    /// The bytes, to the primary instance. The framing and the instance list travel
-    /// with them: the primary is what counts the records and what broadcasts to the
-    /// others, and the SN is not in this path to be asked again.
+    /// The bytes go to the stage's primary instance. The StageId travels with the
+    /// extent's first request, along with the member roster when the EN may need to
+    /// create its local Stage record. The EN then broadcasts to the other members.
     fn to_primary(self: &Arc<Self>, process: &Arc<Process>, wanting: Wanting, open: Open) {
         let Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply } =
             wanting;
         let identity = format!("EN{}", open.disks[0].0);
+        let stage_metadata_pending = Arc::clone(&open.stage_metadata_pending);
         let ask =
             append_request(&open, framing, AppendPart { holds, crc, body: body.clone() }, &tail);
         let named = identity.clone();
         let fe = Arc::clone(self);
         let onward = Arc::clone(process);
         let asked = process.ask(&identity, &ask, move |answer| {
+            if answer.status == Status::Ok {
+                stage_metadata_pending.store(false, Ordering::Release);
+            }
             if answer.status == Status::Sealed {
                 let wanting =
                     Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply };
@@ -1294,6 +1303,7 @@ fn object_lookup(path: &str, record: Option<ORoff>, expect: Expecting) -> Req {
 
 /// Add routing to opaque append pieces without changing their bytes or checksums.
 fn append_request(open: &Open, framing: Framing, first: AppendPart, tail: &[AppendPart]) -> Req {
+    let include_stage_metadata = open.stage_metadata_pending.load(Ordering::Acquire);
     let pieces = std::iter::once(&first)
         .chain(tail)
         .map(|part| AppendPiece { holds: part.holds, crc: part.crc, bytes: part.body.clone() })
@@ -1301,14 +1311,17 @@ fn append_request(open: &Open, framing: Framing, first: AppendPart, tail: &[Appe
     AppendBlock {
         sn: open.sn,
         extent: open.id,
-        staging_area: open.stage,
+        stage_id: include_stage_metadata.then_some(open.stage),
+        // The EN creates this local Stage record on first use, then resolves it by
+        // (SN, StageId) for subsequent appends. Repeating the descriptor is safe:
+        // the EN verifies an existing mapping and this makes retries idempotent.
+        stage_members: include_stage_metadata.then(|| open.disks.clone()),
         created: open.created,
         framing: framing.storage(),
         crc: first.crc,
         holds: first.holds,
         logical_offset: None,
         record_offset: None,
-        instances: open.disks.clone(),
         bytes: first.body,
         pieces,
     }
@@ -2766,7 +2779,8 @@ mod tests {
 
     use common::testing;
 
-    /// The SN answers with the id, the second, the first record, how many records, the count, then the instances.
+    /// The SN answers with the id, stage, second, first record, record count, then
+    /// the stage's four members in primary-first order.
     #[test]
     fn an_open_extent_is_read_out_of_the_sns_answer() {
         let mut payload = StructWriter::new();
@@ -2884,6 +2898,7 @@ mod tests {
             sn: SnId::new(0),
             id: ExtentId::new(7),
             stage: StageId::new(1),
+            stage_metadata_pending: Arc::new(AtomicBool::new(true)),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(40),
             records: ERoff::ZERO,
@@ -2942,6 +2957,7 @@ mod tests {
             sn: SnId::new(0),
             id: ExtentId::new(7),
             stage: StageId::new(1),
+            stage_metadata_pending: Arc::new(AtomicBool::new(true)),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::ZERO,
             records: ERoff::ZERO,
@@ -2957,6 +2973,7 @@ mod tests {
             sn: SnId::new(0),
             id: ExtentId::new(id),
             stage: StageId::new(id),
+            stage_metadata_pending: Arc::new(AtomicBool::new(true)),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(first_record),
             records: ERoff::ZERO,
