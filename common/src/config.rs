@@ -882,6 +882,9 @@ pub struct SNConfig {
     /// How often the SN checks whether an EN disk or extent sync is due.
     #[serde(default = "default_sync_loop_interval_sec")]
     pub sync_loop_interval_sec: u64,
+    /// EMA decay interval for extent creations, in seconds.
+    #[serde(default = "default_extent_rate_decay_interval_sec")]
+    pub extent_rate_decay_interval_sec: u64,
     /// Minimum interval between successful disk syncs with one EN.
     #[serde(default = "default_en_disk_sync_interval_sec")]
     pub en_disk_sync_interval_sec: u64,
@@ -908,10 +911,23 @@ pub struct SNConfig {
     /// Prefer coarser failure domains when at least this many are available per instance.
     #[serde(default = "default_placement_slack")]
     pub placement_slack: f64,
+    /// Upper target for extent assignments per stage; above this rate SN adds stages.
+    #[serde(default = "default_max_stage_extents_per_second")]
+    pub max_stage_extents_per_second: f64,
+    /// Lower target for extent assignments per stage; below this rate SN retires excess stages.
+    #[serde(default = "default_min_stage_extents_per_second")]
+    pub min_stage_extents_per_second: f64,
+    /// Keep an unreferenced stage for this long before reclaiming its SN slot.
+    #[serde(default = "default_stage_deletion_delay")]
+    pub stage_deletion_delay: u64,
 }
 
 fn default_sync_loop_interval_sec() -> u64 {
     1
+}
+
+fn default_extent_rate_decay_interval_sec() -> u64 {
+    60
 }
 
 fn default_en_disk_sync_interval_sec() -> u64 {
@@ -946,10 +962,27 @@ fn default_placement_slack() -> f64 {
     1.333
 }
 
+fn default_max_stage_extents_per_second() -> f64 {
+    1.0
+}
+
+fn default_min_stage_extents_per_second() -> f64 {
+    0.01
+}
+
+fn default_stage_deletion_delay() -> u64 {
+    24 * 60 * 60
+}
+
 impl SNConfig {
     pub fn validate(&self) -> Result<()> {
         if self.sync_loop_interval_sec == 0 {
             return Err(Error::new("SN sync_loop_interval_sec must be positive"));
+        }
+        if self.extent_rate_decay_interval_sec < self.sync_loop_interval_sec {
+            return Err(Error::new(
+                "SN extent_rate_decay_interval_sec must be at least sync_loop_interval_sec",
+            ));
         }
         if self.en_disk_sync_interval_sec == 0 {
             return Err(Error::new("SN en_disk_sync_interval_sec must be positive"));
@@ -975,6 +1008,22 @@ impl SNConfig {
         }
         if !self.placement_slack.is_finite() || self.placement_slack <= 0.0 {
             return Err(Error::new("SN placement_slack must be finite and positive"));
+        }
+        if !self.max_stage_extents_per_second.is_finite()
+            || self.max_stage_extents_per_second <= 0.0
+        {
+            return Err(Error::new("SN max_stage_extents_per_second must be finite and positive"));
+        }
+        if !self.min_stage_extents_per_second.is_finite()
+            || self.min_stage_extents_per_second <= 0.0
+            || self.min_stage_extents_per_second > self.max_stage_extents_per_second
+        {
+            return Err(Error::new(
+                "SN min_stage_extents_per_second must be positive and no greater than max_stage_extents_per_second",
+            ));
+        }
+        if self.stage_deletion_delay == 0 {
+            return Err(Error::new("SN stage_deletion_delay must be positive"));
         }
         Ok(())
     }

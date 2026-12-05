@@ -282,6 +282,7 @@ struct Extent {
     deletion: common::deletion::Flags,
     sn_id: SnId,
     id: ExtentId,
+    stage_id: common::ids::StageId,
     created: TimeSec,
     /// Second of the most recent metadata change, used by warm sync.
     updated: TimeSec,
@@ -593,6 +594,7 @@ impl<'a> JournalRead<'a> {
 struct ExtentState {
     sn: SnId,
     id: ExtentId,
+    stage_id: common::ids::StageId,
     created: TimeSec,
     updated: TimeSec,
     deletion: common::deletion::Flags,
@@ -630,6 +632,7 @@ struct SyncRequestDisk {
 fn put_extent_state(bytes: &mut Vec<u8>, state: ExtentState) {
     put_u64(bytes, state.sn.get());
     put_u32(bytes, state.id.get());
+    put_u32(bytes, state.stage_id.get());
     put_u64(bytes, state.created.number());
     put_u64(bytes, state.updated.number());
     bytes.push(state.deletion.bits());
@@ -646,6 +649,7 @@ fn read_extent_state(input: &mut JournalRead<'_>) -> Result<ExtentState> {
     Ok(ExtentState {
         sn: SnId::new(input.u64()?),
         id: ExtentId::new(input.u32()?),
+        stage_id: common::ids::StageId::new(input.u32()?),
         created: TimeSec::new(input.u64()?),
         updated: TimeSec::new(input.u64()?),
         deletion: common::deletion::Flags::from_bits(input.u8()?)?,
@@ -1102,6 +1106,7 @@ impl Extents {
             ExtentState {
                 sn: extent.sn_id,
                 id: extent.id,
+                stage_id: extent.stage_id,
                 created: extent.created,
                 updated: extent.updated,
                 deletion: extent.deletion,
@@ -1165,6 +1170,7 @@ impl Extents {
         let state = ExtentState {
             sn: extent.sn_id,
             id: extent.id,
+            stage_id: extent.stage_id,
             created: extent.created,
             updated: extent.updated,
             deletion: extent.deletion,
@@ -1213,6 +1219,7 @@ impl Extents {
                     deletion: state.deletion,
                     sn_id: state.sn,
                     id: state.id,
+                    stage_id: state.stage_id,
                     created: state.created,
                     updated: state.updated,
                     sealed: state.sealed,
@@ -1229,6 +1236,7 @@ impl Extents {
         let updated = previous_updated.map_or(state.updated, |old| old.max(state.updated));
         let extent = &mut self.extents[place];
         extent.deletion = state.deletion;
+        extent.stage_id = state.stage_id;
         extent.updated = updated;
         extent.sealed = state.sealed;
         extent.instance_flags = state.instance_flags;
@@ -1579,7 +1587,7 @@ impl Extents {
                 hard,
                 maximum,
             )?;
-            self.place(sn, id, created)?
+            self.place(sn, id, common::ids::StageId::NONE, created)?
         };
         let old_flags = self.extents[place].deletion.bits();
         let old_retain_until = self.extras.get(&key).map(|extra| extra.retain_until);
@@ -1608,7 +1616,13 @@ impl Extents {
         Ok(())
     }
 
-    fn place(&mut self, sn: SnId, id: ExtentId, created: TimeSec) -> Result<usize> {
+    fn place(
+        &mut self,
+        sn: SnId,
+        id: ExtentId,
+        stage_id: common::ids::StageId,
+        created: TimeSec,
+    ) -> Result<usize> {
         if let Some(place) = self.at.get(&(sn, id)) {
             let held = self.extents[*place].created;
             if held != created {
@@ -1619,12 +1633,16 @@ impl Extents {
             if !self.extents[*place].deletion.readable(false) {
                 return Err(Error::new("extent is deleted"));
             }
+            if self.extents[*place].stage_id != stage_id {
+                return Err(Error::new("extent append names a different staging area"));
+            }
             return Ok(*place);
         }
         self.extents.push(Extent {
             deletion: common::deletion::Flags::live(),
             sn_id: sn,
             id,
+            stage_id,
             created,
             updated: created,
             sealed: false,
@@ -1708,7 +1726,8 @@ impl Extents {
         scn: Scn,
     ) -> Result<Took> {
         let logical_size = appending.holds.logical;
-        let place = self.place(appending.sn, appending.extent, appending.created)?;
+        let place =
+            self.place(appending.sn, appending.extent, appending.staging_area, appending.created)?;
         let extent = &mut self.extents[place];
         if extent.instance_flags & (common::instance::CORRUPT | common::instance::INCOMPLETE) != 0 {
             return Err(Error::new("extent instance is corrupt or incomplete"));
@@ -1852,7 +1871,8 @@ impl Extents {
         scn: Scn,
     ) -> Result<Written> {
         let logical_size = appending.holds.logical;
-        let place = self.place(appending.sn, appending.extent, appending.created)?;
+        let place =
+            self.place(appending.sn, appending.extent, appending.staging_area, appending.created)?;
         if self.extents[place].sealed {
             return Err(Error::new(format!(
                 "extent {} of sn {} is sealed, so nothing more goes in it",
@@ -4610,6 +4630,7 @@ mod tests {
         AppendBlock {
             sn: SnId::new(sn),
             extent: ExtentId::new(extent),
+            staging_area: common::ids::StageId::NONE,
             created: TimeSec::new(1_000_000),
             framing: Framing::Lf,
             crc: common::crc::of(bytes),

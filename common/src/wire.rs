@@ -45,7 +45,7 @@ pub fn message_pool() -> Result<&'static pool::ChunkPool> {
 pub use buffer::{FrameBuffer, Message, MessageBuffer};
 
 use crate::config::Messaging;
-use crate::ids::{DiskId, DnId, EnId, ExtentId, ObjectId, RangeId, SnId, StreamId};
+use crate::ids::{DiskId, DnId, EnId, ExtentId, ObjectId, RangeId, SnId, StageId, StreamId};
 use crate::offset::{ECoff, ELoff, ERoff, OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
 use crate::scn::Scn;
 use crate::seal::{self, Seal};
@@ -412,6 +412,10 @@ ops! {
     StreamDone = 239, "stream-done";
     DnSealStream = 240, "dn-seal-stream-action";
     ForwardRequest = 241, "forward-request";
+    SnCkStages = 242, "sn-checkpoint-stages";
+    SnCkStage = 243, "sn-checkpoint-stage";
+    SnCkStageChunk = 244, "sn-checkpoint-stage-chunk";
+    SnDeleteStages = 245, "sn-delete-stages-action";
 }
 
 impl std::fmt::Display for Op {
@@ -603,6 +607,10 @@ impl StructWriter {
     }
 
     pub fn extent_id(&mut self, value: ExtentId) {
+        self.number_u32(value.get());
+    }
+
+    pub fn stage_id(&mut self, value: StageId) {
         self.number_u32(value.get());
     }
 
@@ -910,6 +918,10 @@ impl<'a> StructReader<'a> {
 
     pub fn extent_id(&mut self) -> Result<ExtentId> {
         Ok(ExtentId::new(self.number_u32()?))
+    }
+
+    pub fn stage_id(&mut self) -> Result<StageId> {
+        Ok(StageId::new(self.number_u32()?))
     }
 
     pub fn scn(&mut self) -> Result<crate::scn::Scn> {
@@ -1375,6 +1387,8 @@ impl Resp {
 pub struct AppendBlock {
     pub sn: SnId,
     pub extent: ExtentId,
+    /// SN-owned staging area containing this extent's staged instances.
+    pub staging_area: StageId,
     /// The second the extent was created in, which is part of its name.
     pub created: TimeSec,
     /// Framing of the records in this append block.
@@ -1602,6 +1616,7 @@ impl AppendBlock {
         payload.disk_id(disk);
         payload.sn_id(self.sn);
         payload.extent_id(self.extent);
+        payload.stage_id(self.staging_area);
         payload.time_sec(self.created);
         payload.number_u8(kind);
         payload.number_u32(width);
@@ -1648,6 +1663,7 @@ impl AppendBlock {
         let disk = payload.disk_id()?;
         let sn = payload.sn_id()?;
         let extent = payload.extent_id()?;
+        let staging_area = payload.stage_id()?;
         let created = payload.time_sec()?;
         let kind = payload.number_u8()?;
         let width = payload.number_u32()?;
@@ -1697,6 +1713,7 @@ impl AppendBlock {
             AppendBlock {
                 sn,
                 extent,
+                staging_area,
                 created,
                 framing: crate::framing::Framing::of_wire(kind, width)?,
                 crc,
@@ -2484,6 +2501,7 @@ mod tests {
         let block = AppendBlock {
             sn: SnId::new(3),
             extent: ExtentId::new(17),
+            staging_area: StageId::new(23),
             created: TimeSec::new(1_000_000),
             framing: crate::framing::Framing::Lf,
             crc: 0xae8b_1486_0a79_9888,
@@ -2566,6 +2584,7 @@ mod tests {
         let block = AppendBlock {
             sn: SnId::new(3),
             extent: ExtentId::new(17),
+            staging_area: StageId::new(23),
             created: TimeSec::new(1_000_000),
             framing: crate::framing::Framing::Lf,
             crc: 99,

@@ -1,7 +1,7 @@
 //! Per-disk EN checkpoint state.
 use super::*;
 
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 
 pub(super) fn decode(
     data: &[u8],
@@ -116,6 +116,7 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
             ExtentState {
                 sn: extent.sn_id,
                 id: extent.id,
+                stage_id: extent.stage_id,
                 created: extent.created,
                 updated: extent.updated,
                 deletion: extent.deletion,

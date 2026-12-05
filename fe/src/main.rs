@@ -25,12 +25,14 @@ use common::config::Compress;
 use common::config::{FEConfig, ServiceKind};
 use common::deletion::{read_soft_deleted, with_read_soft_deleted};
 use common::framing::Framing;
-use common::ids::{DiskId, DnId, EnId, ExtentId, SnId, StreamId};
+use common::ids::{DiskId, DnId, EnId, ExtentId, SnId, StageId, StreamId};
 use common::info::{
     AppendFlags, Batch, Described, Expecting, Shape, StreamDone, StreamName, UNKNOWN, Wanted,
 };
 use common::logw;
-use common::offset::{ELoff, ERoff, OCoff, OEoff, OLoff, ORoff, SRoff};
+#[cfg(test)]
+use common::offset::ELoff;
+use common::offset::{ERoff, OCoff, OEoff, OLoff, ORoff, SRoff};
 use common::range::{
     Budget, Detail, ExtentCovered, ExtentRange, ExtentStart, Filled, ObjectCovered, ObjectPiece,
     Piece, Range, Start, Want,
@@ -96,6 +98,7 @@ const COORDINATED: &[Op] = &[Op::AppendRecord, Op::ReadRecord];
 struct Open {
     sn: SnId,
     id: ExtentId,
+    stage: StageId,
     created: TimeSec,
     /// The stream-local number of this extent's first record, which is what turns an
     /// extent-local number into a durable reference.
@@ -118,6 +121,7 @@ impl Open {
             return None;
         }
         let id = payload.extent_id().ok()?;
+        let stage = payload.stage_id().ok()?;
         let created = payload.time_sec().ok()?;
         let first_record = payload.sroff().ok()?;
         let records = payload.eroff().ok()?;
@@ -130,6 +134,7 @@ impl Open {
         (!disks.is_empty()).then_some(Open {
             sn,
             id,
+            stage,
             created,
             first_record,
             records,
@@ -1296,6 +1301,7 @@ fn append_request(open: &Open, framing: Framing, first: AppendPart, tail: &[Appe
     AppendBlock {
         sn: open.sn,
         extent: open.id,
+        staging_area: open.stage,
         created: open.created,
         framing: framing.storage(),
         crc: first.crc,
@@ -2765,6 +2771,7 @@ mod tests {
     fn an_open_extent_is_read_out_of_the_sns_answer() {
         let mut payload = StructWriter::new();
         payload.extent_id(ExtentId::new(7));
+        payload.stage_id(StageId::new(8));
         payload.time_sec(TimeSec::new(1_000_000));
         payload.sroff(SRoff::new(40));
         payload.eroff(ERoff::new(90));
@@ -2876,6 +2883,7 @@ mod tests {
         let open = Open {
             sn: SnId::new(0),
             id: ExtentId::new(7),
+            stage: StageId::new(1),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(40),
             records: ERoff::ZERO,
@@ -2933,6 +2941,7 @@ mod tests {
         let open = Open {
             sn: SnId::new(0),
             id: ExtentId::new(7),
+            stage: StageId::new(1),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::ZERO,
             records: ERoff::ZERO,
@@ -2947,6 +2956,7 @@ mod tests {
         Open {
             sn: SnId::new(0),
             id: ExtentId::new(id),
+            stage: StageId::new(id),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(first_record),
             records: ERoff::ZERO,

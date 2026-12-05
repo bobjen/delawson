@@ -184,6 +184,7 @@ pub fn sn_config() -> SNConfig {
         stream_share: 0.333,
         repair_checkpoint_indexes: false,
         sync_loop_interval_sec: 1,
+        extent_rate_decay_interval_sec: 60,
         en_disk_sync_interval_sec: 30,
         en_warm_sync_interval_sec: 120,
         en_cold_sync_interval_sec: 7 * 24 * 60 * 60,
@@ -192,6 +193,9 @@ pub fn sn_config() -> SNConfig {
         subtract_fraction_average_free: 0.05,
         placement_retries: 10,
         placement_slack: 1.333,
+        max_stage_extents_per_second: 1.0,
+        min_stage_extents_per_second: 0.01,
+        stage_deletion_delay: 24 * 60 * 60,
     }
 }
 

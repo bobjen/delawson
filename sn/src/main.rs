@@ -21,7 +21,7 @@ use common::config::{SNConfig, ServiceKind};
 use common::deletion::{
     Delete, Extras, Flags, SharedExtras, Target, bad, forward, read_soft_deleted,
 };
-use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StreamId};
+use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
 use common::info::{ExtentRow, ExtentRun, Listing, StreamDone, StreamName, Totals};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::range::Filled;
@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::align_of;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -287,6 +287,146 @@ unsafe impl pool::LockedItem for Stream {
 /// was wrong for every other (§17.29.1).
 const INLINE_EXTENT_INSTANCES: usize = 4;
 const EXTENT_INSTANCE_BYTES: usize = 5;
+const STAGE_INSTANCES: usize = 4;
+
+/// An exponential average of extent creations per sync-loop interval.
+#[derive(Default)]
+struct ExtentRateEma {
+    pending_creations: u64,
+    average_creations: f64,
+}
+
+impl ExtentRateEma {
+    fn record(&mut self) {
+        self.pending_creations = self.pending_creations.saturating_add(1);
+    }
+
+    fn update(&mut self, sync_loop_interval_sec: u64, decay_interval_sec: u64) {
+        let weight = sync_loop_interval_sec as f64 / decay_interval_sec as f64;
+        let count = std::mem::take(&mut self.pending_creations) as f64;
+        self.average_creations += weight * (count - self.average_creations);
+    }
+}
+
+#[derive(Default)]
+struct StagePlanner {
+    next: usize,
+    creations: ExtentRateEma,
+    /// Stages reserved by local create actions that have not applied yet. A later
+    /// extent may use one of these while carrying the same Stage description, so
+    /// concurrent opens do not create one staging area apiece before the first
+    /// Raft action is applied.
+    pending: Vec<(StageId, Vec<SnDiskId>)>,
+}
+
+fn stage_count_for(value: f64, round_up: bool) -> usize {
+    let value = if round_up { value.ceil() } else { value.floor() };
+    if !value.is_finite() || value >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        value.max(1.0) as usize
+    }
+}
+
+fn target_stage_count(
+    average_creations_per_loop: f64,
+    live: usize,
+    maximum: usize,
+    sync_loop_interval_sec: u64,
+    max_per_stage: f64,
+    min_per_stage: f64,
+) -> usize {
+    if maximum == 0 {
+        return 0;
+    }
+    let interval = sync_loop_interval_sec as f64;
+    let required =
+        stage_count_for(average_creations_per_loop / (max_per_stage * interval), true).min(maximum);
+    let allowed = stage_count_for(average_creations_per_loop / (min_per_stage * interval), false)
+        .min(maximum);
+    if live < required {
+        required
+    } else if live > allowed {
+        required.max(allowed)
+    } else {
+        live.max(1).min(maximum)
+    }
+}
+
+/// One staging area is replicated, with the same contents and metadata, on four EN disks.
+/// Its extent-reference count is reconstructed from extents when a checkpoint is loaded.
+#[repr(C)]
+struct Stage {
+    id: StageId,
+    /// The four EN disks storing this stage, primary first. Checkpoints preserve this order.
+    disks: [SnDiskId; STAGE_INSTANCES],
+    extent_refs: AtomicU32,
+    /// When its last extent reference was removed. Unreferenced stages remain reusable
+    /// until StageDeletionDelay expires.
+    empty_since: AtomicU64,
+}
+
+impl Stage {
+    fn blank() -> Self {
+        Self {
+            id: StageId::NONE,
+            disks: [SnDiskId::NONE; STAGE_INSTANCES],
+            extent_refs: AtomicU32::new(0),
+            empty_since: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn from_disks(
+        id: StageId,
+        disks: &[SnDiskId],
+        extent_refs: u32,
+        empty_since: Option<TimeSec>,
+    ) -> Result<Self> {
+        if id.is_none() || disks.len() != STAGE_INSTANCES || disks.iter().any(|disk| disk.is_none())
+        {
+            return Err(Error::new("SN staging area needs an id and exactly four disks"));
+        }
+        for (at, disk) in disks.iter().enumerate() {
+            if disks[..at].contains(disk) {
+                return Err(Error::new("SN staging area names one disk more than once"));
+            }
+        }
+        let disks =
+            disks.try_into().map_err(|_| Error::new("SN staging area does not have four disks"))?;
+        Ok(Self {
+            id,
+            disks,
+            extent_refs: AtomicU32::new(extent_refs),
+            empty_since: AtomicU64::new(empty_since.map_or(u64::MAX, TimeSec::number)),
+        })
+    }
+
+    fn empty_since(&self) -> Option<TimeSec> {
+        match self.empty_since.load(Ordering::Acquire) {
+            u64::MAX => None,
+            seconds => Some(TimeSec::new(seconds)),
+        }
+    }
+
+    fn init(&mut self) {
+        self.id = StageId::NONE;
+        self.disks = [SnDiskId::NONE; STAGE_INSTANCES];
+        self.extent_refs.store(0, Ordering::Relaxed);
+        self.empty_since.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+unsafe impl pool::PoolItem for Stage {
+    unsafe fn init(slot: *mut Self) {
+        // SAFETY: the pool provides aligned, fresh storage for one Stage.
+        unsafe {
+            slot.write(Self::blank());
+            (*slot).init();
+        }
+    }
+}
+
+type StagePool = Pool<Stage, { align_of::<Stage>() }>;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -297,9 +437,13 @@ struct Extent {
     logical: ELoff,
     compressed: ECoff,
     id: ExtentId,
+    /// The staging area that owns the staged instances of this extent; its primary is first
+    /// in `disks` below, matching the Stage's primary.
+    stage: StageId,
     records: ERoff,
     created: TimeSec,
     /// Four common instances inline; overflow lives in this extent's EXTRA sidecar.
+    /// Stage instance disks in primary-first order, so FE routes staged reads and appends to [0].
     disks: [SnDiskId; INLINE_EXTENT_INSTANCES],
     instance_flags: [u8; INLINE_EXTENT_INSTANCES],
     /// Total instance count, including any overflow instances.
@@ -369,6 +513,7 @@ impl Extent {
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
             id: ExtentId::NONE,
+            stage: StageId::NONE,
             records: ERoff::ZERO,
             created: TimeSec::EPOCH,
             disks: [SnDiskId::NONE; INLINE_EXTENT_INSTANCES],
@@ -390,6 +535,7 @@ impl Extent {
             logical: self.logical,
             compressed: self.compressed,
             id: self.id,
+            stage: self.stage,
             records: self.records,
             created: self.created,
             disks,
@@ -436,6 +582,7 @@ impl Extent {
                 logical: data.logical,
                 compressed: data.compressed,
                 id: data.id,
+                stage: data.stage,
                 records: data.records,
                 created: data.created,
                 disks,
@@ -544,6 +691,7 @@ impl Extent {
     fn init(&mut self) {
         self.deletion = Flags::default();
         self.sealed = false;
+        self.stage = StageId::NONE;
         self.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
         self.instance_flags = [0; INLINE_EXTENT_INSTANCES];
         self.instance_count = 0;
@@ -1465,6 +1613,217 @@ impl Drop for ExtentTable {
         }
     }
 }
+
+/// Stable-index storage for SN staging areas. The pool is sized to the same
+/// maximum as extents; empty stages remain in the table until their deletion delay expires.
+struct StageTable {
+    pool: StagePool,
+    base: NonNull<Stage>,
+    len: AtomicUsize,
+    max: u32,
+}
+
+// SAFETY: base points into the owned pool's stable mapping; SN accesses the
+// table under its shared state RwLock, len and per-stage reference counts are atomic.
+unsafe impl Send for StageTable {}
+unsafe impl Sync for StageTable {}
+
+impl StageTable {
+    fn new(max_stages: u32) -> pool::Result<Self> {
+        let pool = StagePool::new(max_stages, 0)?;
+        let base = pool.base_ptr();
+        let len = pool.issued_blocks() as usize;
+        Ok(Self { pool, base, len: AtomicUsize::new(len), max: max_stages })
+    }
+
+    fn alloc_id(&self) -> pool::Result<StageId> {
+        let block = self.pool.alloc_with_len(&self.len)?;
+        let id = StageId::new(block.index());
+        std::mem::forget(block);
+        Ok(id)
+    }
+
+    fn is_free(&self, id: StageId) -> pool::Result<bool> {
+        self.pool.is_free(id.get())
+    }
+
+    fn reserve_id(&mut self, id: StageId) -> pool::Result<()> {
+        let block = self.pool.reserve_with_len(id.get(), &self.len)?;
+        std::mem::forget(block);
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    fn is_live(&self, id: StageId) -> bool {
+        let index = id.get() as usize;
+        index < self.len() && self[index].id == id
+    }
+
+    fn check_vacant(&self, id: StageId) -> Result<()> {
+        let index = id.get() as usize;
+        if id.is_none() || index >= self.max as usize {
+            return Err(Error::new("staging area slot is out of range"));
+        }
+        if index < self.len() && !self[index].id.is_none() {
+            return Err(Error::new("staging area slot is already occupied"));
+        }
+        Ok(())
+    }
+
+    fn insert_reserved(&mut self, wanted: StageId, stage: Stage) -> Result<()> {
+        self.check_vacant(wanted)?;
+        if self.pool.is_free(wanted.get()).map_err(|error| Error::new(error.to_string()))? {
+            return Err(Error::new("reserved staging area slot is free"));
+        }
+        if stage.id != wanted || stage.extent_refs.load(Ordering::Acquire) == 0 {
+            return Err(Error::new("staging area action has an invalid identity or no extents"));
+        }
+        unsafe { *self.base.as_ptr().add(wanted.get() as usize) = stage };
+        Ok(())
+    }
+
+    fn restore(&self, wanted: StageId, stage: Stage) -> Result<()> {
+        let index = wanted.get() as usize;
+        if wanted.is_none() || index >= self.len() || stage.id != wanted {
+            return Err(Error::new(
+                "checkpoint staging area slot is outside the initialized prefix",
+            ));
+        }
+        let block = self.pool.reserve_issued(wanted.get()).map_err(|error| {
+            Error::new(format!("reserve checkpoint staging area {}: {error}", wanted.get()))
+        })?;
+        let slot = unsafe { self.base.as_ptr().add(index) };
+        unsafe {
+            if !(*slot).id.is_none() {
+                return Err(Error::new("checkpoint staging area slot was not vacant"));
+            }
+            *slot = stage;
+        }
+        std::mem::forget(block);
+        Ok(())
+    }
+
+    fn add_extent_reference(&self, id: StageId, disks: &[SnDiskId]) -> Result<()> {
+        let stage = self
+            .get(id.get() as usize)
+            .filter(|stage| stage.id == id)
+            .ok_or_else(|| Error::new("extent refers to an unknown staging area"))?;
+        if stage.disks.as_slice() != disks {
+            return Err(Error::new("staged extent instances do not match their staging area"));
+        }
+        stage
+            .extent_refs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_add(1))
+            .map_err(|_| Error::new("staging area extent reference count overflow"))?;
+        stage.empty_since.store(u64::MAX, Ordering::Release);
+        Ok(())
+    }
+
+    fn release_extent_reference(&mut self, id: StageId, now: TimeSec) -> Result<()> {
+        let index = id.get() as usize;
+        let stage = self
+            .get(index)
+            .filter(|stage| stage.id == id)
+            .ok_or_else(|| Error::new("deleted extent refers to an unknown staging area"))?;
+        let prior = stage
+            .extent_refs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_sub(1))
+            .map_err(|_| Error::new("staging area has no extent references to release"))?;
+        if prior == 1 {
+            stage.empty_since.store(now.number(), Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn live_ids(&self) -> Vec<StageId> {
+        self.iter().filter(|stage| !stage.id.is_none()).map(|stage| stage.id).collect()
+    }
+
+    fn live_count(&self) -> usize {
+        self.iter().filter(|stage| !stage.id.is_none()).count()
+    }
+
+    fn expired_ids(&self, older_than: TimeSec) -> Vec<StageId> {
+        self.iter()
+            .filter(|stage| {
+                !stage.id.is_none()
+                    && stage.extent_refs.load(Ordering::Acquire) == 0
+                    && stage.empty_since().is_some_and(|since| since <= older_than)
+            })
+            .map(|stage| stage.id)
+            .collect()
+    }
+
+    fn delete_if_expired(&mut self, id: StageId, older_than: TimeSec) -> Result<()> {
+        let index = id.get() as usize;
+        let Some(stage) = self.get(index).filter(|stage| stage.id == id) else {
+            return Ok(());
+        };
+        if stage.extent_refs.load(Ordering::Acquire) != 0
+            || !stage.empty_since().is_some_and(|since| since <= older_than)
+        {
+            return Ok(());
+        }
+        self[index] = Stage::blank();
+        self.pool
+            .release(id.get())
+            .map_err(|error| Error::new(format!("release expired staging area {id}: {error}")))
+    }
+
+    fn release_id(&mut self, id: StageId) -> pool::Result<()> {
+        self.pool.release(id.get())
+    }
+
+    fn finish_restore(&mut self, len: usize) -> Result<()> {
+        let current = self.len();
+        if len < current || len > self.max as usize {
+            return Err(Error::new("invalid restored SN staging area table length"));
+        }
+        if len > current {
+            let id = StageId::new((len - 1) as u32);
+            self.reserve_id(id).map_err(|error| {
+                Error::new(format!("reserve SN staging area table prefix: {error}"))
+            })?;
+            self.release_id(id).map_err(|error| {
+                Error::new(format!("release SN staging area table tail: {error}"))
+            })?;
+        }
+        if self.len() != len {
+            return Err(Error::new("SN staging area table length was not restored"));
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.max).expect("rebuilding SN staging area table");
+    }
+}
+
+impl Deref for StageTable {
+    type Target = [Stage];
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.len()) }
+    }
+}
+
+impl DerefMut for StageTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let len = self.len();
+        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), len) }
+    }
+}
+
+impl Drop for StageTable {
+    fn drop(&mut self) {
+        for index in 0..self.pool.issued_blocks() as usize {
+            unsafe { std::ptr::drop_in_place(self.base.as_ptr().add(index)) };
+        }
+    }
+}
 /// Persistent extent fields copied into Raft action payloads and held until replies are built.
 /// Later lifecycle changes are separate Raft actions that update these flags.
 #[derive(Clone, Debug)]
@@ -1476,6 +1835,8 @@ struct ExtentData {
     /// The slot index in this SN's extent pool. The full extent name also includes
     /// the SN and creation second, but Raft members must agree on this slot.
     id: ExtentId,
+    /// The SN-owned staging area for this extent's staged instances.
+    stage: StageId,
     /// Final record count once sealed; it can be zero for a sealed empty extent.
     /// `ERoff`, so it cannot be handed to anything counting a stream's or an object's
     /// records — and 32-bit because an extent seals at 32 MB compressed, so even
@@ -1528,6 +1889,9 @@ struct ExtentRef {
     logical: ELoff,
     compressed: ECoff,
     id: ExtentId,
+    stage: StageId,
+    /// The action carries the Stage description, creating it if it has not applied yet.
+    stage_in_action: bool,
     records: ERoff,
     created: TimeSec,
     disks: Vec<(EnId, DiskId)>,
@@ -1535,7 +1899,7 @@ struct ExtentRef {
 }
 
 impl ExtentRef {
-    fn from_data(data: ExtentData, roster: &[(EnId, DiskId)]) -> Result<Self> {
+    fn from_data(data: ExtentData, roster: &[(EnId, DiskId)], new_stage: bool) -> Result<Self> {
         if data.disks.len() != data.instance_flags.len() {
             return Err(Error::new("SN extent instance flags do not match its disk list"));
         }
@@ -1553,6 +1917,8 @@ impl ExtentRef {
             logical: data.logical,
             compressed: data.compressed,
             id: data.id,
+            stage: data.stage,
+            stage_in_action: new_stage,
             records: data.records,
             created: data.created,
             disks,
@@ -1581,6 +1947,7 @@ impl ExtentRef {
             logical: self.logical,
             compressed: self.compressed,
             id: self.id,
+            stage: self.stage,
             records: self.records,
             created: self.created,
             disks,
@@ -1606,6 +1973,12 @@ struct DeleteCmd {
 struct DeleteDoneCmd {
     name: StreamName,
     now: TimeSec,
+}
+
+#[derive(Clone, Debug)]
+struct DeleteStagesCmd {
+    ids: Vec<StageId>,
+    older_than: TimeSec,
 }
 
 #[derive(Clone)]
@@ -1639,6 +2012,15 @@ struct DeleteQueue {
 
 type ExtentActionKey = (u16, Vec<u8>);
 
+#[derive(Clone, Copy)]
+struct PendingSlots {
+    extent: ExtentId,
+    /// This action owns the pool reservation (only the first pending create does).
+    stage: Option<StageId>,
+    /// The action carries the Stage description, creating it if it has not applied yet.
+    stage_in_action: bool,
+}
+
 fn extent_action_key(action: &raft::Action) -> ExtentActionKey {
     (action.op.code(), action.fields.clone())
 }
@@ -1657,6 +2039,29 @@ fn release_extent_id(table: &mut ExtentTable, id: ExtentId) {
         }
         Err(error) => {
             common::logn!("SN extent slot rollback failed", "extent {:?}, error {}", id, error)
+        }
+    }
+}
+
+fn release_stage_id(table: &mut StageTable, id: StageId) {
+    if table.is_live(id) {
+        // Another pending create may already have installed this shared Stage.
+        return;
+    }
+    match table.is_free(id) {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(error) = table.release_id(id) {
+                common::logn!(
+                    "SN staging area slot rollback failed",
+                    "stage {:?}, error {}",
+                    id,
+                    error
+                );
+            }
+        }
+        Err(error) => {
+            common::logn!("SN staging area slot rollback failed", "stage {:?}, error {}", id, error)
         }
     }
 }
@@ -1711,6 +2116,90 @@ fn claim_extent_id(
     Ok(())
 }
 
+/// Add one staged extent reference, creating the shared Stage record when the
+/// action carries its description. Several outstanding extent creates may carry
+/// the same pending Stage description; Raft applies them in order, so the first
+/// installs the Stage and later ones add references to it.
+fn add_stage_reference(
+    table: &mut StageTable,
+    id: StageId,
+    disks: &[SnDiskId],
+    create_if_missing: bool,
+    local_id: Option<StageId>,
+) -> Result<bool> {
+    if id.is_none() {
+        return Err(Error::new("staged extent has no staging area id"));
+    }
+    if let Some(stage) = table.get(id.get() as usize).filter(|stage| stage.id == id) {
+        if local_id.is_some_and(|local| local != id) {
+            return Err(Error::new("local staging area reservation does not match Raft action"));
+        }
+        if !create_if_missing && local_id.is_some() {
+            return Err(Error::new("local staging area reservation is unused"));
+        }
+        if stage.disks.as_slice() != disks {
+            return Err(Error::new("staging area description changed between extent creates"));
+        }
+        table.add_extent_reference(id, disks)?;
+        return Ok(false);
+    }
+    if !create_if_missing {
+        if local_id.is_some() {
+            return Err(Error::new("local staging area reservation is unused"));
+        }
+        return Err(Error::new("extent refers to an unknown staging area"));
+    }
+
+    let borrowed_pending_reservation = if let Some(local) = local_id {
+        if local != id {
+            return Err(Error::new("local staging area reservation does not match Raft action"));
+        }
+        if table.is_free(id).map_err(|error| Error::new(error.to_string()))? {
+            return Err(Error::new("primary staging area slot is free"));
+        }
+        false
+    } else if table.is_free(id).map_err(|error| Error::new(error.to_string()))? {
+        table.reserve_id(id).map_err(|error| Error::new(error.to_string()))?;
+        false
+    } else {
+        // The primary may already have reserved this blank slot for an earlier
+        // create action that is still pending application.
+        true
+    };
+    let stage = match Stage::from_disks(id, disks, 1, None) {
+        Ok(stage) => stage,
+        Err(error) => {
+            if !borrowed_pending_reservation && local_id.is_none() {
+                let _ = table.release_id(id);
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = table.insert_reserved(id, stage) {
+        if !borrowed_pending_reservation && local_id.is_none() {
+            let _ = table.release_id(id);
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn staged_instance_disks(extent: &ExtentData) -> Result<Vec<SnDiskId>> {
+    if extent.disks.len() != extent.instance_flags.len() {
+        return Err(Error::new("extent instance flags do not match its disk list"));
+    }
+    let disks: Vec<_> = extent
+        .disks
+        .iter()
+        .zip(&extent.instance_flags)
+        .filter_map(|(&disk, &flags)| (flags & common::instance::STAGED != 0).then_some(disk))
+        .collect();
+    if disks.len() != STAGE_INSTANCES {
+        return Err(Error::new("extent must have four staged instances for its Stage"));
+    }
+    Ok(disks)
+}
+
 fn write_name(w: &mut StructWriter, name: StreamName) {
     w.range_id(name.range);
     w.stream_id(name.stream);
@@ -1725,6 +2214,8 @@ fn write_extent(w: &mut StructWriter, extent: &ExtentRef) {
     w.number_u8(extent.deletion.bits());
     w.flag(extent.sealed);
     w.extent_id(extent.id);
+    w.stage_id(extent.stage);
+    w.flag(extent.stage_in_action);
     w.eloff(extent.logical);
     w.ecoff(extent.compressed);
     w.eroff(extent.records);
@@ -1743,6 +2234,8 @@ fn read_extent(r: &mut StructReader<'_>) -> Result<ExtentRef> {
     let deletion = Flags::from_bits(r.number_u8()?)?;
     let sealed = r.flag()?;
     let id = r.extent_id()?;
+    let stage = r.stage_id()?;
+    let stage_in_action = r.flag()?;
     let logical = r.eloff()?;
     let compressed = r.ecoff()?;
     let records = r.eroff()?;
@@ -1772,6 +2265,8 @@ fn read_extent(r: &mut StructReader<'_>) -> Result<ExtentRef> {
         logical,
         compressed,
         id,
+        stage,
+        stage_in_action,
         records,
         created,
         disks,
@@ -2568,6 +3063,26 @@ sn_wire!(
     |r: &mut StructReader<'_>| Ok(DeleteDoneCmd { name: read_name(r)?, now: r.time_sec()? })
 );
 
+sn_wire!(
+    DeleteStagesCmd,
+    SnDeleteStages,
+    |v: &DeleteStagesCmd, w: &mut StructWriter| {
+        w.number_u32(v.ids.len() as u32);
+        for id in &v.ids {
+            w.stage_id(*id);
+        }
+        w.time_sec(v.older_than);
+    },
+    |r: &mut StructReader<'_>| {
+        let count = r.number_u32()?;
+        let mut ids = r.checked_vec(count)?;
+        for _ in 0..count {
+            ids.push(r.stage_id()?);
+        }
+        Ok(DeleteStagesCmd { ids, older_than: r.time_sec()? })
+    }
+);
+
 fn sn_action<T: raft::codec::Wire>(op: Op, value: &T) -> Result<raft::Action> {
     Ok(raft::Action::new(op, raft::codec::encode(value)?))
 }
@@ -2758,6 +3273,8 @@ struct SNState {
     stream_map: StreamTable,
     /// Stable extent indexes, protected by the same lock as the stream table.
     extent_table: ExtentTable,
+    /// Stable staging-area indexes; empty stages remain until their deletion delay expires.
+    stage_table: StageTable,
     /// Per-disk indexes of ExtentIds represented in the extents' disk lists.
     disk_extent_indexes: DiskExtentIndexes,
     /// EN disk inventory and the last complete disk/extent sync applied by Raft.
@@ -2818,11 +3335,14 @@ impl SNState {
             .map_err(|error| Error::new(format!("reserve SN stream table: {error}")))?;
         let extent_table = ExtentTable::new(max_extents)
             .map_err(|error| Error::new(format!("reserve SN extent table: {error}")))?;
+        let stage_table = StageTable::new(max_extents)
+            .map_err(|error| Error::new(format!("reserve SN staging area table: {error}")))?;
         let disk_extent_indexes = DiskExtentIndexes::new(max_extents)
             .map_err(|error| Error::new(format!("reserve SN disk extent indexes: {error}")))?;
         Ok(Self {
             stream_map,
             extent_table,
+            stage_table,
             disk_extent_indexes,
             ens: HashMap::new(),
             disk_usage: Vec::new(),
@@ -3090,7 +3610,7 @@ fn apply_sn_action_with_disks(
     disks: &[(EnId, DiskId)],
 ) -> Result<()> {
     let mut local_used = false;
-    apply_sn_slot(state, index, TimeSec::EPOCH, action, disks, None, &mut local_used)
+    apply_sn_slot(state, index, TimeSec::EPOCH, action, disks, None, None, &mut local_used)
 }
 
 fn apply_en_disk_sync(
@@ -3707,6 +4227,7 @@ fn reconcile_cold_instance_sync(
             logical: row.logical,
             compressed: row.compressed,
             id,
+            stage: StageId::NONE,
             records: row.records,
             created: row.created,
             disks: vec![sn_disk],
@@ -4319,14 +4840,46 @@ fn rebuild_disk_usage(
     Ok(())
 }
 
+#[derive(Default)]
+struct StageChanges {
+    created: Option<StageId>,
+    deleted: Vec<StageId>,
+}
+
+#[cfg(test)]
 fn apply_sn_slot(
+    state: &mut SNState,
+    index: u64,
+    now: TimeSec,
+    action: &raft::Action,
+    disks: &[(EnId, DiskId)],
+    local_id: Option<ExtentId>,
+    local_stage_id: Option<StageId>,
+    local_used: &mut bool,
+) -> Result<()> {
+    apply_sn_slot_with_changes(
+        state,
+        index,
+        now,
+        action,
+        disks,
+        local_id,
+        local_stage_id,
+        local_used,
+        &mut StageChanges::default(),
+    )
+}
+
+fn apply_sn_slot_with_changes(
     state: &mut SNState,
     _index: u64,
     now: TimeSec,
     action: &raft::Action,
     disks: &[(EnId, DiskId)],
     local_id: Option<ExtentId>,
+    local_stage_id: Option<StageId>,
     local_used: &mut bool,
+    stage_changes: &mut StageChanges,
 ) -> Result<()> {
     match action.op {
         Op::SnBuildDiskUsage => {
@@ -4464,12 +5017,20 @@ fn apply_sn_slot(
             if cmd.extent.sealed {
                 return Err(Error::new("open action creates an already-sealed extent"));
             }
+            let stage_id = cmd.extent.stage;
+            let stage_in_action = cmd.extent.stage_in_action;
+            if stage_id.is_none() && stage_in_action {
+                return Err(Error::new("open action has no staging area id"));
+            }
             let extent = cmd.extent.into_data(disks)?;
             let instance_disks = extent.disks.clone();
+            let stage_disks =
+                if stage_id.is_none() { Vec::new() } else { staged_instance_disks(&extent)? };
             let extent_key = (extent.id, extent.created);
             let SNState {
                 stream_map,
                 extent_table,
+                stage_table,
                 disk_extent_indexes,
                 extent_extras,
                 extents,
@@ -4486,7 +5047,9 @@ fn apply_sn_slot(
             }
             let id = extent.id;
             let (stored, overflow) = Extent::from_data_with_overflow(extent)?;
-            claim_extent_id(extent_table, id, local_id)?;
+            if let Err(error) = claim_extent_id(extent_table, id, local_id) {
+                return Err(error);
+            }
             if let Err(error) = extent_table.insert_reserved(id, stored) {
                 if local_id.is_none() {
                     release_extent_id(extent_table, id);
@@ -4509,6 +5072,39 @@ fn apply_sn_slot(
                 }
                 return Err(error);
             }
+            let stage_result = if stage_id.is_none() {
+                if local_stage_id.is_some() {
+                    Err(Error::new("local staging area reservation is unused by open action"))
+                } else {
+                    Ok(false)
+                }
+            } else {
+                add_stage_reference(
+                    stage_table,
+                    stage_id,
+                    &stage_disks,
+                    stage_in_action,
+                    local_stage_id,
+                )
+            };
+            match stage_result {
+                Ok(true) => stage_changes.created = Some(stage_id),
+                Ok(false) => {}
+                Err(error) => {
+                    disk_extent_indexes
+                        .remove_extent(id, &instance_disks, disks)
+                        .expect("rollback extent indexes after Stage installation failed");
+                    extent_extras.clear_auxiliary(
+                        &extent_key,
+                        &mut extent_table[id.get() as usize].deletion,
+                    );
+                    extent_table[id.get() as usize] = Extent::blank();
+                    if local_id.is_none() {
+                        release_extent_id(extent_table, id);
+                    }
+                    return Err(error);
+                }
+            }
             held.open = Some(id);
             *extents += 1;
             *local_used = true;
@@ -4516,10 +5112,18 @@ fn apply_sn_slot(
         }
         Op::SnSeal => {
             let cmd: SealCmd = raft::codec::decode(&action.fields)?;
-            let next = cmd.next.map(|extent| extent.into_data(disks)).transpose()?;
+            let next = cmd
+                .next
+                .map(|extent| {
+                    let stage_id = extent.stage;
+                    let stage_in_action = extent.stage_in_action;
+                    extent.into_data(disks).map(|data| (data, stage_id, stage_in_action))
+                })
+                .transpose()?;
             let SNState {
                 stream_map,
                 extent_table,
+                stage_table,
                 disk_extent_indexes,
                 extents,
                 sealed,
@@ -4543,18 +5147,25 @@ fn apply_sn_slot(
             let sealed_records =
                 held.sealed_records.plus(SRoff::from_extent(cmd.came_to.records))?;
             let is_full = held.sealed.len() as u64 + 1 >= cmd.per_stream;
-            let next_id = if let Some(next) = next {
+            let next_id = if let Some((next, stage_id, new_stage)) = next {
                 if is_full {
                     return Err(Error::new("seal action creates an extent for a full stream"));
                 }
                 if next.sealed {
                     return Err(Error::new("seal action creates an already-sealed extent"));
                 }
+                if stage_id.is_none() && new_stage {
+                    return Err(Error::new("seal action has no staging area id"));
+                }
                 let id = next.id;
                 let extent_key = (next.id, next.created);
                 let instance_disks = next.disks.clone();
+                let stage_disks =
+                    if stage_id.is_none() { Vec::new() } else { staged_instance_disks(&next)? };
                 let (stored, overflow) = Extent::from_data_with_overflow(next)?;
-                claim_extent_id(extent_table, id, local_id)?;
+                if let Err(error) = claim_extent_id(extent_table, id, local_id) {
+                    return Err(error);
+                }
                 if let Err(error) = extent_table.insert_reserved(id, stored) {
                     if local_id.is_none() {
                         release_extent_id(extent_table, id);
@@ -4578,6 +5189,39 @@ fn apply_sn_slot(
                         release_extent_id(extent_table, id);
                     }
                     return Err(error);
+                }
+                let stage_result = if stage_id.is_none() {
+                    if local_stage_id.is_some() {
+                        Err(Error::new("local staging area reservation is unused by seal action"))
+                    } else {
+                        Ok(false)
+                    }
+                } else {
+                    add_stage_reference(
+                        stage_table,
+                        stage_id,
+                        &stage_disks,
+                        new_stage,
+                        local_stage_id,
+                    )
+                };
+                match stage_result {
+                    Ok(true) => stage_changes.created = Some(stage_id),
+                    Ok(false) => {}
+                    Err(error) => {
+                        disk_extent_indexes
+                            .remove_extent(id, &instance_disks, disks)
+                            .expect("rollback extent indexes after Stage installation failed");
+                        extent_extras.clear_auxiliary(
+                            &extent_key,
+                            &mut extent_table[id.get() as usize].deletion,
+                        );
+                        extent_table[id.get() as usize] = Extent::blank();
+                        if local_id.is_none() {
+                            release_extent_id(extent_table, id);
+                        }
+                        return Err(error);
+                    }
                 }
                 *local_used = true;
                 Some(id)
@@ -4751,6 +5395,7 @@ fn apply_sn_slot(
             let SNState {
                 stream_map,
                 extent_table,
+                stage_table,
                 disk_extent_indexes,
                 ens,
                 retired_streams,
@@ -4768,6 +5413,7 @@ fn apply_sn_slot(
             if pending.hard {
                 for task in pending.tasks.iter().filter(|task| task.hard) {
                     let extent = &mut extent_table[task.id.get() as usize];
+                    let stage_id = extent.stage;
                     let overflow =
                         extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
                     let instance_disks: Vec<_> =
@@ -4784,6 +5430,12 @@ fn apply_sn_slot(
                     extent.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
                     extent.instance_flags = [0; INLINE_EXTENT_INSTANCES];
                     extent.instance_count = 0;
+                    extent.stage = StageId::NONE;
+                    if !stage_id.is_none() {
+                        stage_table
+                            .release_extent_reference(stage_id, now)
+                            .expect("hard-deleted extent has a valid Stage reference");
+                    }
                     *extents -= 1;
                     for (en_id, disk_id) in disk_names {
                         if !disk_extent_indexes.has_instances((en_id, disk_id))
@@ -4812,6 +5464,20 @@ fn apply_sn_slot(
             }
             Ok(())
         }
+        Op::SnDeleteStages => {
+            let cmd: DeleteStagesCmd = raft::codec::decode(&action.fields)?;
+            for id in cmd.ids {
+                let was_live = state.stage_table.is_live(id);
+                state
+                    .stage_table
+                    .delete_if_expired(id, cmd.older_than)
+                    .expect("delete expired staging area slot");
+                if was_live && !state.stage_table.is_live(id) {
+                    stage_changes.deleted.push(id);
+                }
+            }
+            Ok(())
+        }
         _ => Err(Error::new(format!("unknown SN Raft action {}", action.op))),
     }
 }
@@ -4822,6 +5488,7 @@ impl raft::execution::Application for SNState {
         self.stream_map.clear();
         self.disk_extent_indexes.clear();
         self.extent_table.reset();
+        self.stage_table.reset();
         self.ens.clear();
         self.disk_usage.clear();
         self.disk_usage_available_disks = 0;
@@ -4850,7 +5517,10 @@ struct SN {
     deleting: Mutex<()>,
     delete_queue: Mutex<DeleteQueue>,
     /// Primary-owned pool slots keyed by the exact serialized action that uses them.
-    pending_extents: Mutex<HashMap<ExtentActionKey, ExtentId>>,
+    pending_extents: Mutex<HashMap<ExtentActionKey, PendingSlots>>,
+    /// Primary-side stage assignment is round-robin; the rate estimate is rebuilt from
+    /// applied extent-create actions and naturally warms after a restart.
+    stage_planner: Mutex<StagePlanner>,
     /// Maximum sealed extents one stream may hold, including extent references made by
     /// concatenation rather than by appending.
     per_stream: usize,
@@ -4869,6 +5539,7 @@ struct SN {
     /// restarted SN immediately asks its ENs to reconcile again.
     en_sync: Mutex<HashMap<EnId, EnSyncState>>,
     disk_usage_build_in_flight: AtomicBool,
+    last_stage_cleanup: AtomicU64,
     sync_stop: AtomicBool,
     sync_thread: Mutex<Option<JoinHandle<()>>>,
     gc_stop: AtomicBool,
@@ -5042,14 +5713,14 @@ impl SN {
         });
     }
 
-    fn remember_ext(&self, action: &raft::Action, id: ExtentId) -> Result<()> {
+    fn remember_ext(&self, action: &raft::Action, ids: PendingSlots) -> Result<()> {
         let key = extent_action_key(action);
         let mut pending =
             self.pending_extents.lock().map_err(|_| Error::new("pending extent lock poisoned"))?;
         if pending.contains_key(&key) {
             return Err(Error::new("extent action already has a local reservation"));
         }
-        pending.insert(key, id);
+        pending.insert(key, ids);
         Ok(())
     }
 
@@ -5058,8 +5729,13 @@ impl SN {
     fn cancel_ext_action(&self, key: &ExtentActionKey) {
         let mut state = self.global_lock.write();
         let id = self.pending_extents.lock().expect("pending extents").remove(key);
-        if let Some(id) = id {
-            release_extent_id(&mut state.extent_table, id);
+        if let Some(ids) = id {
+            release_extent_id(&mut state.extent_table, ids.extent);
+            if let Some(stage) = ids.stage.filter(|stage| {
+                !state.stage_table.get(stage.get() as usize).is_some_and(|row| row.id == *stage)
+            }) {
+                release_stage_id(&mut state.stage_table, stage);
+            }
         }
     }
 
@@ -5068,10 +5744,18 @@ impl SN {
         release_extent_id(&mut state.extent_table, id);
     }
 
-    fn commit_ext_action(&self, action: raft::Action, id: ExtentId) -> Result<u64> {
+    fn release_stage_id(&self, id: StageId) {
+        let mut state = self.global_lock.write();
+        release_stage_id(&mut state.stage_table, id);
+    }
+
+    fn commit_ext_action(&self, action: raft::Action, ids: PendingSlots) -> Result<u64> {
         let key = extent_action_key(&action);
-        if let Err(error) = self.remember_ext(&action, id) {
-            self.release_extent_id(id);
+        if let Err(error) = self.remember_ext(&action, ids) {
+            self.release_extent_id(ids.extent);
+            if let Some(stage) = ids.stage {
+                self.release_stage_id(stage);
+            }
             return Err(error);
         }
         let ticket = match self.queue_action(action) {
@@ -5098,12 +5782,15 @@ impl SN {
         self: &Arc<Self>,
         workers: server::WorkerQueue,
         action: raft::Action,
-        id: ExtentId,
+        ids: PendingSlots,
         done: impl FnOnce(Result<()>) + Send + 'static,
     ) {
         let key = extent_action_key(&action);
-        if let Err(error) = self.remember_ext(&action, id) {
-            self.release_extent_id(id);
+        if let Err(error) = self.remember_ext(&action, ids) {
+            self.release_extent_id(ids.extent);
+            if let Some(stage) = ids.stage {
+                self.release_stage_id(stage);
+            }
             workers.run(move || done(Err(error)));
             return;
         }
@@ -5213,10 +5900,62 @@ impl SN {
         Ok(())
     }
 
+    fn delete_expired_stages(&self, now: TimeSec) {
+        if !self.is_primary() {
+            return;
+        }
+        let older_than =
+            TimeSec::new(now.number().saturating_sub(self.config.stage_deletion_delay));
+        // Extent creation and expiry share this mutex so a just-selected empty
+        // Stage cannot be removed between choosing it and proposing its extent.
+        let _serial = self.deleting.lock().expect("SN mutation");
+        let ids = {
+            let state = self.global_lock.read();
+            state.stage_table.expired_ids(older_than).into_iter().take(256).collect::<Vec<_>>()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let count = ids.len();
+        let action = match sn_action(Op::SnDeleteStages, &DeleteStagesCmd { ids, older_than }) {
+            Ok(action) => action,
+            Err(error) => {
+                common::logn!("SN staging area deletion encoding failed", "{}", error);
+                return;
+            }
+        };
+        if let Err(error) = self.commit_action(action) {
+            common::logn!("SN staging area deletion failed", "count {}, error {}", count, error);
+        }
+    }
+
     fn sync_tick(self: &Arc<Self>, process: &Process) {
         let now = Instant::now();
         let now_sec = TimeSec::now();
         let disk_interval = Duration::from_secs(self.config.en_disk_sync_interval_sec);
+
+        self.stage_planner
+            .lock()
+            .expect("SN stage planner")
+            .creations
+            .update(self.config.sync_loop_interval_sec, self.config.extent_rate_decay_interval_sec);
+
+        let cleanup_interval = self.config.stage_deletion_delay.min(60).max(1);
+        let last_cleanup = self.last_stage_cleanup.load(Ordering::Acquire);
+        if self.is_primary()
+            && now_sec.number().saturating_sub(last_cleanup) >= cleanup_interval
+            && self
+                .last_stage_cleanup
+                .compare_exchange(
+                    last_cleanup,
+                    now_sec.number(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            self.delete_expired_stages(now_sec);
+        }
 
         let mut has_assigned_en = false;
         for identity in process.assigned_of_kind(ServiceKind::En) {
@@ -5892,18 +6631,149 @@ impl SN {
         Ok(())
     }
 
-    fn extent_ref(&self, extent: ExtentData) -> Result<ExtentRef> {
+    fn extent_ref(&self, extent: ExtentData, new_stage: bool) -> Result<ExtentRef> {
         let disks = self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?;
-        ExtentRef::from_data(extent, &disks)
+        ExtentRef::from_data(extent, &disks, new_stage)
+    }
+
+    fn desired_stage_count(&self, total_stages: usize) -> usize {
+        let average =
+            self.stage_planner.lock().expect("SN stage planner").creations.average_creations;
+        let available_disks = self.disks.lock().expect("SN disk roster").len();
+        target_stage_count(
+            average,
+            total_stages,
+            available_disks,
+            self.config.sync_loop_interval_sec,
+            self.config.max_stage_extents_per_second,
+            self.config.min_stage_extents_per_second,
+        )
+    }
+
+    fn reserve_new_staged_extent(&self) -> Result<(ExtentData, PendingSlots)> {
+        let now = TimeSec::now();
+        let disk_count = self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?.len();
+        if disk_count == 0 {
+            return Err(Error::new("SN has no EN disks for a staging area"));
+        }
+        let (id, stage, ensure_stage, mut disks, next_cursor, owns_stage_slot) = {
+            let state = self.global_lock.read();
+            // Keep the application lock before the planner lock. Raft apply uses
+            // that same order when it records applied extent creations.
+            let mut planner = self.stage_planner.lock().expect("SN stage planner");
+            let id = state
+                .extent_table
+                .alloc_id()
+                .map_err(|error| Error::new(format!("SN extent table is full: {error}")))?;
+            let mut candidates: Vec<(StageId, Vec<SnDiskId>, bool)> = state
+                .stage_table
+                .live_ids()
+                .into_iter()
+                .filter_map(|stage| {
+                    state
+                        .stage_table
+                        .get(stage.get() as usize)
+                        .map(|value| (stage, value.disks.to_vec(), true))
+                })
+                .collect();
+            planner.pending.retain(|(stage, _)| {
+                if candidates.iter().any(|(candidate, _, _)| candidate == stage) {
+                    return false;
+                }
+                !state.stage_table.is_free(*stage).unwrap_or(true)
+            });
+            candidates.extend(
+                planner.pending.iter().map(|(stage, disks)| (*stage, disks.clone(), false)),
+            );
+            candidates.sort_unstable_by_key(|(stage, _, _)| *stage);
+            let average_creations_per_loop = planner.creations.average_creations;
+            let target = target_stage_count(
+                average_creations_per_loop,
+                candidates.len(),
+                disk_count,
+                self.config.sync_loop_interval_sec,
+                self.config.max_stage_extents_per_second,
+                self.config.min_stage_extents_per_second,
+            );
+            if target == 0 {
+                drop(planner);
+                drop(state);
+                self.release_extent_id(id);
+                return Err(Error::new("SN cannot create a staging area without disks"));
+            }
+            if candidates.len() < target {
+                match state.stage_table.alloc_id() {
+                    Ok(stage) => {
+                        let position =
+                            candidates.partition_point(|(existing, _, _)| *existing < stage);
+                        (id, stage, true, Vec::new(), (position + 1) % target, true)
+                    }
+                    Err(error) => {
+                        drop(planner);
+                        drop(state);
+                        self.release_extent_id(id);
+                        return Err(Error::new(format!("SN staging area table is full: {error}")));
+                    }
+                }
+            } else {
+                let active = &candidates[..target];
+                let position = planner.next % active.len();
+                let (stage, disks, installed) = &active[position];
+                (id, *stage, !installed, disks.clone(), (position + 1) % target, false)
+            }
+        };
+        if owns_stage_slot {
+            disks = match self.pick_available_disks(STAGE_INSTANCES) {
+                Ok(disks) => disks,
+                Err(error) => {
+                    self.release_extent_id(id);
+                    self.release_stage_id(stage);
+                    return Err(error);
+                }
+            };
+        }
+        let mut planner = self.stage_planner.lock().expect("SN stage planner");
+        if owns_stage_slot {
+            planner.pending.push((stage, disks.clone()));
+        }
+        planner.next = next_cursor;
+        let extent = ExtentData {
+            deletion: Flags::live(),
+            sealed: false,
+            logical: ELoff::ZERO,
+            compressed: ECoff::ZERO,
+            id,
+            stage,
+            records: ERoff::ZERO,
+            created: now,
+            instance_flags: initial_instance_flags(&disks),
+            disks,
+        };
+        Ok((
+            extent,
+            PendingSlots {
+                extent: id,
+                stage: owns_stage_slot.then_some(stage),
+                stage_in_action: ensure_stage,
+            },
+        ))
     }
 
     fn extent_data_args(&self, extent: &ExtentData, first: SRoff) -> Vec<Arg> {
-        self.extent_fields_args(extent.id, extent.created, extent.records, &extent.disks, first)
+        self.extent_fields_args(
+            extent.id,
+            extent.stage,
+            extent.created,
+            extent.records,
+            &extent.disks,
+            first,
+        )
     }
 
     fn extent_fields_args(
         &self,
         id: ExtentId,
+        stage: StageId,
         created: TimeSec,
         records: ERoff,
         extent_disks: &[SnDiskId],
@@ -5912,6 +6782,7 @@ impl SN {
         let disks = self.disks.lock().expect("disks");
         let mut payload = StructWriter::new();
         payload.extent_id(id);
+        payload.stage_id(stage);
         payload.time_sec(created);
         payload.sroff(first);
         payload.eroff(records);
@@ -6041,12 +6912,14 @@ impl SN {
             deleting: Mutex::new(()),
             delete_queue: Mutex::new(DeleteQueue::default()),
             pending_extents: Mutex::new(HashMap::new()),
+            stage_planner: Mutex::new(StagePlanner::default()),
             per_stream,
             mine,
             disks: Mutex::new(disk_roster),
             disk_ids: Mutex::new(disk_ids),
             en_sync: Mutex::new(HashMap::new()),
             disk_usage_build_in_flight: AtomicBool::new(false),
+            last_stage_cleanup: AtomicU64::new(0),
             sync_stop: AtomicBool::new(true),
             sync_thread: Mutex::new(None),
             gc_stop: AtomicBool::new(true),
@@ -6558,7 +7431,7 @@ impl SN {
         }
 
         let _serial = self.deleting.lock().expect("SN mutation");
-        let id = {
+        let (extent, ids) = {
             let state = self.global_lock.read();
             match open_check(&state, name) {
                 OpenCheck::Answer(answer) => {
@@ -6573,42 +7446,23 @@ impl SN {
                 }
                 OpenCheck::Create => {}
             }
-            match state.extent_table.alloc_id() {
-                Ok(id) => id,
+            drop(state);
+            match self.reserve_new_staged_extent() {
+                Ok(reserved) => reserved,
                 Err(error) => {
-                    drop(state);
-                    self.fail_open(
-                        name,
-                        Resp::error(Status::Internal, format!("SN extent table is full: {error}")),
-                    );
+                    self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
                     return;
                 }
             }
         };
-
-        let disks = match self.pick_available_disks(process.cluster.extents.instances) {
-            Ok(disks) => disks,
-            Err(error) => {
-                self.release_extent_id(id);
-                self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
-                return;
-            }
-        };
-        let extent = ExtentData {
-            deletion: Flags::live(),
-            sealed: false,
-            logical: ELoff::ZERO,
-            compressed: ECoff::ZERO,
-            id,
-            records: ERoff::ZERO,
-            created: TimeSec::now(),
-            instance_flags: initial_instance_flags(&disks),
-            disks,
-        };
-        let extent = match self.extent_ref(extent) {
+        let new_stage = ids.stage_in_action;
+        let extent = match self.extent_ref(extent, new_stage) {
             Ok(extent) => extent,
             Err(error) => {
-                self.release_extent_id(id);
+                self.release_extent_id(ids.extent);
+                if let Some(stage) = ids.stage {
+                    self.release_stage_id(stage);
+                }
                 self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
                 return;
             }
@@ -6616,19 +7470,22 @@ impl SN {
         let action = match sn_action(Op::SnOpen, &OpenCmd { name, extent }) {
             Ok(action) => action,
             Err(error) => {
-                self.release_extent_id(id);
+                self.release_extent_id(ids.extent);
+                if let Some(stage) = ids.stage {
+                    self.release_stage_id(stage);
+                }
                 self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
                 return;
             }
         };
         if let Some(sn) = self.service_arc() {
             let on_done = Arc::clone(&sn);
-            sn.submit_ext_action(workers, action, id, move |result| {
+            sn.submit_ext_action(workers, action, ids, move |result| {
                 if let Err(error) = result {
                     on_done.fail_open(name, Resp::error(Status::Internal, error.to_string()));
                 }
             });
-        } else if let Err(error) = self.commit_ext_action(action, id) {
+        } else if let Err(error) = self.commit_ext_action(action, ids) {
             self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
         }
     }
@@ -6890,9 +7747,9 @@ impl SN {
     }
 
     fn seal(&self, process: &Process, request: &Req) -> Resp {
-        self.seal_with(process, request, |action, next_id, name, first, next_error| {
-            let result = match next_id {
-                Some(id) => self.commit_ext_action(action, id),
+        self.seal_with(process, request, |action, next_ids, name, first, next_error| {
+            let result = match next_ids {
+                Some(ids) => self.commit_ext_action(action, ids),
                 None => self.commit_action(action),
             };
             if let Err(error) = result {
@@ -6908,7 +7765,7 @@ impl SN {
         let mut reply = Some(reply);
         let mut queued = false;
         let answer =
-            self.seal_with(process, request, |action, next_id, name, first, next_error| {
+            self.seal_with(process, request, |action, next_ids, name, first, next_error| {
                 queued = true;
                 let reply = reply.take().expect("seal-extent reply");
                 let result_sn = Arc::clone(&sn);
@@ -6916,8 +7773,8 @@ impl SN {
                     Ok(()) => reply.send(result_sn.seal_result(name, first, next_error)),
                     Err(error) => reply.send(Resp::error(Status::Internal, error.to_string())),
                 };
-                match next_id {
-                    Some(id) => sn.submit_ext_action(workers, action, id, done),
+                match next_ids {
+                    Some(ids) => sn.submit_ext_action(workers, action, ids, done),
                     None => sn.submit_action(workers, action, done),
                 }
                 Resp::ok()
@@ -6931,7 +7788,13 @@ impl SN {
         &self,
         process: &Process,
         request: &Req,
-        finish: impl FnOnce(raft::Action, Option<ExtentId>, StreamName, SRoff, Option<String>) -> Resp,
+        finish: impl FnOnce(
+            raft::Action,
+            Option<PendingSlots>,
+            StreamName,
+            SRoff,
+            Option<String>,
+        ) -> Resp,
     ) -> Resp {
         let (mut payload, rest) =
             match structure(&request.args(), Op::SealExtent, "a seal-extent request") {
@@ -6966,51 +7829,41 @@ impl SN {
         if let Some(answer) = self.seal_reply(name, id) {
             return answer;
         }
-        let (first, next_result) = {
+        let (first, is_full) = {
             let state = self.global_lock.read();
             let stream = &state.stream_map[&name];
             if stream.sealed_records.plus(SRoff::from_extent(came_to.records)).is_err() {
                 return Resp::error(Status::BadRequest, "seal-extent record total overflows");
             }
             let is_full = stream.sealed.len() + 1 >= process.cluster.extents.per_stream;
-            (stream.sealed_records, (!is_full).then(|| state.extent_table.alloc_id()))
+            (stream.sealed_records, is_full)
         };
 
         let mut next = None;
         let mut next_error = None;
-        let mut next_id = None;
-        if let Some(allocated) = next_result {
-            match allocated {
-                Ok(id) => match self.pick_available_disks(process.cluster.extents.instances) {
-                    Ok(disks) => {
-                        next_id = Some(id);
-                        next = Some(ExtentData {
-                            deletion: Flags::live(),
-                            sealed: false,
-                            logical: ELoff::ZERO,
-                            compressed: ECoff::ZERO,
-                            id,
-                            records: ERoff::ZERO,
-                            created: TimeSec::now(),
-                            instance_flags: initial_instance_flags(&disks),
-                            disks,
-                        });
-                    }
-                    Err(error) => {
-                        self.release_extent_id(id);
-                        next_error = Some(error.to_string());
-                    }
-                },
-                Err(error) => {
-                    next_error = Some(format!("SN extent table is full: {error}"));
+        let mut next_ids = None;
+        if !is_full {
+            match self.reserve_new_staged_extent() {
+                Ok((extent, ids)) => {
+                    next_ids = Some(ids);
+                    next = Some(extent);
                 }
+                Err(error) => next_error = Some(error.to_string()),
             }
         }
-        let next = match next.map(|extent| self.extent_ref(extent)).transpose() {
+        let next = match next
+            .map(|extent| {
+                self.extent_ref(extent, next_ids.as_ref().is_some_and(|ids| ids.stage_in_action))
+            })
+            .transpose()
+        {
             Ok(next) => next,
             Err(error) => {
-                if let Some(id) = next_id {
-                    self.release_extent_id(id);
+                if let Some(ids) = next_ids {
+                    self.release_extent_id(ids.extent);
+                    if let Some(stage) = ids.stage {
+                        self.release_stage_id(stage);
+                    }
                 }
                 return Resp::error(Status::Internal, error.to_string());
             }
@@ -7027,13 +7880,16 @@ impl SN {
         ) {
             Ok(action) => action,
             Err(error) => {
-                if let Some(id) = next_id {
-                    self.release_extent_id(id);
+                if let Some(ids) = next_ids {
+                    self.release_extent_id(ids.extent);
+                    if let Some(stage) = ids.stage {
+                        self.release_stage_id(stage);
+                    }
                 }
                 return Resp::error(Status::Internal, error.to_string());
             }
         };
-        finish(action, next_id, name, first, next_error)
+        finish(action, next_ids, name, first, next_error)
     }
 
     fn seal_result(&self, name: StreamName, first: SRoff, next_error: Option<String>) -> Resp {
@@ -7273,6 +8129,7 @@ impl SN {
             deletion: Flags::live(),
             sealed: false,
             id: ExtentId::NONE,
+            stage: StageId::NONE,
             created: second,
             records: ERoff::ZERO,
             logical: ELoff::ZERO,
@@ -7305,7 +8162,7 @@ impl Host for SN {
         done: &mut Vec<Self::Done>,
     ) -> Result<()> {
         self.learn_action_disks(action)?;
-        let local_id = if matches!(action.op, Op::SnOpen | Op::SnSeal) {
+        let local_ids = if matches!(action.op, Op::SnOpen | Op::SnSeal) {
             self.pending_extents
                 .lock()
                 .map_err(|_| Error::new("pending extent lock poisoned"))?
@@ -7313,6 +8170,8 @@ impl Host for SN {
         } else {
             None
         };
+        let local_id = local_ids.map(|ids| ids.extent);
+        let local_stage_id = local_ids.and_then(|ids| ids.stage);
         let disks = match action.op {
             Op::SnEnDiskSync | Op::SnEnInstanceSync => {
                 let en = match action.op {
@@ -7340,21 +8199,52 @@ impl Host for SN {
             _ => Vec::new(),
         };
         let mut local_used = false;
-        let result = apply_sn_slot(
+        let mut stage_changes = StageChanges::default();
+        let result = apply_sn_slot_with_changes(
             state,
             context.index,
             context.now,
             action,
             &disks,
             local_id,
+            local_stage_id,
             &mut local_used,
+            &mut stage_changes,
         );
-        if let Some(id) = local_id {
+        if let Some(ids) = local_ids {
             if result.is_err() || !local_used {
-                release_extent_id(&mut state.extent_table, id);
+                release_extent_id(&mut state.extent_table, ids.extent);
+                if let Some(stage) = ids.stage {
+                    release_stage_id(&mut state.stage_table, stage);
+                }
             }
         }
         result?;
+        if local_used && matches!(action.op, Op::SnOpen | Op::SnSeal) {
+            self.stage_planner.lock().expect("SN stage planner").creations.record();
+        }
+        if let Some(stage) = stage_changes.created {
+            let total = state.stage_table.live_count();
+            let desired = self.desired_stage_count(total);
+            common::logi!(
+                "SN staging area created",
+                "stage {}, total {}, desired {}",
+                stage.get(),
+                total,
+                desired
+            );
+        }
+        if !stage_changes.deleted.is_empty() {
+            let total = state.stage_table.live_count();
+            let desired = self.desired_stage_count(total);
+            common::logi!(
+                "SN staging areas deleted",
+                "stages {:?}, total {}, desired {}",
+                stage_changes.deleted,
+                total,
+                desired
+            );
+        }
         if action.op == Op::SnOpen {
             let command: OpenCmd = raft::codec::decode(&action.fields)?;
             if let Some(pending) = state.pending_opens.remove(&command.name) {
@@ -7501,6 +8391,45 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extent_creation_ema_averages_loop_counts_and_resets_the_counter() {
+        let mut ema = ExtentRateEma::default();
+        for _ in 0..5 {
+            ema.record();
+        }
+        ema.update(5, 60);
+        assert_eq!(ema.pending_creations, 0);
+        assert!((ema.average_creations - 5.0 / 12.0).abs() < 1e-12);
+
+        for _ in 0..600 {
+            for _ in 0..5 {
+                ema.record();
+            }
+            ema.update(5, 60);
+        }
+        assert_eq!(ema.pending_creations, 0);
+        assert!((ema.average_creations - 5.0).abs() < 1e-9);
+
+        let before_empty_loop = ema.average_creations;
+        ema.update(5, 60);
+        assert_eq!(ema.pending_creations, 0);
+        assert!((ema.average_creations - before_empty_loop * 11.0 / 12.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stage_target_compares_average_loop_count_with_total_stages() {
+        // Five creates per five-second loop is one create per second, so one
+        // stage is sufficient at the configured maximum rate of one per second.
+        assert_eq!(target_stage_count(5.0, 0, 100, 5, 1.0, 0.01), 1);
+
+        // Thirty creates per five-second loop needs six stages at one per second.
+        assert_eq!(target_stage_count(30.0, 3, 100, 5, 1.0, 0.01), 6);
+        // If total stages already satisfy the maximum and minimum rate limits,
+        // preserve the current total; below the minimum, allow it to drain to one.
+        assert_eq!(target_stage_count(30.0, 8, 100, 5, 1.0, 0.01), 8);
+        assert_eq!(target_stage_count(0.0, 8, 100, 5, 1.0, 0.01), 1);
+    }
+
     fn counts(extras: &SharedExtras<(ExtentId, TimeSec)>, extent: &Extent) -> (u32, u32) {
         extras.counts(&(extent.id, extent.created), extent.deletion)
     }
@@ -7722,6 +8651,7 @@ mod tests {
                 deletion: Flags::live(),
                 sealed: true,
                 id: ExtentId::FIRST,
+                stage: StageId::NONE,
                 records: ERoff::new(7),
                 created: TimeSec::new(100),
                 disks: Vec::new(),
@@ -7768,6 +8698,7 @@ mod tests {
                         deletion: Flags::live(),
                         sealed: false,
                         id: ExtentId::FIRST,
+                        stage: StageId::NONE,
                         records: ERoff::new(7),
                         created: TimeSec::new(100),
                         disks: Vec::new(),
@@ -7914,7 +8845,7 @@ mod tests {
         )
         .unwrap();
         let mut local_used = false;
-        apply_sn_slot(&mut state, 3, seal_at, &seal, &roster, None, &mut local_used).unwrap();
+        apply_sn_slot(&mut state, 3, seal_at, &seal, &roster, None, None, &mut local_used).unwrap();
 
         let secondary = state.ens.get(&en).unwrap().disks.get(DiskId::new(1)).unwrap();
         assert_eq!(secondary.pending_updates.len(), 1);
@@ -8672,6 +9603,7 @@ mod tests {
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
             id: ExtentId::FIRST,
+            stage: StageId::NONE,
             records: ERoff::ZERO,
             created: name.created,
             disks: known_sn_disks,
@@ -8679,7 +9611,7 @@ mod tests {
         };
         let open = sn_action(
             Op::SnOpen,
-            &OpenCmd { name, extent: ExtentRef::from_data(extent, &roster).unwrap() },
+            &OpenCmd { name, extent: ExtentRef::from_data(extent, &roster, false).unwrap() },
         )
         .unwrap();
         apply_sn_action_with_disks(&mut state, 1, &open, &roster).unwrap();
@@ -8715,6 +9647,7 @@ mod tests {
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
             id,
+            stage: StageId::NONE,
             records: ERoff::ZERO,
             created: name.created,
             disks: disks.clone(),
@@ -8722,7 +9655,7 @@ mod tests {
         };
         let action = sn_action(
             Op::SnOpen,
-            &OpenCmd { name, extent: ExtentRef::from_data(extent, roster).unwrap() },
+            &OpenCmd { name, extent: ExtentRef::from_data(extent, roster, false).unwrap() },
         )
         .unwrap();
         apply_sn_action_with_disks(state, 2, &action, roster).unwrap();
@@ -8800,7 +9733,7 @@ mod tests {
     }
 
     fn action_extent(extent: ExtentData) -> ExtentRef {
-        ExtentRef::from_data(extent, &[]).unwrap()
+        ExtentRef::from_data(extent, &[], false).unwrap()
     }
 
     fn put_stream(table: &mut StreamTable, name: StreamName, stream: Stream) {
@@ -8812,7 +9745,7 @@ mod tests {
         let action =
             sn_action(Op::SnCreate, &CreateCmd { names: names.to_vec(), creator: SnId::FIRST })?;
         let mut local_used = false;
-        apply_sn_slot(state, 0, TimeSec::EPOCH, &action, &[], None, &mut local_used)
+        apply_sn_slot(state, 0, TimeSec::EPOCH, &action, &[], None, None, &mut local_used)
     }
 
     #[test]
@@ -9042,6 +9975,7 @@ mod tests {
                     logical: ELoff::ZERO,
                     compressed: ECoff::ZERO,
                     id,
+                    stage: StageId::NONE,
                     records: ERoff::ZERO,
                     created: MADE,
                     instance_flags: Vec::new(),
@@ -9052,7 +9986,8 @@ mod tests {
         .unwrap();
 
         let mut used = false;
-        apply_sn_slot(&mut primary, 1, TimeSec::EPOCH, &action, &[], Some(id), &mut used).unwrap();
+        apply_sn_slot(&mut primary, 1, TimeSec::EPOCH, &action, &[], Some(id), None, &mut used)
+            .unwrap();
         apply_sn_action(&mut secondary, 1, &action).unwrap();
 
         assert!(used);
@@ -9084,12 +10019,14 @@ mod tests {
                         logical: ELoff::ZERO,
                         compressed: ECoff::ZERO,
                         id: ExtentId::FIRST,
+                        stage: StageId::NONE,
                         records: ERoff::ZERO,
                         created: MADE,
                         instance_flags: vec![common::instance::STAGED; 2],
                         disks: vec![SnDiskId::new(0), SnDiskId::new(1)],
                     },
                     &old,
+                    false,
                 )
                 .unwrap(),
             },
@@ -9097,7 +10034,7 @@ mod tests {
         .unwrap();
 
         let mut used = false;
-        apply_sn_slot(&mut state, 1, TimeSec::EPOCH, &action, &new, None, &mut used).unwrap();
+        apply_sn_slot(&mut state, 1, TimeSec::EPOCH, &action, &new, None, None, &mut used).unwrap();
         assert_eq!(
             state.extent_table[ExtentId::FIRST.get() as usize].disks[..2],
             [SnDiskId::new(1), SnDiskId::new(0)]
@@ -9129,6 +10066,7 @@ mod tests {
                     logical: ELoff::ZERO,
                     compressed: ECoff::ZERO,
                     id,
+                    stage: StageId::NONE,
                     records: ERoff::ZERO,
                     created: MADE,
                     instance_flags: Vec::new(),
@@ -9165,6 +10103,7 @@ mod tests {
                     logical: ELoff::ZERO,
                     compressed: ECoff::ZERO,
                     id: current,
+                    stage: StageId::NONE,
                     records: ERoff::ZERO,
                     created: MADE,
                     instance_flags: Vec::new(),
@@ -9190,6 +10129,7 @@ mod tests {
                     logical: ELoff::ZERO,
                     compressed: ECoff::ZERO,
                     id: taken,
+                    stage: StageId::NONE,
                     records: ERoff::ZERO,
                     created: MADE,
                     instance_flags: Vec::new(),
@@ -9564,6 +10504,7 @@ mod tests {
             deletion: Flags::live(),
             sealed: false,
             id: ExtentId::FIRST,
+            stage: StageId::NONE,
             created: MADE,
             records: ERoff::ZERO,
             logical: ELoff::ZERO,
@@ -9573,7 +10514,7 @@ mod tests {
                 .map(|index| SnDiskId::new(index as u32))
                 .collect(),
         };
-        let extent = sn.extent_ref(extent).unwrap();
+        let extent = sn.extent_ref(extent, false).unwrap();
         let action = sn_action(Op::SnOpen, &OpenCmd { name, extent }).unwrap();
         sn.commit_action(action).unwrap();
         let one = got_one.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -9856,6 +10797,7 @@ mod tests {
         let (mut payload, rest) = structure(&answer, Op::ExtentResp, "an extent").unwrap();
         assert!(rest.is_empty());
         let _id = payload.extent_id().unwrap();
+        let _stage = payload.stage_id().unwrap();
         let _created = payload.time_sec().unwrap();
         let at = payload.sroff().unwrap();
         let records = payload.eroff().unwrap();

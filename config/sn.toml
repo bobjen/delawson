@@ -16,6 +16,8 @@ repair_checkpoint_indexes = false
 
 # Ask ENs for their disk inventory and check instance sync schedules this often.
 sync_loop_interval_sec = 1
+# Smooth the observed extent creations per sync loop over this time interval.
+extent_rate_decay_interval_sec = 60
 en_disk_sync_interval_sec = 30
 # Warm instance sync is frequent; cold sync is a full weekly reconciliation.
 en_warm_sync_interval_sec = 120
@@ -29,6 +31,12 @@ subtract_fraction_average_free = 0.05
 placement_retries = 10
 # Prefer a coarser failure domain when at least this many domains are available per instance.
 placement_slack = 1.333
+# Keep average stage assignment rates at or below this rate by adding stages.
+max_stage_extents_per_second = 1.0
+# Retire surplus stages when their average assignment rate falls below this rate.
+min_stage_extents_per_second = 0.01
+# Retain unreferenced stages for this long before reclaiming them.
+stage_deletion_delay = 86400
 
 # Raft consensus for this SN. With no members listed, this process is a singleton.
 # To replicate the SN group, configure the same ring and member map on every member.

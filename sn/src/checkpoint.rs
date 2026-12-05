@@ -1,11 +1,12 @@
 //! SN application checkpoint codec.
 use super::{
     DeleteTask, DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
-    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, PendingDelete, SNState, Stream,
+    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, PendingDelete, SNState, STAGE_INSTANCES,
+    Stage, StageTable, Stream,
 };
 use common::btree::DiskExtentTree;
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
-use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StreamId};
+use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
 use common::info::StreamName;
 use common::offset::{ECoff, ELoff, ERoff, SRoff};
 use common::scn::Scn;
@@ -39,6 +40,8 @@ struct Footer {
     stream_buckets: u64,
     extents: u64,
     extent_slots: ExtentId,
+    stages: u64,
+    stage_slots: StageId,
     ens: Range,
     en_states: Range,
     disk_usage: Range,
@@ -47,6 +50,8 @@ struct Footer {
     disk_extent_entries: u64,
     disk_extent_rows: Range,
     disk_extent_chunks: Vec<raft::checkpoint::ChunkPos>,
+    stage_rows: Range,
+    stage_chunks: Vec<raft::checkpoint::ChunkPos>,
     extent_rows: Range,
     extent_chunks: Vec<raft::checkpoint::ChunkPos>,
     stream_rows: Range,
@@ -64,6 +69,8 @@ impl codec::Wire for Footer {
             self.stream_buckets.write(writer);
             self.extents.write(writer);
             writer.extent_id(self.extent_slots);
+            self.stages.write(writer);
+            writer.stage_id(self.stage_slots);
             self.ens.write(writer);
             self.en_states.write(writer);
             self.disk_usage.write(writer);
@@ -72,6 +79,8 @@ impl codec::Wire for Footer {
             self.disk_extent_entries.write(writer);
             self.disk_extent_rows.write(writer);
             self.disk_extent_chunks.write(writer);
+            self.stage_rows.write(writer);
+            self.stage_chunks.write(writer);
             self.extent_rows.write(writer);
             self.extent_chunks.write(writer);
             self.stream_rows.write(writer);
@@ -91,6 +100,8 @@ impl codec::Wire for Footer {
                 stream_buckets: codec::Wire::read(reader)?,
                 extents: codec::Wire::read(reader)?,
                 extent_slots: reader.extent_id()?,
+                stages: codec::Wire::read(reader)?,
+                stage_slots: reader.stage_id()?,
                 ens: codec::Wire::read(reader)?,
                 en_states: codec::Wire::read(reader)?,
                 disk_usage: codec::Wire::read(reader)?,
@@ -99,6 +110,8 @@ impl codec::Wire for Footer {
                 disk_extent_entries: codec::Wire::read(reader)?,
                 disk_extent_rows: codec::Wire::read(reader)?,
                 disk_extent_chunks: codec::Wire::read(reader)?,
+                stage_rows: codec::Wire::read(reader)?,
+                stage_chunks: codec::Wire::read(reader)?,
                 extent_rows: codec::Wire::read(reader)?,
                 extent_chunks: codec::Wire::read(reader)?,
                 stream_rows: codec::Wire::read(reader)?,
@@ -517,11 +530,19 @@ struct ExtentRow {
     compressed: u64,
     records: u64,
     created: u64,
+    stage: u64,
     disks: Vec<DiskIndex>,
     instance_flags: Vec<u8>,
     extra: Option<ExtExtra>,
 }
-raft::wire_struct!(ExtentRow, SnCkExtent, {id,flags,sealed,logical,compressed,records,created,disks,instance_flags,extra});
+raft::wire_struct!(ExtentRow, SnCkExtent, {id,flags,sealed,logical,compressed,records,created,stage,disks,instance_flags,extra});
+
+struct StageRow {
+    id: u64,
+    disks: Vec<DiskIndex>,
+    empty_since: u64,
+}
+raft::wire_struct!(StageRow, SnCkStage, {id,disks,empty_since});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiskIndex(u32);
@@ -973,6 +994,7 @@ fn write_extents(
                     compressed: extent.compressed.number(),
                     records: extent.records.number(),
                     created: extent.created.number(),
+                    stage: u64::from(extent.stage.get()),
                     disks: disk_indices(&instance_disks, disks)?,
                     instance_flags,
                     extra: ext_extra(extras, extent)?,
@@ -980,6 +1002,72 @@ fn write_extents(
             }
             let items = rows.len() as u64;
             Ok((items, encode_chunk(Op::SnCkExtChunk, &rows)?))
+        },
+    )?;
+    file.seek(SeekFrom::Start(end))?;
+    Ok((range(file, start)?, chunks))
+}
+
+fn write_stages(
+    file: &mut File,
+    state: &SNState,
+    disks: &[(EnId, DiskId)],
+    workers: usize,
+) -> Result<(Range, Vec<raft::checkpoint::ChunkPos>)> {
+    let table = &state.stage_table;
+    let count = table.iter().filter(|stage| !stage.id.is_none()).count();
+    if table.iter().any(|stage| {
+        !stage.id.is_none()
+            && ((stage.extent_refs.load(Ordering::Acquire) == 0) != stage.empty_since().is_some())
+    }) {
+        return Err(Error::new("SN staging area refs disagree with its idle timestamp"));
+    }
+    let start = file.stream_position()?;
+    section(file, Op::SnCkStages, count as u64)?;
+    let data_start = file.stream_position()?;
+    let per_chunk = (CHUNK_BYTES / std::mem::size_of::<Stage>().max(1)).clamp(1, CHUNK_ITEMS);
+    let mut ranges = Vec::new();
+    for first in (0..table.len()).step_by(per_chunk) {
+        let end = (first + per_chunk).min(table.len());
+        if table[first..end].iter().any(|stage| !stage.id.is_none()) {
+            ranges.push((first as u64, (end - first) as u64));
+        }
+    }
+    let (chunks, end) = raft::checkpoint::write_chunks(
+        file,
+        data_start,
+        workers,
+        "SN staging areas",
+        &ranges,
+        CHUNK_MAX,
+        CHUNK_ITEMS as u64,
+        |first, span| {
+            let first = usize::try_from(first)
+                .map_err(|_| Error::new("staging area chunk index overflow"))?;
+            let end = first
+                .checked_add(
+                    usize::try_from(span)
+                        .map_err(|_| Error::new("staging area chunk length overflow"))?,
+                )
+                .filter(|end| *end <= table.len())
+                .ok_or_else(|| Error::new("staging area chunk exceeds its table"))?;
+            let mut rows = Vec::new();
+            for stage in table[first..end].iter().filter(|stage| !stage.id.is_none()) {
+                if stage.extent_refs.load(Ordering::Acquire) == 0 {
+                    if stage.empty_since().is_none() {
+                        return Err(Error::new("unreferenced staging area has no idle timestamp"));
+                    }
+                } else if stage.empty_since().is_some() {
+                    return Err(Error::new("referenced staging area has an idle timestamp"));
+                }
+                rows.push(StageRow {
+                    id: u64::from(stage.id.get()),
+                    disks: disk_indices(&stage.disks, disks)?,
+                    empty_since: stage.empty_since().map_or(u64::MAX, TimeSec::number),
+                });
+            }
+            let items = rows.len() as u64;
+            Ok((items, encode_chunk(Op::SnCkStageChunk, &rows)?))
         },
     )?;
     file.seek(SeekFrom::Start(end))?;
@@ -1244,6 +1332,7 @@ pub(super) fn write(
     let disk_usage = write_disk_usage(file, state)?;
     let (disk_extent_rows, disk_extent_chunks, disk_extent_entries) =
         write_disk_extent_indexes(file, state, workers)?;
+    let (stage_rows, stage_chunks) = write_stages(file, state, disks, workers)?;
     let (extent_rows, extent_chunks) = write_extents(file, state, disks, workers)?;
     let (stream_rows, stream_chunks) = write_streams(file, state, workers)?;
     let stream_buckets = state.stream_map.bucket_count();
@@ -1257,6 +1346,8 @@ pub(super) fn write(
         stream_buckets,
         extents: state.extents,
         extent_slots: ExtentId::of_number(state.extent_table.len() as u64)?,
+        stages: state.stage_table.iter().filter(|stage| !stage.id.is_none()).count() as u64,
+        stage_slots: StageId::of_number(state.stage_table.len() as u64)?,
         ens,
         en_states,
         disk_usage,
@@ -1265,6 +1356,8 @@ pub(super) fn write(
         disk_extent_entries,
         disk_extent_rows,
         disk_extent_chunks,
+        stage_rows,
+        stage_chunks,
         extent_rows,
         extent_chunks,
         stream_rows,
@@ -1321,6 +1414,7 @@ fn read_public(file: &mut (impl Read + Seek)) -> Result<(Footer, u64)> {
     let footer: Footer = decode_piece(&fixed.bytes)?;
     footer.raft.validate()?;
     check_chunks(footer.disk_extent_rows, &footer.disk_extent_chunks)?;
+    check_chunks(footer.stage_rows, &footer.stage_chunks)?;
     check_chunks(footer.extent_rows, &footer.extent_chunks)?;
     check_chunks(footer.stream_rows, &footer.stream_chunks)?;
     let ranges = [
@@ -1328,6 +1422,7 @@ fn read_public(file: &mut (impl Read + Seek)) -> Result<(Footer, u64)> {
         footer.en_states,
         footer.disk_usage,
         footer.disk_extent_rows,
+        footer.stage_rows,
         footer.extent_rows,
         footer.stream_rows,
         footer.retired,
@@ -1638,6 +1733,7 @@ fn read_disk_usage(
 
 fn restore_extent(
     table: &ExtentTable,
+    stages: &StageTable,
     row: ExtentRow,
     table_len: usize,
     old_to_new: &[SnDiskId],
@@ -1663,16 +1759,27 @@ fn restore_extent(
         logical: ELoff::of_number(row.logical)?,
         compressed: ECoff::of_number(row.compressed)?,
         id,
+        stage: StageId::of_number(row.stage)?,
         records: ERoff::of_number(row.records)?,
         created,
         disks,
         instance_flags: row.instance_flags,
     };
+    let stage = extent.stage;
+    let stage_disks: Vec<_> = extent
+        .disks
+        .iter()
+        .zip(&extent.instance_flags)
+        .filter_map(|(&disk, &flags)| (flags & common::instance::STAGED != 0).then_some(disk))
+        .collect();
     let (restored_extent, overflow) = Extent::from_data_with_overflow(extent)?;
     if !overflow.is_empty() && !flags.extra() {
         return Err(Error::new("SN checkpoint overflow instances have no EXTRA record"));
     }
     table.restore(id, restored_extent)?;
+    if !stage.is_none() {
+        stages.add_extent_reference(stage, &stage_disks)?;
+    }
     let extra = if let Some(extra) = row.extra {
         let soft =
             u32::try_from(extra.soft).map_err(|_| Error::new("checkpoint soft refs overflow"))?;
@@ -1724,6 +1831,7 @@ fn read_extents(
     }
     let extras = Mutex::new(Vec::new());
     let table = &state.extent_table;
+    let stages = &state.stage_table;
     raft::checkpoint::read_chunks(&*file, chunks, workers, "SN extents", |chunk, bytes| {
         let chunk_end = chunk
             .first
@@ -1736,7 +1844,7 @@ fn read_extents(
             if row.id < chunk.first || row.id >= chunk_end {
                 return Err(Error::new("SN checkpoint extent is outside its chunk range"));
             }
-            if let Some(extra) = restore_extent(table, row, table_len, old_to_new)? {
+            if let Some(extra) = restore_extent(table, stages, row, table_len, old_to_new)? {
                 found.push(extra);
             }
         }
@@ -1750,6 +1858,56 @@ fn read_extents(
             return Err(Error::new("duplicate SN checkpoint extent extra"));
         }
     }
+    Ok(())
+}
+
+fn read_stages(
+    file: &mut File,
+    range: Range,
+    chunks: &[raft::checkpoint::ChunkPos],
+    state: &SNState,
+    stage_slots: usize,
+    old_to_new: &[SnDiskId],
+    expected: u64,
+    workers: usize,
+) -> Result<()> {
+    let section = read_section(file, range, Op::SnCkStages)?;
+    check_chunks(range, chunks)?;
+    let items = chunks.iter().try_fold(0u64, |sum, chunk| {
+        sum.checked_add(chunk.items)
+            .ok_or_else(|| Error::new("SN checkpoint staging area count overflow"))
+    })?;
+    if items != section.count || section.count != expected {
+        return Err(Error::new(
+            "SN checkpoint staging area count does not match its chunks or footer",
+        ));
+    }
+    if chunks.iter().any(|chunk| chunk.items > CHUNK_ITEMS as u64 && chunk.span > 1) {
+        return Err(Error::new("SN checkpoint staging area chunk exceeds its item limit"));
+    }
+    let table = &state.stage_table;
+    raft::checkpoint::read_chunks(&*file, chunks, workers, "SN staging areas", |chunk, bytes| {
+        let chunk_end = chunk
+            .first
+            .checked_add(chunk.span)
+            .filter(|end| *end <= stage_slots as u64)
+            .ok_or_else(|| Error::new("SN checkpoint staging area chunk exceeds its table"))?;
+        let rows: Vec<StageRow> = decode_chunk(chunk, &bytes, Op::SnCkStageChunk)?;
+        for row in rows {
+            if row.id < chunk.first || row.id >= chunk_end {
+                return Err(Error::new("SN checkpoint staging area is outside its chunk range"));
+            }
+            let id = StageId::of_number(row.id)?;
+            let disks = remap_disks(row.disks, old_to_new)?;
+            if disks.len() != STAGE_INSTANCES {
+                return Err(Error::new("SN checkpoint staging area does not have four instances"));
+            }
+            let empty_since = (row.empty_since != u64::MAX).then(|| TimeSec::new(row.empty_since));
+            let stage = Stage::from_disks(id, &disks, 0, empty_since)?;
+            table.restore(id, stage)?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2329,6 +2487,22 @@ pub(super) fn read_state_with_workers(
         &disks,
         footer.initial_placement_level,
     )?;
+    let stage_slots = usize::try_from(footer.stage_slots.get())
+        .map_err(|_| Error::new("SN checkpoint staging area table is too large"))?;
+    if stage_slots > max_extents as usize {
+        return Err(Error::new("SN checkpoint staging area table length is out of range"));
+    }
+    state.stage_table.finish_restore(stage_slots)?;
+    read_stages(
+        &mut file,
+        footer.stage_rows,
+        &footer.stage_chunks,
+        &state,
+        stage_slots,
+        &old_to_new,
+        footer.stages,
+        workers,
+    )?;
     let extent_slots = usize::try_from(footer.extent_slots.get())
         .map_err(|_| Error::new("SN checkpoint extent table is too large"))?;
     if extent_slots == 0 || extent_slots > max_extents as usize {
@@ -2345,6 +2519,16 @@ pub(super) fn read_state_with_workers(
         footer.extents,
         workers,
     )?;
+    let restored_stages = state.stage_table.iter().filter(|stage| !stage.id.is_none()).count();
+    if restored_stages as u64 != footer.stages
+        || state.stage_table.iter().any(|stage| {
+            !stage.id.is_none()
+                && ((stage.extent_refs.load(Ordering::Acquire) == 0)
+                    != stage.empty_since().is_some())
+        })
+    {
+        return Err(Error::new("SN checkpoint stage refs disagree with idle timestamps"));
+    }
     // Each disk's extent list is stored independently so checkpoint workers can
     // read the reverse indexes without deriving them from the parallel extents.
     let index_mismatches = read_disk_extent_indexes(

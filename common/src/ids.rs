@@ -143,6 +143,7 @@ id!(RangeId, u64, "a range");
 id!(ObjectId, "an object");
 id!(StreamId, "a stream");
 id!(ExtentId, "an extent");
+id!(StageId, u32, "a staging area");
 
 #[cfg(test)]
 mod tests {
