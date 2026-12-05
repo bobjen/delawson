@@ -153,6 +153,34 @@ fn advance_pos(records: &[Record], mut pos: JournalPos) -> Result<JournalPos> {
     Ok(pos)
 }
 
+/// A checkpoint rotation can repeat its boundary entry before the carry record.
+/// Only the first frame of that segment is eligible for this exception.
+fn overlap_anchor(state: &State, records: &[Record], pos: JournalPos) -> Result<bool> {
+    let [Record::Entries { from, entries }, Record::Carry { .. }] = records else {
+        return Ok(false);
+    };
+    let [entry] = entries.as_slice() else { return Ok(false) };
+    if pos.record != 0
+        || *from != pos.entry
+        || entry.index != pos.entry
+        || entry.index > state.commit
+        || entry.index < state.snapshot.index
+    {
+        return Ok(false);
+    }
+    if state.history_at(entry.index) != Some((entry.term, entry.scn)) {
+        return Err(Error::new("checkpoint boundary conflicts with committed history"));
+    }
+    if entry.index > state.snapshot.index {
+        let offset = usize::try_from(entry.index - state.snapshot.index - 1)
+            .map_err(|_| Error::new("checkpoint boundary is out of range"))?;
+        if state.log.get(offset) != Some(entry) {
+            return Err(Error::new("checkpoint boundary entry differs from committed history"));
+        }
+    }
+    Ok(true)
+}
+
 enum SerializedFrame {
     Flat(Vec<u8>),
     Shared(SharedSerialized),
@@ -2485,8 +2513,12 @@ fn replay_segment_checked(
                 return Err(Error::new("journal carried predecessor mismatch"));
             }
         }
+        let skip_anchor = offset == HEADER && overlap_anchor(&next, &frame.records, header_pos)?;
         let mut replayed = Vec::with_capacity(frame.records.len());
-        for record in &frame.records {
+        for (at, record) in frame.records.iter().enumerate() {
+            if at == 0 && skip_anchor {
+                continue;
+            }
             let record = match record {
                 Record::Entries { from, entries }
                     if entries.iter().any(|entry| entry.index <= next.snapshot.index) =>
@@ -3791,7 +3823,7 @@ mod tests {
                 vote_scn: Some(common::scn::Scn::new(0)),
             }])
             .unwrap();
-        assert_eq!(journal.active_start, 2);
+        assert_eq!(journal.active_start, 1);
         assert_eq!(journal.sequence, 3);
         journal.snapshot(12).unwrap();
         let active_journal = named(dir.path(), "journal", journal.active_start).is_file();
@@ -3893,6 +3925,64 @@ mod tests {
     fn initial() -> State {
         State::initial("01".repeat(64), crate::raft::tests::members(1), crate::raft::tests::names())
             .unwrap()
+    }
+
+    #[test]
+    fn checkpoint_anchor_must_match_committed_entry() {
+        let entry =
+            Entry { index: 1, term: 1, scn: Scn::new(1), command: Command::Noop, entry_buf: None };
+        let mut state = initial();
+        state.apply(&Record::Hard { term: 1, vote: None, vote_scn: None }).unwrap();
+        state.apply(&Record::Entries { from: 1, entries: vec![entry.clone()] }).unwrap();
+        let pos = JournalPos { entry: 1, record: 0 };
+        let records = |entry: Entry| {
+            vec![
+                Record::Entries { from: 1, entries: vec![entry] },
+                Record::Carry { entries: vec![], commit: 1 },
+            ]
+        };
+        assert!(!overlap_anchor(&state, &records(entry.clone()), pos).unwrap());
+        state.apply(&Record::Commit(1)).unwrap();
+        assert!(overlap_anchor(&state, &records(entry.clone()), pos).unwrap());
+        assert!(
+            !overlap_anchor(&state, &records(entry.clone()), JournalPos { record: 1, ..pos })
+                .unwrap()
+        );
+        assert!(!overlap_anchor(&state, &records(entry.clone())[..1], pos).unwrap());
+        let mut changed = entry.clone();
+        changed.scn = Scn::new(2);
+        assert!(overlap_anchor(&state, &records(changed), pos).is_err());
+        let mut changed = entry;
+        changed.command = Command::Primary(0);
+        assert!(overlap_anchor(&state, &records(changed), pos).is_err());
+    }
+
+    #[test]
+    #[ignore = "filesystem integration; run explicitly with --ignored"]
+    fn retained_history_replays_checkpoint_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path(), initial(), 3, "member-0").unwrap();
+        let entry = |index| Entry {
+            index,
+            term: 1,
+            scn: Scn::new(index),
+            command: Command::Noop,
+            entry_buf: None,
+        };
+        journal
+            .write(&[
+                Record::Hard { term: 1, vote: None, vote_scn: None },
+                Record::Entries { from: 1, entries: vec![entry(1)] },
+                Record::Commit(1),
+            ])
+            .unwrap();
+        journal.snapshot(10).unwrap();
+        journal
+            .write(&[Record::Entries { from: 2, entries: vec![entry(2)] }, Record::Commit(2)])
+            .unwrap();
+        let suffix = journal.committed_suffix(0, 2).unwrap().expect("retained history");
+        assert_eq!(suffix.entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(suffix.previous_term, 0);
     }
     #[test]
     fn checkpoint_serializes_captured_state_and_replays_later_records() {
