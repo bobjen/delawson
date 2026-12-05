@@ -35,6 +35,8 @@ placement_slack = 1.333
 max_stage_extents_per_second = 1.0
 # Retire surplus stages when their average assignment rate falls below this rate.
 min_stage_extents_per_second = 0.01
+# Maximum number of stage-create requests to EN primaries in flight at once.
+max_outstanding_stage_creates = 16
 # Retain unreferenced stages for this long before reclaiming them.
 stage_deletion_delay = 86400
 

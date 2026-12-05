@@ -227,6 +227,7 @@ pub(super) fn write_next(storage: &Arc<journal::DiskFiles>) -> Result<()> {
         }
         match record.op {
             Op::EnJAppend => state.restore_append(record)?,
+            Op::EnJStage => state.restore_stage_record(record)?,
             Op::EnJExtent | Op::EnJDelete | Op::EnJSeal | Op::EnJSync => {
                 state.restore_state(record)?
             }

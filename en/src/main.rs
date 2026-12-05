@@ -60,6 +60,7 @@ const SERVES: &[Op] = &[
     Op::WriteDurable,
     Op::EnSyncDisks,
     Op::EnSyncExtents,
+    Op::EnCreateStage,
 ];
 
 /// Cached SN keys, addressed by the exact extent creation second. The exact
@@ -788,7 +789,11 @@ impl StageMembership {
         members: &[(EnId, DiskId)],
         mine: (EnId, DiskId),
     ) -> Result<Self> {
-        if id.is_none() || members.len() != STAGE_MEMBERS || !members.contains(&mine) {
+        if id.is_none()
+            || members.len() != STAGE_MEMBERS
+            || members.iter().any(|(en, disk)| en.is_none() || disk.is_none())
+            || !members.contains(&mine)
+        {
             return Err(Error::new("stage create must name this disk and exactly four members"));
         }
         for (at, member) in members.iter().enumerate() {
@@ -1102,6 +1107,14 @@ impl Extents {
                 Ok(())
             }
         }
+    }
+
+    fn restore_stage_record(&mut self, record: journal::Record) -> Result<()> {
+        let mut input = JournalRead::new(&record.metadata);
+        let stage = input.stage_membership()?;
+        input.done()?;
+        common::scn::merge(record.scn)?;
+        self.restore_stage_membership(stage)
     }
 
     fn index_extent(&mut self, sn: SnId, id: ExtentId, present: bool) -> Result<()> {
@@ -2529,6 +2542,7 @@ impl Disk {
             for record in records {
                 match record.op {
                     Op::EnJAppend => held.restore_append(record)?,
+                    Op::EnJStage => held.restore_stage_record(record)?,
                     Op::EnJExtent | Op::EnJDelete | Op::EnJSeal | Op::EnJSync => {
                         held.restore_state(record)?
                     }
@@ -2910,6 +2924,60 @@ impl Disk {
         }
 
         self.try_append(process, mine, appending, stage_members, reply)
+    }
+
+    fn create_stage(self: &Arc<Self>, stage: StageMembership, mine: (EnId, DiskId), reply: Reply) {
+        let stage = {
+            let mut held = self.held.lock().expect("extents");
+            let key = (stage.sn, stage.id);
+            if let Some(known) = held.stage_rosters.get(&key).copied() {
+                if known.members != stage.members {
+                    reply.send(Resp::error(Status::BadRequest, "stage roster changed"));
+                    return;
+                }
+                if known.journaled {
+                    reply.send(Resp::from_args(Status::Ok, Vec::new()));
+                    return;
+                }
+            } else if let Err(error) =
+                held.resolve_stage(stage.sn, stage.id, Some(&stage.members), mine)
+            {
+                reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                return;
+            }
+            held.stage_rosters[&key]
+        };
+
+        let mut metadata = Vec::with_capacity(14 + STAGE_MEMBERS * 10);
+        put_stage_membership(&mut metadata, stage);
+        let Some(storage) = self.storage.read().expect("disk storage").clone() else {
+            let result = self.held.lock().expect("extents").mark_stage_journaled(stage);
+            reply.send(match result {
+                Ok(()) => Resp::from_args(Status::Ok, Vec::new()),
+                Err(error) => Resp::error(Status::Internal, error.to_string()),
+            });
+            return;
+        };
+        let scn = match common::scn::next() {
+            Ok(scn) => scn,
+            Err(error) => {
+                reply.send(Resp::error(Status::Internal, error.to_string()));
+                return;
+            }
+        };
+        let disk = Arc::clone(self);
+        let submit =
+            storage.submit(scn, Op::EnJStage, metadata, Vec::new(), Vec::new(), move |result| {
+                let result = result
+                    .and_then(|_| disk.held.lock().expect("extents").mark_stage_journaled(stage));
+                reply.send(match result {
+                    Ok(()) => Resp::from_args(Status::Ok, Vec::new()),
+                    Err(error) => Resp::error(Status::Internal, error.to_string()),
+                });
+            });
+        if let Err(error) = submit {
+            logw!("could not queue EN stage journal record", "stage {},{error}", stage.id);
+        }
     }
 
     fn check_size(appending: &AppendBlock, maximum: u32) -> Result<()> {
@@ -3790,6 +3858,7 @@ impl Service for EN {
             Op::ForceSealExtent => self.seal_wait(process, &request, reply),
             Op::EnSyncDisks => self.sync_disks(process, &request, reply),
             Op::EnSyncExtents => self.sync_extents(&request, reply),
+            Op::EnCreateStage => self.create_stage_request(process, &request, reply),
             _ => reply.send(server::unbuilt(process, SERVES, &request)),
         }
     }
@@ -3810,6 +3879,79 @@ impl Service for EN {
 }
 
 impl EN {
+    fn create_stage_request(&self, process: &Process, request: &Req, reply: Reply) {
+        let (mut payload, rest) =
+            match structure(&request.args(), Op::EnCreateStage, "an EN stage-create request") {
+                Ok(value) => value,
+                Err(error) => return reply.send(bad(error)),
+            };
+        if !rest.is_empty() {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "stage-create request has trailing arguments",
+            ));
+        }
+        let sn = match payload.sn_id() {
+            Ok(sn) => sn,
+            Err(error) => return reply.send(bad(error)),
+        };
+        let id = match payload.stage_id() {
+            Ok(id) if !id.is_none() => id,
+            Ok(_) => {
+                return reply
+                    .send(Resp::error(Status::BadRequest, "stage-create request has no StageId"));
+            }
+            Err(error) => return reply.send(bad(error)),
+        };
+        let count = match payload.number_u32() {
+            Ok(count) if count as usize == STAGE_MEMBERS => count as usize,
+            Ok(_) => {
+                return reply.send(Resp::error(
+                    Status::BadRequest,
+                    "stage-create request must name four disks",
+                ));
+            }
+            Err(error) => return reply.send(bad(error)),
+        };
+        let mut members = Vec::with_capacity(count);
+        for _ in 0..count {
+            match (payload.en_id(), payload.disk_id()) {
+                (Ok(en), Ok(disk)) => members.push((en, disk)),
+                (Err(error), _) | (_, Err(error)) => return reply.send(bad(error)),
+            }
+        }
+        if let Err(error) = payload.done() {
+            return reply.send(bad(error));
+        }
+        let en = EnId::new(process.entry.number());
+        let Some(&(primary_en, primary_disk)) = members.first() else {
+            return reply
+                .send(Resp::error(Status::BadRequest, "stage-create request has no primary"));
+        };
+        if primary_en != en {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "stage-create request was not sent to its primary EN",
+            ));
+        }
+        let mine = (en, primary_disk);
+        let stage = match StageMembership::new(sn, id, &members, mine) {
+            Ok(stage) if stage.members.first() == Some(&mine) => stage,
+            Ok(_) => {
+                return reply.send(Resp::error(
+                    Status::BadRequest,
+                    "stage primary is not the first member",
+                ));
+            }
+            Err(error) => return reply.send(bad(error)),
+        };
+        let disks = self.disks.read().expect("EN disks");
+        let Some(disk) = disks.get(primary_disk.get() as usize).and_then(Option::as_ref) else {
+            return reply.send(Resp::error(Status::NotFound, "stage primary disk is unavailable"));
+        };
+        disk.create_stage(stage, mine, reply);
+    }
+
     fn sync_disks(&self, process: &Process, request: &Req, reply: Reply) {
         let (mut payload, rest) =
             match structure(&request.args(), Op::EnSyncDisks, "an EN disk-sync request") {

@@ -195,6 +195,7 @@ pub fn sn_config() -> SNConfig {
         placement_slack: 1.333,
         max_stage_extents_per_second: 1.0,
         min_stage_extents_per_second: 0.01,
+        max_outstanding_stage_creates: 16,
         stage_deletion_delay: 24 * 60 * 60,
     }
 }

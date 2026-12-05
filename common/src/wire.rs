@@ -417,6 +417,9 @@ ops! {
     SnCkStageChunk = 244, "sn-checkpoint-stage-chunk";
     SnDeleteStages = 245, "sn-delete-stages-action";
     EnCkStage = 246, "en-checkpoint-stage";
+    EnJStage = 247, "en-journal-stage";
+    EnCreateStage = 248, "en-create-stage";
+    SnCreateStage = 249, "sn-create-stage-action";
 }
 
 impl std::fmt::Display for Op {

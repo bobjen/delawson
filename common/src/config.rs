@@ -917,6 +917,9 @@ pub struct SNConfig {
     /// Lower target for extent assignments per stage; below this rate SN retires excess stages.
     #[serde(default = "default_min_stage_extents_per_second")]
     pub min_stage_extents_per_second: f64,
+    /// Maximum number of stage-create requests in flight to EN primaries.
+    #[serde(default = "default_max_outstanding_stage_creates")]
+    pub max_outstanding_stage_creates: u32,
     /// Keep an unreferenced stage for this long before reclaiming its SN slot.
     #[serde(default = "default_stage_deletion_delay")]
     pub stage_deletion_delay: u64,
@@ -968,6 +971,10 @@ fn default_max_stage_extents_per_second() -> f64 {
 
 fn default_min_stage_extents_per_second() -> f64 {
     0.01
+}
+
+fn default_max_outstanding_stage_creates() -> u32 {
+    16
 }
 
 fn default_stage_deletion_delay() -> u64 {
@@ -1024,6 +1031,9 @@ impl SNConfig {
         }
         if self.stage_deletion_delay == 0 {
             return Err(Error::new("SN stage_deletion_delay must be positive"));
+        }
+        if self.max_outstanding_stage_creates == 0 {
+            return Err(Error::new("SN max_outstanding_stage_creates must be positive"));
         }
         Ok(())
     }
