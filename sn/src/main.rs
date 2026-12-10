@@ -36,7 +36,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::align_of;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -57,6 +59,8 @@ const SERVES: &[Op] = &[
 ];
 
 const STREAM_NAME_BYTES: usize = 20;
+const STREAM_SEAL_IN_PROGRESS: u8 = 0x1;
+const EXTENT_SEAL_IN_PROGRESS: u8 = 0x1;
 
 fn stream_name(payload: &mut StructReader<'_>) -> common::Result<StreamName> {
     Ok(StreamName {
@@ -118,6 +122,9 @@ struct Stream {
     /// stream before it is sealed because appending to the middle of an object would
     /// renumber everything after it.
     sealed_stream: bool,
+    /// Primary-local admission gate; it is deliberately absent from journals and
+    /// checkpoints. The pending waiter list lives in `SNState::seal_gates`.
+    localflags: AtomicU8,
 }
 
 impl Clone for Stream {
@@ -131,6 +138,7 @@ impl Clone for Stream {
             open: self.open,
             sealed_records: self.sealed_records,
             sealed_stream: self.sealed_stream,
+            localflags: AtomicU8::new(self.localflags.load(Ordering::Acquire)),
         }
     }
 }
@@ -158,6 +166,7 @@ impl Stream {
             open: None,
             sealed_records: SRoff::ZERO,
             sealed_stream: false,
+            localflags: AtomicU8::new(0),
         }
     }
 
@@ -170,6 +179,7 @@ impl Stream {
         self.open = stream.open;
         self.sealed_records = stream.sealed_records;
         self.sealed_stream = stream.sealed_stream;
+        self.localflags.store(0, Ordering::Release);
         self.deletion.set_valid();
     }
 
@@ -182,6 +192,11 @@ impl Stream {
         self.open = None;
         self.sealed_records = SRoff::ZERO;
         self.sealed_stream = false;
+        self.localflags.store(0, Ordering::Release);
+    }
+
+    fn seal_in_progress(&self) -> bool {
+        self.localflags.load(Ordering::Acquire) & STREAM_SEAL_IN_PROGRESS != 0
     }
 
     /// Each sealed extent with the stream-local number of its first record — the running
@@ -435,6 +450,8 @@ struct Extent {
     deletion: Flags,
     /// Finalized independently of any stream that references this extent.
     sealed: bool,
+    /// Primary-local admission gate, absent from Raft state and checkpoints.
+    localflags: AtomicU8,
     logical: ELoff,
     compressed: ECoff,
     id: ExtentId,
@@ -511,6 +528,7 @@ impl Extent {
         Self {
             deletion: Flags::default(),
             sealed: false,
+            localflags: AtomicU8::new(0),
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
             id: ExtentId::NONE,
@@ -580,6 +598,7 @@ impl Extent {
             Self {
                 deletion,
                 sealed: data.sealed,
+                localflags: AtomicU8::new(0),
                 logical: data.logical,
                 compressed: data.compressed,
                 id: data.id,
@@ -692,10 +711,15 @@ impl Extent {
     fn init(&mut self) {
         self.deletion = Flags::default();
         self.sealed = false;
+        self.localflags.store(0, Ordering::Release);
         self.stage = StageId::NONE;
         self.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
         self.instance_flags = [0; INLINE_EXTENT_INSTANCES];
         self.instance_count = 0;
+    }
+
+    fn seal_in_progress(&self) -> bool {
+        self.localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS != 0
     }
 }
 
@@ -3300,6 +3324,10 @@ struct SNState {
     /// Primary-only waiters for an extent that is being created by Raft.
     /// The global lock protects the map; each value has a lock-free waiter stack.
     pending_opens: HashMap<StreamName, PendingOpen>,
+    /// Primary-local waiters parked while the tail stream is being sealed.
+    seal_gates: HashMap<StreamName, SealGate>,
+    /// Primary-local waiters parked while an open extent is being rolled forward.
+    extent_seal_gates: HashMap<ExtentId, PendingOpen>,
     streams: u64,
     extents: u64,
     sealed: u64,
@@ -3361,6 +3389,8 @@ impl SNState {
             extent_extras: Extras::default(),
             pending_deletes: HashMap::new(),
             pending_opens: HashMap::new(),
+            seal_gates: HashMap::new(),
+            extent_seal_gates: HashMap::new(),
             streams: 0,
             extents: 0,
             sealed: 0,
@@ -3417,6 +3447,11 @@ unsafe impl Send for OpenNode {}
 
 struct PendingOpen {
     head: AtomicPtr<OpenNode>,
+}
+
+struct SealGate {
+    extent: ExtentId,
+    waiters: PendingOpen,
 }
 
 impl PendingOpen {
@@ -5501,6 +5536,8 @@ impl raft::execution::Application for SNState {
         self.stream_extras = Extras::default();
         self.extent_extras = Extras::default();
         self.pending_deletes.clear();
+        self.seal_gates.clear();
+        self.extent_seal_gates.clear();
         // pending_opens is process-local and must survive replay until SnOpen applies.
         self.streams = 0;
         self.extents = 0;
@@ -7556,12 +7593,35 @@ impl SN {
         // A pending entry cannot be removed while this waiter is being pushed.
         {
             let state = self.global_lock.read();
+            if state.stream_map.get(&name).is_some_and(Stream::seal_in_progress) {
+                if let Some(gate) = state.seal_gates.get(&name) {
+                    gate.waiters.push(waiter);
+                } else {
+                    waiter.send(Resp::error(Status::Internal, "stream seal gate has no waiters"));
+                }
+                return;
+            }
             match open_check(&state, name) {
                 OpenCheck::Answer(answer) => {
                     drop(state);
                     return waiter.send(answer);
                 }
                 OpenCheck::Extent(extent, first) => {
+                    if state
+                        .extent_table
+                        .get(extent.id.get() as usize)
+                        .is_some_and(Extent::seal_in_progress)
+                    {
+                        if let Some(gate) = state.extent_seal_gates.get(&extent.id) {
+                            gate.push(waiter);
+                        } else {
+                            waiter.send(Resp::error(
+                                Status::Internal,
+                                "extent seal gate has no waiters",
+                            ));
+                        }
+                        return;
+                    }
                     drop(state);
                     return waiter.send(self.extent_reply(extent, first));
                 }
@@ -7578,12 +7638,35 @@ impl SN {
         // turn or the Raft commit.
         {
             let mut state = self.global_lock.write();
+            if state.stream_map.get(&name).is_some_and(Stream::seal_in_progress) {
+                if let Some(gate) = state.seal_gates.get(&name) {
+                    gate.waiters.push(waiter);
+                } else {
+                    waiter.send(Resp::error(Status::Internal, "stream seal gate has no waiters"));
+                }
+                return;
+            }
             match open_check(&state, name) {
                 OpenCheck::Answer(answer) => {
                     drop(state);
                     return waiter.send(answer);
                 }
                 OpenCheck::Extent(extent, first) => {
+                    if state
+                        .extent_table
+                        .get(extent.id.get() as usize)
+                        .is_some_and(Extent::seal_in_progress)
+                    {
+                        if let Some(gate) = state.extent_seal_gates.get(&extent.id) {
+                            gate.push(waiter);
+                        } else {
+                            waiter.send(Resp::error(
+                                Status::Internal,
+                                "extent seal gate has no waiters",
+                            ));
+                        }
+                        return;
+                    }
                     drop(state);
                     return waiter.send(self.extent_reply(extent, first));
                 }
@@ -7906,15 +7989,19 @@ impl SN {
     }
 
     fn seal(&self, process: &Process, request: &Req) -> Resp {
-        self.seal_with(process, request, |action, next_ids, name, first, next_error| {
+        self.seal_with(process, request, |action, next_ids, name, id, first, next_error| {
             let result = match next_ids {
                 Some(ids) => self.commit_ext_action(action, ids),
                 None => self.commit_action(action),
             };
             if let Err(error) = result {
-                return Resp::error(Status::Internal, error.to_string());
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.finish_extent_seal_gate(id, answer.clone());
+                return answer;
             }
-            self.seal_result(name, first, next_error)
+            let answer = self.seal_result(name, first, next_error);
+            self.finish_extent_seal_gate(id, answer.clone());
+            answer
         })
     }
 
@@ -7924,13 +8011,17 @@ impl SN {
         let mut reply = Some(reply);
         let mut queued = false;
         let answer =
-            self.seal_with(process, request, |action, next_ids, name, first, next_error| {
+            self.seal_with(process, request, |action, next_ids, name, id, first, next_error| {
                 queued = true;
                 let reply = reply.take().expect("seal-extent reply");
                 let result_sn = Arc::clone(&sn);
-                let done = move |result: Result<()>| match result {
-                    Ok(()) => reply.send(result_sn.seal_result(name, first, next_error)),
-                    Err(error) => reply.send(Resp::error(Status::Internal, error.to_string())),
+                let done = move |result: Result<()>| {
+                    let answer = match result {
+                        Ok(()) => result_sn.seal_result(name, first, next_error),
+                        Err(error) => Resp::error(Status::Internal, error.to_string()),
+                    };
+                    result_sn.finish_extent_seal_gate(id, answer.clone());
+                    reply.send(answer);
                 };
                 match next_ids {
                     Some(ids) => sn.submit_ext_action(workers, action, ids, done),
@@ -7951,6 +8042,7 @@ impl SN {
             raft::Action,
             Option<PendingSlots>,
             StreamName,
+            ExtentId,
             SRoff,
             Option<String>,
         ) -> Resp,
@@ -7971,6 +8063,23 @@ impl SN {
             Ok(id) => id,
             Err(e) => return Resp::error(Status::BadRequest, e.to_string()),
         };
+        if payload.done().is_ok() {
+            if !rest.is_empty() {
+                return Resp::error(Status::BadRequest, "seal-stream has trailing arguments");
+            }
+            if id.is_none() {
+                let open =
+                    self.global_lock.read().stream_map.get(&name).and_then(|stream| stream.open);
+                if let Some(open) = open {
+                    self.finish_extent_seal_gate(
+                        open,
+                        Resp::error(Status::Internal, "extent seal was aborted"),
+                    );
+                }
+                return Resp::ok();
+            }
+            return self.begin_extent_seal_gate(name, id);
+        }
         let came_to = match (payload.eroff(), payload.eloff(), payload.ecoff()) {
             (Ok(records), Ok(logical), Ok(compressed)) => Filled { records, logical, compressed },
             _ => {
@@ -7988,11 +8097,17 @@ impl SN {
         if let Some(answer) = self.seal_reply(name, id) {
             return answer;
         }
+        let gate = self.begin_extent_seal_gate(name, id);
+        if gate.status != Status::Ok {
+            return gate;
+        }
         let (first, is_full) = {
             let state = self.global_lock.read();
             let stream = &state.stream_map[&name];
             if stream.sealed_records.plus(SRoff::from_extent(came_to.records)).is_err() {
-                return Resp::error(Status::BadRequest, "seal-extent record total overflows");
+                let answer = Resp::error(Status::BadRequest, "seal-extent record total overflows");
+                self.finish_extent_seal_gate(id, answer.clone());
+                return answer;
             }
             let is_full = stream.sealed.len() + 1 >= process.cluster.extents.per_stream;
             (stream.sealed_records, is_full)
@@ -8016,7 +8131,9 @@ impl SN {
                 if let Some(ids) = next_ids {
                     self.release_extent_id(ids.extent);
                 }
-                return Resp::error(Status::Internal, error.to_string());
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.finish_extent_seal_gate(id, answer.clone());
+                return answer;
             }
         };
         let action = match sn_action(
@@ -8034,10 +8151,12 @@ impl SN {
                 if let Some(ids) = next_ids {
                     self.release_extent_id(ids.extent);
                 }
-                return Resp::error(Status::Internal, error.to_string());
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.finish_extent_seal_gate(id, answer.clone());
+                return answer;
             }
         };
-        finish(action, next_ids, name, first, next_error)
+        finish(action, next_ids, name, id, first, next_error)
     }
 
     fn seal_result(&self, name: StreamName, first: SRoff, next_error: Option<String>) -> Resp {
@@ -8089,10 +8208,16 @@ impl SN {
     fn seal_stream(&self, request: &Req) -> Resp {
         self.seal_stream_with(request, |action, name| {
             if let Err(error) = self.commit_action(action) {
-                return Resp::error(Status::Internal, error.to_string());
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.finish_seal_gate(name, answer.clone());
+                return answer;
             }
             let state = self.global_lock.read();
-            sealed_reply(&state, &state.stream_map[&name], Status::Ok)
+            let answer = sealed_reply(&state, &state.stream_map[&name], Status::Ok);
+            let gate_answer = sealed_reply(&state, &state.stream_map[&name], Status::Sealed);
+            drop(state);
+            self.finish_seal_gate(name, gate_answer);
+            answer
         })
     }
 
@@ -8112,9 +8237,18 @@ impl SN {
             sn.submit_action(workers, action, move |result| match result {
                 Ok(()) => {
                     let state = result_sn.global_lock.read();
-                    reply.send(sealed_reply(&state, &state.stream_map[&name], Status::Ok));
+                    let answer = sealed_reply(&state, &state.stream_map[&name], Status::Ok);
+                    let gate_answer =
+                        sealed_reply(&state, &state.stream_map[&name], Status::Sealed);
+                    drop(state);
+                    result_sn.finish_seal_gate(name, gate_answer);
+                    reply.send(answer);
                 }
-                Err(error) => reply.send(Resp::error(Status::Internal, error.to_string())),
+                Err(error) => {
+                    let answer = Resp::error(Status::Internal, error.to_string());
+                    result_sn.finish_seal_gate(name, answer.clone());
+                    reply.send(answer);
+                }
             });
             Resp::ok()
         });
@@ -8141,6 +8275,19 @@ impl SN {
             Ok(id) => id,
             Err(e) => return Resp::error(Status::BadRequest, e.to_string()),
         };
+        if payload.done().is_ok() {
+            if !rest.is_empty() {
+                return Resp::error(Status::BadRequest, "seal-stream has trailing arguments");
+            }
+            if id.is_none() {
+                self.finish_seal_gate(
+                    name,
+                    Resp::error(Status::Internal, "stream seal was aborted"),
+                );
+                return Resp::ok();
+            }
+            return self.begin_seal_gate(name, id);
+        }
         let came_to = match (payload.eroff(), payload.eloff(), payload.ecoff()) {
             (Ok(records), Ok(logical), Ok(compressed)) => Filled { records, logical, compressed },
             _ => return Resp::error(Status::BadRequest, "seal-stream has invalid extent totals"),
@@ -8161,6 +8308,112 @@ impl SN {
             Err(error) => return Resp::error(Status::Internal, error.to_string()),
         };
         finish(action, name)
+    }
+
+    fn begin_extent_seal_gate(&self, name: StreamName, id: ExtentId) -> Resp {
+        let mut state = self.global_lock.write();
+        let Some(stream) = state.stream_map.get(&name) else {
+            return Resp::error(Status::NotFound, format!("no {name}"));
+        };
+        if !stream.deletion.readable(false) {
+            return bad("stream is deleted");
+        }
+        if stream.sealed_stream || stream.seal_in_progress() {
+            return Resp::error(Status::BadRequest, "stream is already sealing or sealed");
+        }
+        if stream.open != Some(id) {
+            return Resp::error(Status::BadRequest, "seal-extent named a stale extent");
+        }
+        let Some(extent) = state.extent_table.get(id.get() as usize) else {
+            return Resp::error(Status::Internal, "open extent is absent from the extent table");
+        };
+        if extent.id != id || extent.sealed {
+            return Resp::error(Status::BadRequest, "seal-extent named a non-open extent");
+        }
+        if extent.seal_in_progress() {
+            return if state.extent_seal_gates.contains_key(&id) {
+                Resp::ok()
+            } else {
+                Resp::error(Status::Internal, "extent seal gate has no waiters")
+            };
+        }
+        let SNState { extent_table, extent_seal_gates, .. } = &mut *state;
+        extent_table[id.get() as usize]
+            .localflags
+            .fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+        extent_seal_gates.insert(id, PendingOpen::default());
+        Resp::ok()
+    }
+
+    fn finish_extent_seal_gate(&self, id: ExtentId, answer: Resp) {
+        if id.is_none() {
+            return;
+        }
+        let waiters = {
+            let mut state = self.global_lock.write();
+            if let Some(extent) = state.extent_table.get(id.get() as usize) {
+                extent.localflags.fetch_and(!EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+            }
+            state.extent_seal_gates.remove(&id).map_or_else(Vec::new, |pending| pending.take())
+        };
+        for waiter in waiters {
+            waiter.send(answer.clone());
+        }
+    }
+
+    fn begin_seal_gate(&self, name: StreamName, id: ExtentId) -> Resp {
+        let mut state = self.global_lock.write();
+        if let Some(stream) = state.stream_map.get(&name) {
+            if !stream.deletion.readable(false) {
+                return bad("stream is deleted");
+            }
+            if stream.sealed_stream {
+                return sealed_reply(&state, stream, Status::Sealed);
+            }
+            if stream.open != Some(id) {
+                return Resp::error(Status::BadRequest, "seal-stream named a stale extent");
+            }
+            if stream.seal_in_progress() {
+                return Resp::ok();
+            }
+        } else {
+            return Resp::error(Status::NotFound, format!("no {name}"));
+        }
+        let Some(extent) = state.extent_table.get(id.get() as usize) else {
+            return Resp::error(Status::Internal, "open extent is absent from the extent table");
+        };
+        if extent.id != id || extent.sealed {
+            return Resp::error(Status::BadRequest, "seal-stream named a non-open extent");
+        }
+        if extent.seal_in_progress() {
+            return Resp::error(Status::Internal, "extent seal gate has no stream gate");
+        }
+        let SNState { stream_map, extent_table, seal_gates, .. } = &mut *state;
+        let stream = stream_map.get_mut(&name).expect("stream validated above");
+        stream.localflags.fetch_or(STREAM_SEAL_IN_PROGRESS, Ordering::Release);
+        extent_table[id.get() as usize]
+            .localflags
+            .fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+        seal_gates.insert(name, SealGate { extent: id, waiters: PendingOpen::default() });
+        Resp::ok()
+    }
+
+    fn finish_seal_gate(&self, name: StreamName, answer: Resp) {
+        let waiters = {
+            let mut state = self.global_lock.write();
+            if let Some(stream) = state.stream_map.get(&name) {
+                stream.localflags.fetch_and(!STREAM_SEAL_IN_PROGRESS, Ordering::Release);
+            }
+            state.seal_gates.remove(&name).map_or_else(Vec::new, |gate| {
+                if let Some(extent) = state.extent_table.get(gate.extent.get() as usize) {
+                    extent.localflags.fetch_and(!EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+                }
+                gate.waiters.take()
+            })
+        };
+        for waiter in waiters {
+            waiter.send(answer.clone());
+        }
     }
 
     /// Seal the stream's open extent and name the next one, both under the shared

@@ -79,6 +79,8 @@ const SERVES: &[Op] = &[
 const OPEN_STREAM_RECORD_LIMIT: u64 = 3 * (1u64 << 62);
 const CREATE_REJECT_KEEP: u64 = 1 << 16;
 const APPEND_IN_PROGRESS: u8 = 0x1;
+const SEAL_IN_PROGRESS: u8 = 0x2;
+const OBJECT_BUSY: u8 = APPEND_IN_PROGRESS | SEAL_IN_PROGRESS;
 
 type ExtentReply = (ExtentRun, Vec<ExtentRow>);
 type ConcatTotals = Vec<(String, StreamName, Totals)>;
@@ -360,26 +362,26 @@ impl PendingEvents {
 
     /// Mark first, then publish the event. Callers hold the global X lock while
     /// changing object metadata, so readers cannot observe the short setup window.
-    fn start(&self, key: PendingKey, localflags: &AtomicU8) -> Arc<ObjectEvent> {
+    fn start(&self, key: PendingKey, localflags: &AtomicU8, bit: u8) -> Arc<ObjectEvent> {
         let mut shard = self.shards[Self::shard(key)].lock().expect("pending events");
         assert_eq!(
-            localflags.load(Ordering::Relaxed) & APPEND_IN_PROGRESS,
+            localflags.load(Ordering::Relaxed) & OBJECT_BUSY,
             0,
             "object is already pending"
         );
         assert!(!shard.iter().any(|(at, _)| *at == key), "pending event already exists");
-        localflags.fetch_or(APPEND_IN_PROGRESS, Ordering::Release);
+        localflags.fetch_or(bit, Ordering::Release);
         let event = Arc::new(ObjectEvent::new());
         shard.push((key, Arc::clone(&event)));
         event
     }
 
     /// Remove the event first, then clear the fast-path hint.
-    fn finish(&self, key: PendingKey, localflags: &AtomicU8) -> Option<Arc<ObjectEvent>> {
+    fn finish(&self, key: PendingKey, localflags: &AtomicU8, bit: u8) -> Option<Arc<ObjectEvent>> {
         let mut shard = self.shards[Self::shard(key)].lock().expect("pending events");
         let at = shard.iter().position(|(at, _)| *at == key)?;
         let (_, event) = shard.swap_remove(at);
-        localflags.fetch_and(!APPEND_IN_PROGRESS, Ordering::Release);
+        localflags.fetch_and(!bit, Ordering::Release);
         Some(event)
     }
 
@@ -861,6 +863,14 @@ impl Object {
         self.localflags.load(Ordering::Acquire) & APPEND_IN_PROGRESS != 0
     }
 
+    fn seal_in_progress(&self) -> bool {
+        self.localflags.load(Ordering::Acquire) & SEAL_IN_PROGRESS != 0
+    }
+
+    fn append_blocked(&self) -> bool {
+        self.localflags.load(Ordering::Acquire) & OBJECT_BUSY != 0
+    }
+
     /// Each stream with the object-local number of its first record — the running total of
     /// the records in the streams before it.
     ///
@@ -885,7 +895,7 @@ impl Object {
     /// Nothing here can be appended to or read yet: it has no stream, or the next
     /// one is being asked for. Waiting is better than a transient missing-stream answer.
     fn between_streams(&self) -> bool {
-        self.streams.is_empty() || self.append_in_progress()
+        self.streams.is_empty() || self.append_blocked()
     }
 
     /// What this object is, at one of its streams: the last for an append, or the one
@@ -1563,7 +1573,7 @@ impl DN {
                     Err(Resp::error(Status::NotFound, "no object"))
                 };
             };
-            if object.append_in_progress() || object.streams.is_empty() {
+            if object.append_blocked() || object.streams.is_empty() {
                 return Err(bad("object extension is in progress; retry deletion"));
             }
             // `purge_only` is an object's persistent deletion policy. On its first
@@ -1743,10 +1753,26 @@ impl DN {
             Ok(name) => name,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
+        if rest.is_empty() && payload.done().is_ok() {
+            return self.begin_seal_object(process, name, reply);
+        }
         let stream = match payload.stream_id() {
             Ok(stream) => stream,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
+        if stream.is_none() {
+            if !rest.is_empty() || payload.done().is_err() {
+                return reply.send(Resp::error(
+                    Status::BadRequest,
+                    "abort-seal-object has trailing arguments",
+                ));
+            }
+            self.finish_seal_object_gate(
+                &name,
+                Resp::error(Status::Internal, "object seal was aborted"),
+            );
+            return reply.send(Resp::ok());
+        }
         let done = match StreamDone::read(&mut payload) {
             Ok(done) => done,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
@@ -1783,12 +1809,148 @@ impl DN {
         let dn = Arc::clone(self);
         let check = cmd.clone();
         self.queue_seal(process, cmd, move |result| {
+            let succeeded = result.is_ok();
             let answer = match result {
                 Ok(()) => dn.seal_answer(&check),
                 Err(error) => Resp::error(Status::Internal, error.to_string()),
             };
+            let gate_answer = if succeeded {
+                Resp::from_args(Status::Sealed, vec![check.done.arg()]).id(0)
+            } else {
+                answer.clone()
+            };
+            dn.finish_seal_object_gate(&check.name, gate_answer);
             reply.send(answer);
         });
+    }
+
+    /// Set the primary-local object admission gate before FE begins sealing the
+    /// tail stream. If an append is already extending the object, let that extension
+    /// finish and retry this gate acquisition from its completion callback.
+    fn begin_seal_object(self: &Arc<Self>, process: &Arc<Process>, name: String, reply: Respond) {
+        let waiting_for_extension = {
+            let state = self.state_read();
+            let Some(object) = state.object_table.get(name.as_str()) else {
+                reply.send(Resp::error(Status::NotFound, format!("no object {name}")));
+                return;
+            };
+            if !object.deletion.readable(false) {
+                reply.send(bad("object is deleted"));
+                return;
+            }
+            let Some(last_id) = object.streams.last().copied() else {
+                reply.send(Resp::error(Status::BadRequest, "object has no stream"));
+                return;
+            };
+            let last = &state.stream_table[last_id.get() as usize];
+            if last.id != last_id {
+                reply.send(Resp::error(Status::Internal, "object tail stream is unavailable"));
+                return;
+            }
+            if object.seal_in_progress() {
+                let answer =
+                    object.args(&state.stream_table, self.mine, self.dn, None).map_or_else(
+                        || Resp::error(Status::Internal, "object has no tail description"),
+                        |args| Resp::from_args(Status::Ok, args).id(0),
+                    );
+                reply.send(answer);
+                return;
+            }
+            object
+                .append_in_progress()
+                .then(|| self.pending_events.get(object.pending_key()).expect("append event"))
+        };
+
+        if let Some(event) = waiting_for_extension {
+            let dn = Arc::clone(self);
+            let process = Arc::clone(process);
+            self.park_event(
+                event,
+                Respond::new(move |_| dn.begin_seal_object(&process, name, reply)),
+                false,
+            );
+            return;
+        }
+
+        let result = {
+            let mut state = self.state_write();
+            let DNState { object_table, stream_table } = &mut *state;
+            let tail_exists = object_table.get(name.as_str()).is_some_and(|object| {
+                object.streams.last().is_some_and(|id| stream_table[id.get() as usize].id == *id)
+            });
+            if !tail_exists {
+                reply.send(Resp::error(Status::BadRequest, "object has no valid tail stream"));
+                return;
+            }
+            let Some(object) = object_table.get_mut(name.as_str()) else {
+                reply.send(Resp::error(Status::NotFound, format!("no object {name}")));
+                return;
+            };
+            if !object.deletion.readable(false) {
+                reply.send(bad("object is deleted"));
+                return;
+            }
+            if object.seal_in_progress() {
+                return reply.send(
+                    object.args(stream_table, self.mine, self.dn, None).map_or_else(
+                        || Resp::error(Status::Internal, "object has no tail description"),
+                        |args| Resp::from_args(Status::Ok, args).id(0),
+                    ),
+                );
+            }
+            if object.append_in_progress() {
+                None
+            } else {
+                self.pending_events.start(
+                    object.pending_key(),
+                    &object.localflags,
+                    SEAL_IN_PROGRESS,
+                );
+                Some(object.args(stream_table, self.mine, self.dn, None).map_or_else(
+                    || Resp::error(Status::Internal, "object has no tail description"),
+                    |args| Resp::from_args(Status::Ok, args).id(0),
+                ))
+            }
+        };
+        if let Some(answer) = result {
+            reply.send(answer);
+        } else {
+            // An append entered between the shared and exclusive checks. Retry
+            // after its event fires, without holding a worker or the state lock.
+            let state = self.state_read();
+            let event = state
+                .object_table
+                .get(name.as_str())
+                .and_then(|object| self.pending_events.get(object.pending_key()));
+            drop(state);
+            if let Some(event) = event {
+                let dn = Arc::clone(self);
+                let process = Arc::clone(process);
+                self.park_event(
+                    event,
+                    Respond::new(move |_| dn.begin_seal_object(&process, name, reply)),
+                    false,
+                );
+            } else {
+                reply.send(Resp::error(Status::Internal, "lost object extension event"));
+            }
+        }
+    }
+
+    fn finish_seal_object_gate(&self, name: &str, answer: Resp) {
+        let event = {
+            let state = self.state_write();
+            state.object_table.get(name).and_then(|object| {
+                self.pending_events.finish(
+                    object.pending_key(),
+                    &object.localflags,
+                    SEAL_IN_PROGRESS,
+                )
+            })
+        };
+        if let Some(event) = event {
+            self.wake(event, answer);
+        }
     }
     /// Make a new object from sealed source objects. Source stream rows are copied
     /// by reference; the new object gets one fresh, empty stream at the end so it
@@ -2037,7 +2199,11 @@ impl DN {
                     keyed: keyed.expect("at least two sources"),
                     created,
                 };
-                let event = self.pending_events.start(object.pending_key(), &object.localflags);
+                let event = self.pending_events.start(
+                    object.pending_key(),
+                    &object.localflags,
+                    APPEND_IN_PROGRESS,
+                );
                 state
                     .object_table
                     .insert_value(&destination, object)
@@ -2127,7 +2293,11 @@ impl DN {
                 keyed: keyed.expect("at least two sources"),
                 created,
             };
-            let event = self.pending_events.start(object.pending_key(), &object.localflags);
+            let event = self.pending_events.start(
+                object.pending_key(),
+                &object.localflags,
+                APPEND_IN_PROGRESS,
+            );
             state
                 .object_table
                 .insert_value(&destination, object)
@@ -2215,7 +2385,7 @@ impl DN {
             object.streams.push(stream);
             let event = self
                 .pending_events
-                .finish(object.pending_key(), &object.localflags)
+                .finish(object.pending_key(), &object.localflags, APPEND_IN_PROGRESS)
                 .expect("pending concat event");
             let answer = match object.args(stream_table, self.mine, self.dn, None) {
                 Some(args) => Resp::from_args(Status::Ok, args).id(0),
@@ -2259,7 +2429,7 @@ impl DN {
             object.streams.push(stream);
             let event = self
                 .pending_events
-                .finish(object.pending_key(), &object.localflags)
+                .finish(object.pending_key(), &object.localflags, APPEND_IN_PROGRESS)
                 .expect("pending concat event");
             let answer = match object.args(stream_table, self.mine, self.dn, None) {
                 Some(args) => Resp::from_args(Status::Ok, args).id(0),
@@ -2278,8 +2448,11 @@ impl DN {
             let mut state = self.state_write();
             match state.object_table.remove(name) {
                 Some(object) => {
-                    let event =
-                        self.pending_events.finish(object.pending_key(), &object.localflags);
+                    let event = self.pending_events.finish(
+                        object.pending_key(),
+                        &object.localflags,
+                        APPEND_IN_PROGRESS,
+                    );
                     self.release_streams_in(&mut state, &object.streams);
                     event
                 }
@@ -2795,7 +2968,7 @@ impl DN {
                 Some(object) if !object.deletion.readable(false) => {
                     Some(Err(bad("object is deleted")))
                 }
-                Some(object) if object.append_in_progress() => Some(Ok(self
+                Some(object) if object.append_blocked() => Some(Ok(self
                     .pending_events
                     .get(object.pending_key())
                     .expect("pending object has an event"))),
@@ -2824,7 +2997,7 @@ impl DN {
                 }
                 Some(object) => {
                     let ours = object.streams.last().is_some_and(|last| *last == sealed);
-                    if object.append_in_progress() {
+                    if object.append_blocked() {
                         pending_event = Some(
                             self.pending_events
                                 .get(object.pending_key())
@@ -2844,7 +3017,11 @@ impl DN {
                                 "append would exceed the object record limit",
                             ))
                         } else {
-                            self.pending_events.start(object.pending_key(), &object.localflags);
+                            self.pending_events.start(
+                                object.pending_key(),
+                                &object.localflags,
+                                APPEND_IN_PROGRESS,
+                            );
                             Next::Ours(object.named(self.mine), last.created)
                         }
                     } else {
@@ -2945,8 +3122,11 @@ impl DN {
                     if let Some(object) = object_table.get_mut(name.as_str()).filter(|held| {
                         held.id == checked.object && held.created == checked.object_created
                     }) {
-                        let event =
-                            dn.pending_events.finish(object.pending_key(), &object.localflags);
+                        let event = dn.pending_events.finish(
+                            object.pending_key(),
+                            &object.localflags,
+                            APPEND_IN_PROGRESS,
+                        );
                         let answer = match object.args(stream_table, dn.mine, dn.dn, None) {
                             Some(args) => Resp::from_args(Status::Ok, args).id(0),
                             None => Resp::error(Status::Internal, format!("{name} has no stream")),
@@ -2983,7 +3163,11 @@ impl DN {
                 .get_mut(name)
                 .filter(|object| object.id == expected.object && object.created == expected.created)
                 .and_then(|object| {
-                    self.pending_events.finish(object.pending_key(), &object.localflags)
+                    self.pending_events.finish(
+                        object.pending_key(),
+                        &object.localflags,
+                        APPEND_IN_PROGRESS,
+                    )
                 })
         };
         let failed = Resp::error(status, why);
@@ -3076,7 +3260,7 @@ impl DN {
             match state.object_table.get(name) {
                 Some(object) => match describe(object, &state.stream_table) {
                     None => {
-                        let event = if object.append_in_progress() {
+                        let event = if object.append_blocked() {
                             Some(
                                 self.pending_events
                                     .get(object.pending_key())

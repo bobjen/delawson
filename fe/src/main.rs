@@ -23,7 +23,7 @@ use common::Result;
 use common::block::{Holds, expand, squeeze};
 use common::config::Compress;
 use common::config::{FEConfig, ServiceKind};
-use common::deletion::{read_soft_deleted, with_read_soft_deleted};
+use common::deletion::{Delete, Target, read_soft_deleted, with_read_soft_deleted};
 use common::framing::Framing;
 use common::ids::{DiskId, DnId, EnId, ExtentId, SnId, StageId, StreamId};
 use common::info::{
@@ -177,6 +177,24 @@ struct Wanting {
     reply: Reply,
 }
 
+/// A one-shot continuation that can be shared between the seal and delete paths.
+/// It lets FE continue with deletion after the asynchronous seal completes without
+/// holding a worker thread or trying to clone the transport Reply.
+#[derive(Clone)]
+struct Respond(Arc<Mutex<Option<Box<dyn FnOnce(Resp) + Send + 'static>>>>);
+
+impl Respond {
+    fn new(done: impl FnOnce(Resp) + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(done)))))
+    }
+
+    fn send(&self, answer: Resp) {
+        if let Some(done) = self.0.lock().expect("FE response callback").take() {
+            done(answer);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppendPart {
     holds: Holds,
@@ -292,12 +310,7 @@ impl Service for FE {
     fn handle(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
         match request.op() {
             Op::SoftDeleteObject | Op::DeleteObject => {
-                if let Err(error) = common::deletion::Delete::of_with_limit(
-                    &request,
-                    process.cluster.max_soft_delete_retention_secs,
-                ) {
-                    return reply.send(Resp::error(Status::BadRequest, error.to_string()));
-                }
+                return self.delete_after_seal(process, &request, reply);
             }
             Op::AppendRecord => return self.append(process, &request, reply),
             Op::ReadRecord => return self.read(process, &request, reply),
@@ -355,39 +368,246 @@ impl FE {
             None,
             reply,
             move |fe, process, located, reply| {
-                let cached = fe
-                    .streams
-                    .lock()
-                    .expect("streams")
-                    .get(&located.stream)
-                    .and_then(|s| s.open.clone());
-                if let Some(open) = cached {
-                    fe.force_seal(process, path, located, open, reply, None);
-                    return;
-                }
-                let mut payload = StructWriter::new();
-                payload.range_id(located.stream.range);
-                payload.stream_id(located.stream.stream);
-                payload.time_sec(located.stream.created);
-                let ask = Req::new(Op::OpenExtent).structure(payload);
-                let sn = format!("SN{}", located.sn);
-                let fe2 = Arc::clone(fe);
-                let path2 = path.clone();
-                let onward = Arc::clone(process);
-                let callback_process = Arc::clone(&onward);
-                if let Err(e) = onward.ask(&sn, &ask, move |answer| {
-                    let Some(open) = (answer.status == Status::Ok)
-                        .then(|| Open::of(located.sn, located.framing, answer.args()))
-                        .flatten()
-                    else {
-                        return reply.send(answer);
-                    };
-                    fe2.force_seal(&callback_process, path2, located, open, reply, None);
-                }) {
-                    logw!("could not reach an SN", "sn {sn},{e}");
-                }
+                fe.begin_object_seal(
+                    process,
+                    path,
+                    located,
+                    Respond::new(move |answer| reply.send(answer)),
+                );
             },
         );
+    }
+
+    fn delete_after_seal(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Reply) {
+        let deletion =
+            match Delete::of_with_limit(request, process.cluster.max_soft_delete_retention_secs) {
+                Ok(deletion) => deletion,
+                Err(error) => {
+                    return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                }
+            };
+        let Target::Object(path) = deletion.target else {
+            return reply.send(Resp::error(Status::BadRequest, "expected an object"));
+        };
+        let delete_request = request.clone();
+        let lookup_path = path.clone();
+        self.resolve(
+            process,
+            &lookup_path,
+            Expecting::whatever(),
+            None,
+            reply,
+            move |fe, process, located, reply| {
+                let reply = Respond::new(move |answer| reply.send(answer));
+                let process = Arc::clone(process);
+                let process_for_delete = Arc::clone(&process);
+                let done = Respond::new(move |answer| {
+                    if answer.status != Status::Ok {
+                        return reply.send(answer);
+                    }
+                    let dn = format!("DN{}", located.dn);
+                    let reply_on_error = reply.clone();
+                    if let Err(error) =
+                        process_for_delete
+                            .ask(&dn, &delete_request, move |answer| reply.send(answer))
+                    {
+                        reply_on_error.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                });
+                fe.begin_object_seal(&process, path, located, done);
+            },
+        );
+    }
+
+    fn begin_object_seal(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        path: String,
+        located: Located,
+        reply: Respond,
+    ) {
+        let mut payload = StructWriter::new();
+        payload.text(&path);
+        let ask = Req::new(Op::SealObject).structure(payload);
+        let dn = format!("DN{}", located.dn);
+        let fe = Arc::clone(self);
+        let fe_on_error = Arc::clone(self);
+        let onward = Arc::clone(process);
+        let callback_process = Arc::clone(&onward);
+        let process_on_error = Arc::clone(&onward);
+        let path_on_error = path.clone();
+        let reply_on_error = reply.clone();
+        if let Err(error) = process.ask(&dn, &ask, move |answer| {
+            if answer.status != Status::Ok {
+                fe.abort_dn_gate(&callback_process, located, &path);
+                return reply.send(answer);
+            }
+            let Some(located) = Located::of(answer.args()) else {
+                fe.abort_dn_gate(&callback_process, located, &path);
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "DN object seal gate returned no tail description",
+                ));
+            };
+            let cached = fe
+                .streams
+                .lock()
+                .expect("streams")
+                .get(&located.stream)
+                .and_then(|stream| stream.open.clone());
+            if let Some(open) = cached {
+                fe.begin_stream_seal(&callback_process, path, located, open, reply);
+                return;
+            }
+
+            let mut payload = StructWriter::new();
+            payload.range_id(located.stream.range);
+            payload.stream_id(located.stream.stream);
+            payload.time_sec(located.stream.created);
+            let open = Req::new(Op::OpenExtent).structure(payload);
+            let sn = format!("SN{}", located.sn);
+            let fe = Arc::clone(&fe);
+            let fe_on_error = Arc::clone(&fe);
+            let process = Arc::clone(&callback_process);
+            let process_on_error = Arc::clone(&callback_process);
+            let path_for_open = path.clone();
+            let path_on_error = path.clone();
+            let reply_on_open_error = reply.clone();
+            if let Err(error) = callback_process.ask(&sn, &open, move |answer| {
+                if answer.status == Status::Sealed {
+                    let done = match StreamDone::of_args(answer.args()) {
+                        Ok((done, [])) => done,
+                        _ => {
+                            fe.abort_dn_gate(&process, located, &path_for_open);
+                            return reply.send(Resp::error(
+                                Status::Internal,
+                                "sealed stream returned no totals",
+                            ));
+                        }
+                    };
+                    return fe.finish_dn_seal(&process, path_for_open, located, done, reply, None);
+                }
+                let Some(open) = (answer.status == Status::Ok)
+                    .then(|| Open::of(located.sn, located.framing, answer.args()))
+                    .flatten()
+                else {
+                    fe.abort_dn_gate(&process, located, &path_for_open);
+                    return reply.send(answer);
+                };
+                fe.begin_stream_seal(&process, path_for_open, located, open, reply);
+            }) {
+                logw!("could not reach an SN", "sn {sn},{error}");
+                fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
+                reply_on_open_error.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        }) {
+            logw!("could not reach a DN", "dn {},{error}", located.dn);
+            fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
+            reply_on_error.send(Resp::error(Status::Internal, error.to_string()));
+        }
+    }
+
+    fn begin_stream_seal(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        path: String,
+        located: Located,
+        open: Open,
+        reply: Respond,
+    ) {
+        let mut payload = StructWriter::new();
+        payload.range_id(located.stream.range);
+        payload.stream_id(located.stream.stream);
+        payload.time_sec(located.stream.created);
+        payload.extent_id(open.id);
+        let ask = Req::new(Op::SealStream).structure(payload);
+        let sn = format!("SN{}", located.sn);
+        let fe = Arc::clone(self);
+        let process = Arc::clone(process);
+        let process_for_callback = Arc::clone(&process);
+        let fe_for_error = Arc::clone(self);
+        let process_on_error = Arc::clone(&process);
+        let path_for_error = path.clone();
+        let path_for_callback = path_for_error.clone();
+        let reply_on_error = reply.clone();
+        if let Err(error) = process.ask(&sn, &ask, move |answer| {
+            if answer.status == Status::Sealed {
+                let done = match StreamDone::of_args(answer.args()) {
+                    Ok((done, [])) => done,
+                    _ => {
+                        fe.abort_dn_gate(&process_for_callback, located, &path_for_callback);
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "sealed stream returned no totals",
+                        ));
+                    }
+                };
+                return fe.finish_dn_seal(&process_for_callback, path, located, done, reply, None);
+            }
+            if answer.status != Status::Ok {
+                fe.abort_dn_gate(&process_for_callback, located, &path_for_callback);
+                return reply.send(answer);
+            }
+            fe.force_seal(&process_for_callback, path, located, open, reply, None, true);
+        }) {
+            logw!("could not reach an SN", "sn {sn},{error}");
+            fe_for_error.abort_dn_gate(&process_on_error, located, &path_for_error);
+            reply_on_error.send(Resp::error(Status::Internal, error.to_string()));
+        }
+    }
+
+    fn abort_dn_gate(&self, process: &Process, located: Located, path: &str) {
+        let mut payload = StructWriter::new();
+        payload.text(path);
+        payload.stream_id(StreamId::NONE);
+        let ask = Req::new(Op::SealObject).structure(payload);
+        let _ = process.ask(&format!("DN{}", located.dn), &ask, |_| {});
+    }
+
+    fn abort_sn_gate(&self, process: &Process, located: Located) {
+        let mut payload = StructWriter::new();
+        payload.range_id(located.stream.range);
+        payload.stream_id(located.stream.stream);
+        payload.time_sec(located.stream.created);
+        payload.extent_id(ExtentId::NONE);
+        let ask = Req::new(Op::SealStream).structure(payload);
+        let _ = process.ask(&format!("SN{}", located.sn), &ask, |_| {});
+    }
+
+    fn finish_dn_seal(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        path: String,
+        located: Located,
+        done: StreamDone,
+        reply: Respond,
+        after: Option<Resp>,
+    ) {
+        let mut payload = StructWriter::new();
+        payload.text(&path);
+        payload.stream_id(located.stream.stream);
+        done.write(&mut payload);
+        let ask = Req::new(Op::SealObject).structure(payload);
+        let dn = format!("DN{}", located.dn);
+        let process = Arc::clone(process);
+        let process_on_error = Arc::clone(&process);
+        let path_on_error = path.clone();
+        let fe = Arc::clone(self);
+        let process_for_callback = Arc::clone(&process);
+        let path_for_callback = path.clone();
+        let reply_on_error = reply.clone();
+        if let Err(error) = process.ask(&dn, &ask, move |answer| {
+            if answer.status == Status::Ok {
+                reply.send(after.unwrap_or(answer));
+            } else {
+                fe.abort_dn_gate(&process_for_callback, located, &path_for_callback);
+                reply.send(answer);
+            }
+        }) {
+            logw!("could not reach a DN", "dn {},{error}", located.dn);
+            self.abort_dn_gate(&process_on_error, located, &path_on_error);
+            reply_on_error.send(Resp::error(Status::Internal, error.to_string()));
+        }
     }
 
     fn force_seal(
@@ -396,10 +616,15 @@ impl FE {
         path: String,
         located: Located,
         open: Open,
-        reply: Reply,
+        reply: Respond,
         after: Option<Resp>,
+        gated: bool,
     ) {
         let Some(&(en, disk)) = open.disks.first() else {
+            if gated {
+                self.abort_sn_gate(process, located);
+                self.abort_dn_gate(process, located, &path);
+            }
             return reply.send(Resp::error(Status::Internal, "the open extent has no primary"));
         };
         let mut payload = StructWriter::new();
@@ -410,12 +635,20 @@ impl FE {
         payload.time_sec(open.created);
         let ask = Req::new(Op::ForceSealExtent).structure(payload);
         let fe = Arc::clone(self);
+        let fe_on_error = Arc::clone(self);
         let onward = Arc::clone(process);
         let callback_process = Arc::clone(&onward);
+        let process_on_error = Arc::clone(&onward);
+        let path_on_error = path.clone();
+        let reply_on_en_error = reply.clone();
         if let Err(e) = onward.ask(&format!("EN{en}"), &ask, move |answer| {
             let empty = answer.status == Status::BadRequest
                 && answer.message().is_some_and(|message| message.starts_with("no extent "));
             if answer.status != Status::Ok && !empty {
+                if gated {
+                    fe.abort_sn_gate(&callback_process, located);
+                    fe.abort_dn_gate(&callback_process, located, &path);
+                }
                 return reply.send(answer);
             }
             let filled = if empty {
@@ -424,6 +657,10 @@ impl FE {
                 match Filled::of_args(answer.args()) {
                     Ok((filled, [])) => filled,
                     _ => {
+                        if gated {
+                            fe.abort_sn_gate(&callback_process, located);
+                            fe.abort_dn_gate(&callback_process, located, &path);
+                        }
                         return reply
                             .send(Resp::error(Status::Internal, "force-seal returned no totals"));
                     }
@@ -443,13 +680,25 @@ impl FE {
             let sn = format!("SN{}", located.sn);
             let onward = Arc::clone(&callback_process);
             let stream_process = Arc::clone(&onward);
+            let fe_on_error = Arc::clone(&fe2);
+            let process_on_error = Arc::clone(&stream_process);
+            let path_on_error = path.clone();
+            let reply_on_sn_error = reply.clone();
             if let Err(e) = onward.ask(&sn, &seal, move |answer| {
                 if answer.status != Status::Ok {
+                    if gated {
+                        fe2.abort_sn_gate(&stream_process, located);
+                        fe2.abort_dn_gate(&stream_process, located, &path);
+                    }
                     return reply.send(answer);
                 }
                 let done = match StreamDone::of_args(answer.args()) {
                     Ok((done, [])) => done,
                     _ => {
+                        if gated {
+                            fe2.abort_sn_gate(&stream_process, located);
+                            fe2.abort_dn_gate(&stream_process, located, &path);
+                        }
                         return reply.send(Resp::error(
                             Status::Internal,
                             "sealed-stream returned no record count",
@@ -459,27 +708,22 @@ impl FE {
                 if let Some(state) = fe2.streams.lock().expect("streams").get_mut(&stream) {
                     state.seal_open(filled.records);
                 }
-                let mut payload = StructWriter::new();
-                payload.text(&path);
-                payload.stream_id(stream.stream);
-                done.write(&mut payload);
-                let ask = Req::new(Op::SealObject).structure(payload);
-                if let Err(e) =
-                    stream_process.ask(&format!("DN{}", located.dn), &ask, move |answer| {
-                        if answer.status == Status::Ok {
-                            reply.send(after.unwrap_or(answer));
-                        } else {
-                            reply.send(answer);
-                        }
-                    })
-                {
-                    logw!("could not reach a DN", "dn {},{e}", located.dn);
-                }
+                fe2.finish_dn_seal(&stream_process, path, located, done, reply, after);
             }) {
                 logw!("could not reach an SN", "sn {sn},{e}");
+                if gated {
+                    fe_on_error.abort_sn_gate(&process_on_error, located);
+                    fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
+                }
+                reply_on_sn_error.send(Resp::error(Status::Internal, e.to_string()));
             }
         }) {
             logw!("could not reach an EN", "en {en},{e}");
+            if gated {
+                fe_on_error.abort_sn_gate(&process_on_error, located);
+                fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
+            }
+            reply_on_en_error.send(Resp::error(Status::Internal, e.to_string()));
         }
     }
     fn new(config: FEConfig) -> FE {
@@ -810,7 +1054,15 @@ impl FE {
             let _ = (framing, crc, tries);
             if answer.status == Status::Ok && flags.seal() {
                 let ack = receipt(&located, &open, answer);
-                return fe.force_seal(&onward, path, located, open, reply, Some(ack));
+                return fe.force_seal(
+                    &onward,
+                    path,
+                    located,
+                    open,
+                    Respond::new(move |answer| reply.send(answer)),
+                    Some(ack),
+                    false,
+                );
             }
             let _ = (path, onward, fe);
             reply.send(receipt(&located, &open, answer));

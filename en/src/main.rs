@@ -45,7 +45,7 @@ use common::{
 use common::{Error, Result, logw};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -277,6 +277,7 @@ pub const EXTENT_VERSION: u32 = 1;
 /// The constant difference between compressed user data length and physical block size.
 /// Plaintext Holds (12 bytes) + AEGIS-256X2 tag (16 bytes) + Encrypted Header (16 bytes: CRC u64 + Framing u32/u32).
 pub const APPEND_OVERHEAD: usize = 44;
+const EXTENT_SEAL_IN_PROGRESS: u8 = 0x1;
 
 /// An extent instance held here.
 struct Extent {
@@ -289,6 +290,8 @@ struct Extent {
     updated: TimeSec,
     /// Closed: no more appends, however much room is left.
     sealed: bool,
+    /// Primary-local admission gate; omitted from journals and checkpoints.
+    localflags: AtomicU8,
     /// EN-owned status of this local instance, including its local seal state.
     instance_flags: u8,
     /// Where the next append starts, in stored bytes.
@@ -1434,6 +1437,7 @@ impl Extents {
                     created: state.created,
                     updated: state.updated,
                     sealed: state.sealed,
+                    localflags: AtomicU8::new(0),
                     instance_flags: state.instance_flags,
                     end: state.end,
                     logical_end: state.logical_end,
@@ -1497,6 +1501,8 @@ impl Extents {
                 }
             }
             SyncCorrectionKind::Seal { logical, compressed, records } => {
+                // A secondary receives the final SN decision in one step. It never
+                // admits client appends, so it has no local seal-in-progress gate.
                 if extent.instance_flags & common::instance::CORRUPT != 0 {
                     false
                 } else if extent.logical_end != logical
@@ -1871,6 +1877,7 @@ impl Extents {
             created,
             updated: created,
             sealed: false,
+            localflags: AtomicU8::new(0),
             instance_flags: common::instance::STAGED,
             end: ECoff::ZERO,
             logical_end: ELoff::ZERO,
@@ -2513,6 +2520,10 @@ struct Disk {
     daily_cache: Arc<DailyKeyCache>,
     extent_cache: Arc<ExtentKeyCache>,
     pending_fixed: Mutex<HashMap<(SnId, ExtentId, ELoff, Option<ERoff>), QueuedAppend>>,
+    /// Appends parked while a force-seal record is made durable.
+    seal_waiting: Mutex<HashMap<(SnId, ExtentId), Vec<(AppendBlock, Reply)>>>,
+    /// Duplicate force-seal requests join the current durability wait.
+    seal_replies: Mutex<HashMap<(SnId, ExtentId), Vec<Reply>>>,
 }
 
 impl Disk {
@@ -2535,6 +2546,8 @@ impl Disk {
             daily_cache,
             extent_cache: Arc::new(ExtentKeyCache::new()),
             pending_fixed: Mutex::new(HashMap::new()),
+            seal_waiting: Mutex::new(HashMap::new()),
+            seal_replies: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2856,9 +2869,17 @@ impl Disk {
         });
     }
 
-    fn seal_wait(self: &Arc<Self>, sn: SnId, extent: ExtentId, created: TimeSec, reply: Reply) {
+    fn seal_wait(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        mine: (EnId, DiskId),
+        sn: SnId,
+        extent: ExtentId,
+        created: TimeSec,
+        reply: Reply,
+    ) {
         let storage = self.storage.read().expect("disk storage").clone();
-        let sealed: Result<(Filled, bool, Option<JournalEvent>)> = {
+        let sealed: Result<(Filled, bool, Option<JournalEvent>, bool)> = {
             let mut held = self.held.lock().expect("extents");
             let Some(&place) = held.at.get(&(sn, extent)) else {
                 reply.send(bad(format!("no extent {extent} of sn {sn}")));
@@ -2870,6 +2891,23 @@ impl Disk {
             }
             if !held.extents[place].deletion.readable(false) {
                 reply.send(bad("extent is deleted"));
+                return;
+            }
+            let stage_id = held.extents[place].stage_id;
+            let primary = held
+                .stage_rosters
+                .get(&(sn, stage_id))
+                .is_none_or(|stage| stage.members.first() == Some(&mine));
+            if primary
+                && held.extents[place].localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS
+                    != 0
+            {
+                self.seal_replies
+                    .lock()
+                    .expect("seal replies")
+                    .entry((sn, extent))
+                    .or_default()
+                    .push(reply);
                 return;
             }
             let (closing, filled) = {
@@ -2901,9 +2939,12 @@ impl Disk {
             } else {
                 None
             };
-            Ok((filled, closing, event))
+            if primary && closing {
+                held.extents[place].localflags.fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+            }
+            Ok((filled, closing, event, primary && closing))
         };
-        let (filled, closing, event) = match sealed {
+        let (filled, closing, event, gated) = match sealed {
             Ok(value) => value,
             Err(error) => {
                 reply.send(bad(error));
@@ -2911,18 +2952,96 @@ impl Disk {
             }
         };
         let disk = Arc::clone(self);
+        let process = Arc::clone(process);
         self.persist_record(Op::EnJSeal, event, move |result| match result {
             Ok(()) => {
                 if closing {
                     disk.sealed.fetch_add(1, Ordering::Relaxed);
                 }
+                if gated {
+                    disk.finish_seal_waiters(&process, mine, sn, extent, Ok(filled));
+                }
                 reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
             }
             Err(error) => {
                 logw!("EN seal was not durable", "{}", error);
-                reply.send(Resp::error(Status::Internal, error.to_string()));
+                let answer = Resp::error(Status::Internal, error.to_string());
+                if gated {
+                    disk.finish_seal_waiters(&process, mine, sn, extent, Err(answer.clone()));
+                }
+                reply.send(answer);
             }
         });
+    }
+
+    fn finish_seal_waiters(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        mine: (EnId, DiskId),
+        sn: SnId,
+        extent: ExtentId,
+        result: std::result::Result<Filled, Resp>,
+    ) {
+        let (appends, seals) = {
+            let held = self.held.lock().expect("extents");
+            if let Some(&place) = held.at.get(&(sn, extent)) {
+                held.extents[place]
+                    .localflags
+                    .fetch_and(!EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+            }
+            let appends = self
+                .seal_waiting
+                .lock()
+                .expect("seal waiters")
+                .remove(&(sn, extent))
+                .unwrap_or_default();
+            let seals = self
+                .seal_replies
+                .lock()
+                .expect("seal replies")
+                .remove(&(sn, extent))
+                .unwrap_or_default();
+            (appends, seals)
+        };
+        let fixed = {
+            let mut queue = self.pending_fixed.lock().expect("queue");
+            let keys: Vec<_> = queue
+                .keys()
+                .filter(|(queued_sn, queued_extent, _, _)| {
+                    *queued_sn == sn && *queued_extent == extent
+                })
+                .copied()
+                .collect();
+            keys.into_iter().filter_map(|key| queue.remove(&key)).collect::<Vec<_>>()
+        };
+        match result {
+            Ok(filled) => {
+                for (_, reply) in appends {
+                    reply.send(Resp::from_args(Status::Sealed, filled.args()).id(0));
+                }
+                for (_, reply) in fixed {
+                    reply.send(Resp::from_args(Status::Sealed, filled.args()).id(0));
+                }
+                for reply in seals {
+                    reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
+                }
+            }
+            Err(answer) => {
+                for (appending, reply) in appends {
+                    if let Err(error) = self.append(process, mine, appending, reply) {
+                        logw!("could not retry append after failed seal", "{}", error);
+                    }
+                }
+                for (appending, reply) in fixed {
+                    if let Err(error) = self.append(process, mine, appending, reply) {
+                        logw!("could not retry queued append after failed seal", "{}", error);
+                    }
+                }
+                for reply in seals {
+                    reply.send(answer.clone());
+                }
+            }
+        }
     }
 
     fn append(
@@ -3062,6 +3181,18 @@ impl Disk {
         // transition. A later append must not leak into this record's extent totals.
         let captured = {
             let mut held = self.held.lock().expect("extents");
+            if let Some(&place) = held.at.get(&(appending.sn, appending.extent))
+                && held.extents[place].localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS
+                    != 0
+            {
+                self.seal_waiting
+                    .lock()
+                    .expect("seal waiters")
+                    .entry((appending.sn, appending.extent))
+                    .or_default()
+                    .push((appending, reply));
+                return Ok(());
+            }
             let scn = if storage.is_some() {
                 match common::scn::next() {
                     Ok(scn) => scn,
@@ -3117,6 +3248,13 @@ impl Disk {
                         }
                         _ => None,
                     };
+                    if matches!(&took, Took::Sealed { closing: true, .. })
+                        && let Some(&place) = held.at.get(&(appending.sn, appending.extent))
+                    {
+                        held.extents[place]
+                            .localflags
+                            .fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+                    }
                     Ok((took, event, append_scn))
                 }
                 Err(error) => Err(error),
@@ -3141,6 +3279,28 @@ impl Disk {
                     reply.send(bad("extent was deleted"));
                     return Ok(());
                 }
+                if held.extents[place].localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS
+                    != 0
+                {
+                    self.seal_waiting
+                        .lock()
+                        .expect("seal waiters")
+                        .entry((appending.sn, appending.extent))
+                        .or_default()
+                        .push((appending, reply));
+                    return Ok(());
+                }
+                if held.extents[place].sealed {
+                    let filled = Filled {
+                        records: held.extents[place].records,
+                        logical: held.extents[place].logical_end,
+                        compressed: held.extents[place].end,
+                    };
+                    drop(held);
+                    drop(queue);
+                    reply.send(Resp::from_args(Status::Sealed, filled.args()).id(0));
+                    return Ok(());
+                }
                 queue.insert(
                     (appending.sn, appending.extent, lo, appending.record_offset),
                     (appending, reply),
@@ -3157,16 +3317,30 @@ impl Disk {
                     came_to.compressed
                 ));
                 let disk = Arc::clone(self);
+                let process = Arc::clone(process);
+                let sn = appending.sn;
+                let extent = appending.extent;
                 self.persist_record(Op::EnJSeal, event, move |result| match result {
                     Ok(()) => {
                         if closing {
                             disk.sealed.fetch_add(1, Ordering::Relaxed);
+                            disk.finish_seal_waiters(&process, mine, sn, extent, Ok(came_to));
                         }
                         reply.send(Resp::from_args(Status::Sealed, came_to.args()).id(0));
                     }
                     Err(error) => {
                         logw!("EN seal was not durable", "{}", error);
-                        reply.send(Resp::error(Status::Internal, error.to_string()));
+                        let answer = Resp::error(Status::Internal, error.to_string());
+                        if closing {
+                            disk.finish_seal_waiters(
+                                &process,
+                                mine,
+                                sn,
+                                extent,
+                                Err(answer.clone()),
+                            );
+                        }
+                        reply.send(answer);
                     }
                 });
                 return Ok(());
@@ -4498,7 +4672,7 @@ impl EN {
         }
     }
 
-    fn seal_wait(&self, process: &Process, request: &Req, reply: Reply) {
+    fn seal_wait(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Reply) {
         let (mut payload, rest) =
             match structure(&request.args(), Op::ForceSealExtent, "a force-seal request") {
                 Ok(value) => value,
@@ -4531,7 +4705,9 @@ impl EN {
             return reply.send(bad("force-seal request reached the wrong EN"));
         }
         match self.disk(disk) {
-            Ok(disk) => disk.seal_wait(sn, extent, created, reply),
+            Ok(storage_disk) => {
+                storage_disk.seal_wait(process, (en, disk), sn, extent, created, reply)
+            }
             Err(error) => reply.send(bad(error)),
         }
     }
