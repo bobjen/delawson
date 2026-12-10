@@ -1820,3 +1820,20 @@ were created, and every lookup was answered and found. Sample responses were
 231 bytes for ObjectInfo and 216,053 bytes for BatchObjectInfo, including the
 four-byte frame. The detached runner exited 0 after cleanup. Logs and run data:
 `/tmp/delawson-objectinfo-depth128-final-3_5heiud/`.
+
+The same configuration was repeated without source changes after clearing the
+older `/tmp` runs. This run also completed with no EAGAIN:
+
+| Workload | Repeat result |
+| --- | ---: |
+| BatchCreate, batch 1,000 | 20M in 26.09 s; 766,453 objects/s |
+| ObjectInfo, batch 1 | 134,638 names/s |
+| BatchObjectInfo, batch 1,000 | 525,559 names/s |
+
+ObjectInfo trials were 133,520, 134,879, and 135,516 names/s (range
+133,520–135,516; 1.5% spread). BatchObjectInfo trials were 518,142, 532,188,
+and 526,345 names/s (range 518,142–532,188; 2.7% spread). All replies were
+answered and found. BatchObjectInfo returned to the earlier SSD-backed rate on
+the repeat; the initial 380,433 names/s result was unusually low. Repeat run
+logs and data:
+`/tmp/delawson-objectinfo-depth128-repeat-mmz6law0/`.
