@@ -482,17 +482,6 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
         Ok(self.take_index(index))
     }
 
-    /// Whether an exact index can currently be claimed.
-    pub fn can_claim_index(&self, index: u32) -> Result<bool> {
-        if index >= self.max_blocks {
-            return Ok(false);
-        }
-        if index >= self.issued_blocks() {
-            return Ok(true);
-        }
-        self.is_free(index)
-    }
-
     /// Reserve one exact index, publishing newly initialized slots to `len`
     /// before exposing any gaps as free in the bitmap.
     pub fn reserve_with_len(&mut self, index: u32, len: &AtomicUsize) -> Result<Block<'_, T, A>> {

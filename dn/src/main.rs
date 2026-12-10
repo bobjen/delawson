@@ -1353,12 +1353,6 @@ impl DelayedIds {
         Ok(ids)
     }
 
-    fn can_reserve(&self, id: u32) -> bool {
-        id != u32::MAX
-            && (self.pending.lock().expect("pending DN IDs").contains(&id)
-                || self.pool.can_claim_index(id).unwrap_or(false))
-    }
-
     fn claim_for_apply(&self, id: u32) -> common::Result<()> {
         if self.pending.lock().expect("pending DN IDs").remove(&id) {
             return Ok(());
@@ -3970,7 +3964,6 @@ impl DN {
         if let Some(next) = cmd.next {
             if next.stream.is_none()
                 || next.sn.is_none()
-                || !stream_ids.can_reserve(next.stream.get())
                 || !stream_table.can_reserve(next.stream)
             {
                 return Err(common::Error::new("DN rollover stream slot is unavailable"));
@@ -4081,8 +4074,6 @@ impl DN {
         }
 
         let mut names = std::collections::HashSet::new();
-        let mut seen_object_ids = std::collections::HashSet::new();
-        let mut seen_stream_ids = std::collections::HashSet::new();
         let mut choices = Vec::with_capacity(cmd.rows.len());
         let mut add_objects = 0usize;
         stream_table.reclaim();
@@ -4091,11 +4082,8 @@ impl DN {
             if row.id.is_none() || row.stream.is_none() || row.sn.is_none() {
                 return Err(common::Error::new("DN create action has a sentinel id"));
             }
-            if !names.insert(row.name.as_str())
-                || !seen_object_ids.insert(row.id)
-                || !seen_stream_ids.insert(row.stream)
-            {
-                return Err(common::Error::new("DN create action repeats an identity"));
+            if !names.insert(row.name.as_str()) {
+                return Err(common::Error::new("DN create action repeats an object name"));
             }
             let choice = match objects.get(row.name.as_str()) {
                 None => {
@@ -4145,12 +4133,6 @@ impl DN {
             if matches!(choice, Choice::Keep) {
                 continue;
             }
-            if matches!(choice, Choice::New) && !object_ids.can_reserve(row.id.get()) {
-                return Err(common::Error::new(format!(
-                    "DN create action cannot reserve object ID {}",
-                    row.id
-                )));
-            }
             let slot = row.stream.get() as usize;
             if slot < table.len() {
                 let held = &table[slot];
@@ -4177,7 +4159,7 @@ impl DN {
                 && !table[slot].deletion.retired();
             if matches!(choice, Choice::New)
                 && !same_live
-                && (!stream_ids.can_reserve(row.stream.get()) || !table.can_reserve(row.stream))
+                && !table.can_reserve(row.stream)
             {
                 return Err(common::Error::new(format!(
                     "DN create action cannot reserve stream {}",

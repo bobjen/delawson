@@ -71,10 +71,6 @@ impl<T: DelayedItem, const A: usize> DelayedPool<T, A> {
         Ok(claimed)
     }
 
-    pub fn can_claim_index(&self, index: u32) -> Result<bool> {
-        self.pool.can_claim_index(index)
-    }
-
     /// Advance the two one-second quarantine lists.
     ///
     /// The caller must hold the owning service's exclusive lock, which excludes
