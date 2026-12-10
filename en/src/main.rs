@@ -301,12 +301,13 @@ struct Extent {
     open_record: bool,
     /// First extent record introduced at each append SCN while this extent is staged.
     scn_first: ScnIndex,
+    /// Append metadata belongs to the extent; each append points into its stage
+    /// file for the bytes.
+    appends: Vec<Append>,
 }
 
 /// One append, as it arrived.
 struct Append {
-    /// Which extent, as an index into the extent table.
-    extent: usize,
     /// Where in the extent's stored bytes it sits.
     offset: ECoff,
     /// The canonical logical offset.
@@ -744,6 +745,9 @@ struct Landed {
     logical: ELoff,
     first_record: ERoff,
     records: ERoff,
+    /// SCN assigned when this append first landed. Carry it through the hot
+    /// append path instead of searching all prior appends to recover it.
+    scn: Option<Scn>,
 }
 
 /// Everything this Disk holds.
@@ -761,7 +765,8 @@ struct Extents {
     tree_pool: Option<Arc<ExtentTreePool>>,
     /// Journal records already reflected in memory but not yet synced.
     pending_journal: Arc<PendingJournal>,
-    appends: Vec<Append>,
+    /// Exact append identity to its position in that extent's append vector.
+    append_by_key: HashMap<(usize, ELoff, ERoff), usize>,
     /// A stage is shared by four disk instances. This per-disk roster is learned
     /// from the first append request and checkpointed with the local extent state.
     stage_rosters: HashMap<(SnId, StageId), StageMembership>,
@@ -1033,7 +1038,7 @@ impl Extents {
             batch_index,
             tree_pool,
             pending_journal: Arc::new(PendingJournal::default()),
-            appends: Vec::new(),
+            append_by_key: HashMap::new(),
             stage_rosters: HashMap::new(),
             stage_index: BTreeMap::new(),
             stage: None,
@@ -1146,23 +1151,62 @@ impl Extents {
         Ok(())
     }
 
-    fn remove_appends(&mut self, mut remove: impl FnMut(&Append) -> bool) {
-        let appends = std::mem::take(&mut self.appends);
-        let mut kept = Vec::with_capacity(appends.len());
-        for append in appends {
-            if remove(&append) {
-                if let Some(stage) = append.stage {
-                    self.stage_index.remove(&(stage.file, stage.offset));
+    fn remove_appends(&mut self, mut remove: impl FnMut(usize, &Append) -> bool) {
+        for (place, extent) in self.extents.iter_mut().enumerate() {
+            let appends = std::mem::take(&mut extent.appends);
+            let mut kept = Vec::with_capacity(appends.len());
+            for append in appends {
+                if remove(place, &append) {
+                    if let Some(stage) = append.stage {
+                        self.stage_index.remove(&(stage.file, stage.offset));
+                    }
+                    if let Some(scn) = append.scn {
+                        extent.scn_first.remove(scn);
+                    }
+                } else {
+                    kept.push(append);
                 }
-                if let (Some(scn), Some(extent)) = (append.scn, self.extents.get_mut(append.extent))
-                {
-                    extent.scn_first.remove(scn);
-                }
-            } else {
-                kept.push(append);
+            }
+            extent.appends = kept;
+        }
+        self.rebuild_append_indexes();
+    }
+
+    fn push_append(&mut self, place: usize, append: Append) -> usize {
+        let index = self.extents[place].appends.len();
+        let key = (place, append.logical, append.first_record);
+        assert!(self.append_by_key.insert(key, index).is_none(), "duplicate EN append identity");
+        self.extents[place].appends.push(append);
+        index
+    }
+
+    fn rebuild_append_indexes(&mut self) {
+        self.append_by_key.clear();
+        for (place, extent) in self.extents.iter().enumerate() {
+            for (index, append) in extent.appends.iter().enumerate() {
+                let key = (place, append.logical, append.first_record);
+                assert!(
+                    self.append_by_key.insert(key, index).is_none(),
+                    "duplicate EN append identity"
+                );
             }
         }
-        self.appends = kept;
+    }
+
+    fn remove_append_at(&mut self, place: usize, index: usize) {
+        let removed = self.extents[place].appends.remove(index);
+        self.append_by_key.remove(&(place, removed.logical, removed.first_record));
+        if let Some(stage) = removed.stage {
+            self.stage_index.remove(&(stage.file, stage.offset));
+        }
+        if let Some(scn) = removed.scn {
+            self.extents[place].scn_first.remove(scn);
+        }
+        self.rebuild_append_indexes();
+    }
+
+    fn append_count(&self) -> usize {
+        self.extents.iter().map(|extent| extent.appends.len()).sum()
     }
 
     fn index_staged_append(
@@ -1252,16 +1296,11 @@ impl Extents {
         let place =
             *self.at.get(&(sn, id)).ok_or_else(|| Error::new("append extent disappeared"))?;
         let extent = &self.extents[place];
-        let append = self
-            .appends
-            .iter()
-            .rev()
-            .find(|a| {
-                a.extent == place
-                    && a.logical == landed.logical
-                    && a.first_record == landed.first_record
-            })
+        let append_index = *self
+            .append_by_key
+            .get(&(place, landed.logical, landed.first_record))
             .ok_or_else(|| Error::new("append metadata disappeared"))?;
+        let append = &extent.appends[append_index];
         let key = (extent.sn_id, extent.id, extent.created);
         let retain_until = self.extras.get(&key).map_or(TimeSec::EPOCH, |extra| extra.retain_until);
         let stage_membership = self.pending_stage_membership(extent.sn_id, extent.stage_id);
@@ -1401,6 +1440,7 @@ impl Extents {
                     records: state.records,
                     open_record: state.open_record,
                     scn_first: ScnIndex::default(),
+                    appends: Vec::new(),
                 });
                 self.at.insert((state.sn, state.id), place);
                 (place, None, false)
@@ -1490,14 +1530,14 @@ impl Extents {
             .get(&key)
             .map_or(Mark::default(), |marks| if written { marks.written } else { marks.durable });
         loop {
-            let Some(append) = self.appends.iter().find(|append| {
-                append.extent == place
-                    && append.logical == mark.logical
-                    && append.first_record == mark.records
-                    && if written { append.written } else { append.quorum }
-            }) else {
+            let Some(&append_index) = self.append_by_key.get(&(place, mark.logical, mark.records))
+            else {
                 break;
             };
+            let append = &self.extents[place].appends[append_index];
+            if !(if written { append.written } else { append.quorum }) {
+                break;
+            }
             let next = Mark {
                 logical: append.logical.plus(append.holds.logical)?,
                 records: append.first_record.plus(append.holds.records)?,
@@ -1527,15 +1567,11 @@ impl Extents {
             return Err(Error::new("written append has the wrong creation second"));
         }
         let (old_stage, scn) = {
-            let append = self
-                .appends
-                .iter_mut()
-                .find(|append| {
-                    append.extent == place
-                        && append.logical == logical
-                        && append.first_record == first_record
-                })
+            let index = *self
+                .append_by_key
+                .get(&(place, logical, first_record))
                 .ok_or_else(|| Error::new("written append metadata disappeared"))?;
+            let append = &mut self.extents[place].appends[index];
             let old_stage = append.stage;
             append.stage = stage;
             append.written = true;
@@ -1565,15 +1601,11 @@ impl Extents {
         if self.extents[place].created != created {
             return Err(Error::new("durable append has the wrong creation second"));
         }
-        let append = self
-            .appends
-            .iter_mut()
-            .find(|append| {
-                append.extent == place
-                    && append.logical == logical
-                    && append.first_record == first_record
-            })
+        let index = *self
+            .append_by_key
+            .get(&(place, logical, first_record))
             .ok_or_else(|| Error::new("durable append metadata disappeared"))?;
+        let append = &mut self.extents[place].appends[index];
         append.quorum = true;
         let old = self.marks.entry((sn, id, created)).or_default().durable;
         let next = self.advance(place, false)?;
@@ -1592,7 +1624,7 @@ impl Extents {
         current.durable = current.durable.max(mark);
         let durable = current.durable;
         if let Some(&place) = self.at.get(&(sn, id)) {
-            for append in self.appends.iter_mut().filter(|append| append.extent == place) {
+            for append in &mut self.extents[place].appends {
                 let end = Mark {
                     logical: append.logical.plus(append.holds.logical)?,
                     records: append.first_record.plus(append.holds.records)?,
@@ -1616,7 +1648,7 @@ impl Extents {
             self.apply_journal_marks(state.sn, state.id, state.created, marks)?;
         }
         if record.op == Op::EnJDelete && state.deletion.retired() {
-            self.remove_appends(|append| append.extent == place);
+            self.remove_appends(|append_place, _| append_place == place);
         }
         self.batch_index.lock().expect("EN warm-sync index").set(state.sn, state.id, record.frame);
         Ok(())
@@ -1697,23 +1729,26 @@ impl Extents {
         }
         self.apply_journal_marks(state.sn, state.id, state.created, marks)?;
         self.batch_index.lock().expect("EN warm-sync index").set(state.sn, state.id, record.frame);
-        self.remove_appends(|a| {
-            a.extent == place && a.logical == logical && a.first_record == first_record
-        });
-        self.appends.push(Append {
-            extent: place,
-            offset,
-            logical,
-            first_record,
-            scn: Some(record.scn),
-            stage: Some(record.stage),
-            holds,
-            written: record.written,
-            quorum: false,
-            blocks,
-        });
+        if let Some(&index) = self.append_by_key.get(&(place, logical, first_record)) {
+            self.remove_append_at(place, index);
+        }
+        self.push_append(
+            place,
+            Append {
+                offset,
+                logical,
+                first_record,
+                scn: Some(record.scn),
+                stage: Some(record.stage),
+                holds,
+                written: record.written,
+                quorum: false,
+                blocks,
+            },
+        );
         self.index_staged_append(place, record.stage, record.scn, logical, first_record)?;
-        let append = self.appends.last().expect("recovered append");
+        let append_index = self.append_by_key[&(place, logical, first_record)];
+        let append = &self.extents[place].appends[append_index];
         let end = Mark {
             logical: append.logical.plus(append.holds.logical)?,
             records: append.first_record.plus(append.holds.records)?,
@@ -1721,7 +1756,7 @@ impl Extents {
         if let Some(mark) = self.marks.get(&(state.sn, state.id, state.created))
             && end <= mark.durable
         {
-            self.appends.last_mut().expect("recovered append").quorum = true;
+            self.extents[place].appends[append_index].quorum = true;
         }
         let key = (state.sn, state.id, state.created);
         let written = self.advance(place, true)?;
@@ -1799,7 +1834,7 @@ impl Extents {
                 assert!(self.extras.reclaim(&key, &mut self.extents[place].deletion, now));
             }
             if self.extents[place].deletion.retired() {
-                self.remove_appends(|append| append.extent == place);
+                self.remove_appends(|append_place, _| append_place == place);
                 self.index_extent(sn, id, false)?;
             }
         }
@@ -1842,6 +1877,7 @@ impl Extents {
             records: ERoff::ZERO,
             open_record: false,
             scn_first: ScnIndex::default(),
+            appends: Vec::new(),
         });
         let place = self.extents.len() - 1;
         self.index_extent(sn, id, true)?;
@@ -1967,12 +2003,17 @@ impl Extents {
         if let Some(wanted) = appending.logical_offset {
             let wanted_record = appending.record_offset;
             if wanted < logical_offset || wanted_record.is_some_and(|n| n < first_record) {
-                if let Some(existing) = self.appends.iter().find(|a| {
-                    a.extent == place
-                        && a.logical == wanted
-                        && wanted_record.is_none_or(|n| n == a.first_record)
-                        && a.holds == appending.holds
-                }) {
+                let existing_index = if let Some(record) = wanted_record {
+                    self.append_by_key.get(&(place, wanted, record)).copied()
+                } else {
+                    extent.appends.iter().position(|append| {
+                        append.logical == wanted && append.holds == appending.holds
+                    })
+                };
+                if let Some(existing_index) = existing_index
+                    && let Some(existing) = extent.appends.get(existing_index)
+                    && existing.holds == appending.holds
+                {
                     Self::check_retry(
                         existing,
                         appending,
@@ -1987,6 +2028,7 @@ impl Extents {
                         logical: existing.logical,
                         first_record: existing.first_record,
                         records: existing.holds.records,
+                        scn: existing.scn,
                     }));
                 }
                 return Err(Error::new(format!(
@@ -2059,7 +2101,6 @@ impl Extents {
             piece_records = piece_records.plus(piece.holds.records)?;
         }
         let append = Append {
-            extent: place,
             offset,
             logical: logical_offset,
             first_record,
@@ -2070,10 +2111,16 @@ impl Extents {
             quorum: false,
             blocks: encrypted,
         };
-        self.appends.push(append);
+        self.push_append(place, append);
         self.touch_extent(place, scn.time_sec())?;
 
-        Ok(Took::Landed(Landed { offset, logical: logical_offset, first_record, records }))
+        Ok(Took::Landed(Landed {
+            offset,
+            logical: logical_offset,
+            first_record,
+            records,
+            scn: Some(scn),
+        }))
     }
 
     fn write_append(
@@ -2109,9 +2156,8 @@ impl Extents {
             .record_offset
             .ok_or_else(|| Error::new("write-append must carry an extent record offset"))?;
         Self::check_progress(appending)?;
-        if let Some(existing) = self.appends.iter().find(|a| {
-            a.extent == place && a.logical == logical_offset && a.first_record == first_record
-        }) {
+        if let Some(&index) = self.append_by_key.get(&(place, logical_offset, first_record)) {
+            let existing = &self.extents[place].appends[index];
             if existing.scn != Some(scn) {
                 return Err(Error::new("replicated append retry has a different SCN"));
             }
@@ -2128,7 +2174,7 @@ impl Extents {
         }
         // Overlapping identities must not be encrypted again with different data.
         let end = (first_record.plus(appending.holds.records)?, logical_offset.plus(logical_size)?);
-        for existing in self.appends.iter().filter(|a| a.extent == place) {
+        for existing in &self.extents[place].appends {
             let old_end = (
                 existing.first_record.plus(existing.holds.records)?,
                 existing.logical.plus(existing.holds.logical)?,
@@ -2184,7 +2230,6 @@ impl Extents {
         }
 
         let append = Append {
-            extent: place,
             offset,
             logical: logical_offset,
             first_record,
@@ -2195,7 +2240,7 @@ impl Extents {
             quorum: false,
             blocks: encrypted,
         };
-        self.appends.push(append);
+        self.push_append(place, append);
         self.touch_extent(place, scn.time_sec())?;
         let key = (appending.sn, appending.extent, appending.created);
         let end = Mark {
@@ -2203,7 +2248,8 @@ impl Extents {
             records: first_record.plus(appending.holds.records)?,
         };
         if self.marks.get(&key).is_some_and(|marks| end <= marks.durable) {
-            self.appends.last_mut().expect("stored append").quorum = true;
+            let index = self.append_by_key[&(place, logical_offset, first_record)];
+            self.extents[place].appends[index].quorum = true;
         }
 
         Ok(Written::Stored)
@@ -2229,7 +2275,7 @@ impl Extents {
         let mut length = ECoff::ZERO;
         let mut discarded = 0usize;
         let mut last: Option<(ELoff, bool)> = None;
-        for append in self.appends.iter().filter(|append| append.extent == place) {
+        for append in &self.extents[place].appends {
             let past = append.logical.plus(append.holds.logical)?;
             if past == above {
                 boundary = true;
@@ -2263,7 +2309,9 @@ impl Extents {
             )));
         }
 
-        self.remove_appends(|append| append.extent == place && append.logical >= above);
+        self.remove_appends(|append_place, append| {
+            append_place == place && append.logical >= above
+        });
         {
             let extent = &mut self.extents[place];
             extent.sealed = true;
@@ -2286,8 +2334,7 @@ impl Extents {
         from: ERoff,
         budget: Budget,
     ) -> Result<Option<Ranged>> {
-        let mut blocks: Vec<&Append> =
-            self.appends.iter().filter(|append| append.extent == place).collect();
+        let mut blocks: Vec<&Append> = self.extents[place].appends.iter().collect();
         blocks.sort_by_key(|append| (append.first_record, append.logical));
 
         let extent = &self.extents[place];
@@ -2346,7 +2393,7 @@ impl Extents {
         mut skip: u64,
         amount: u64,
     ) -> Result<Vec<Arg>> {
-        let mut appends: Vec<_> = self.appends.iter().filter(|a| a.extent == place).collect();
+        let mut appends: Vec<_> = self.extents[place].appends.iter().collect();
         appends.sort_by_key(|a| a.offset);
         let mut seek = common::range::ByteSeek { skipped: 0, next: from };
         let mut pieces = Vec::new();
@@ -2416,8 +2463,7 @@ impl Extents {
         id: ExtentId,
     ) -> Vec<u8> {
         let Some(&place) = self.at.get(&(sn, id)) else { return Vec::new() };
-        let mut found: Vec<&Append> =
-            self.appends.iter().filter(|append| append.extent == place).collect();
+        let mut found: Vec<&Append> = self.extents[place].appends.iter().collect();
         found.sort_by_key(|append| (append.first_record, append.logical));
         let extent = &self.extents[place];
         found
@@ -2549,7 +2595,7 @@ impl Disk {
                     op => return Err(Error::new(format!("unsupported EN journal operation {op}"))),
                 }
             }
-            let appends = held.appends.len() as u64;
+            let appends = held.append_count() as u64;
             self.appends.store(appends, Ordering::Relaxed);
             self.sealed.store(
                 held.extents.iter().filter(|extent| extent.sealed).count() as u64,
@@ -3037,19 +3083,8 @@ impl Disk {
                 scn,
             ) {
                 Ok(took) => {
-                    let append_scn = if let Took::Landed(landed) = &took {
-                        let place = held.at[&(appending.sn, appending.extent)];
-                        held.appends
-                            .iter()
-                            .find(|append| {
-                                append.extent == place
-                                    && append.logical == landed.logical
-                                    && append.first_record == landed.first_record
-                            })
-                            .and_then(|append| append.scn)
-                    } else {
-                        None
-                    };
+                    let append_scn =
+                        if let Took::Landed(landed) = &took { landed.scn } else { None };
                     let event = match (&took, storage.is_some()) {
                         (Took::Landed(landed), true) => {
                             match held.journal_append(
@@ -3423,18 +3458,18 @@ impl Disk {
                             Some(place) => *place,
                             None => return reply.send(bad("written extent disappeared")),
                         };
-                        let Some(append) = held.appends.iter().rev().find(|append| {
-                            append.extent == place
-                                && append.logical == logical
-                                && append.first_record == first_record
-                        }) else {
+                        let Some(&append_index) =
+                            held.append_by_key.get(&(place, logical, first_record))
+                        else {
                             return reply.send(bad("written append disappeared"));
                         };
+                        let append = &held.extents[place].appends[append_index];
                         let landed = Landed {
                             offset: append.offset,
                             logical: append.logical,
                             first_record: append.first_record,
                             records: append.holds.records,
+                            scn: append.scn,
                         };
                         match held.journal_append(
                             &self.daily_cache,
@@ -5087,13 +5122,19 @@ mod tests {
         assert_eq!(held.extents[0].records, ERoff::new(2));
         assert_eq!(held.extents[0].logical_end, ELoff::ZERO);
         assert_eq!(replicated.extents[0].records, ERoff::new(2));
-        assert_eq!(replicated.appends.len(), 2);
-        assert_ne!(held.appends[0].blocks[0].sealed, held.appends[1].blocks[0].sealed);
-        assert_eq!(held.appends[0].blocks[0].sealed, replicated.appends[1].blocks[0].sealed);
+        assert_eq!(replicated.extents[0].appends.len(), 2);
+        assert_ne!(
+            held.extents[0].appends[0].blocks[0].sealed,
+            held.extents[0].appends[1].blocks[0].sealed
+        );
+        assert_eq!(
+            held.extents[0].appends[0].blocks[0].sealed,
+            replicated.extents[0].appends[1].blocks[0].sealed
+        );
         // Changing the record offset alone breaks decryption.
-        replicated.appends[1].blocks[0].first_record = ERoff::new(1);
+        replicated.extents[0].appends[1].blocks[0].first_record = ERoff::new(1);
         assert!(
-            replicated.appends[1].blocks[0]
+            replicated.extents[0].appends[1].blocks[0]
                 .decrypt(
                     &replica._daily_cache,
                     &other.extent_cache,
@@ -5154,10 +5195,10 @@ mod tests {
         }
         {
             let mut held = disk.held.lock().unwrap();
-            for append in &mut held.appends[..3] {
+            for append in &mut held.extents[0].appends[..3] {
                 append.blocks[0].sealed.clear(); // touching these ciphertexts must fail
             }
-            held.appends[4].blocks[0].sealed.clear(); // past the requested budget too
+            held.extents[0].appends[4].blocks[0].sealed.clear(); // past the requested budget too
         }
         let read = |from, offset, amount| {
             disk.read(
@@ -5215,8 +5256,8 @@ mod tests {
         ];
         assert!(matches!(disk.take(&testing::process(), &batch, ROOM), Ok(Took::Landed(_))));
         let held = disk.held.lock().unwrap();
-        assert_eq!(held.appends.len(), 1);
-        assert_eq!(held.appends[0].blocks.len(), 2);
+        assert_eq!(held.extents[0].appends.len(), 1);
+        assert_eq!(held.extents[0].appends[0].blocks.len(), 2);
     }
 
     #[test]

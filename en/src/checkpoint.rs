@@ -84,7 +84,6 @@ pub(super) fn decode(
             });
         }
         let append = Append {
-            extent: place,
             offset,
             logical,
             first_record,
@@ -98,9 +97,10 @@ pub(super) fn decode(
         if let (Some(scn), Some(stage_ref)) = (append.scn, append.stage) {
             extents.index_staged_append(place, stage_ref, scn, logical, first_record)?;
         }
-        extents.appends.push(append);
+        extents.extents[place].appends.push(append);
     }
     input.done()?;
+    extents.rebuild_append_indexes();
 
     for extent in &extents.extents {
         let key = (extent.sn_id, extent.id, extent.created);
@@ -152,58 +152,65 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
         put_stage_membership(&mut bytes, stage);
     }
 
-    put_count(&mut bytes, extents.appends.len(), "EN checkpoint appends")?;
-    for append in &extents.appends {
-        if !append.written || append.stage.is_none() || append.scn.is_none() {
-            return Err(Error::new("EN checkpoint contains an append without durable stage data"));
-        }
-        bytes.extend_from_slice(&Op::EnCkAppend.code().to_le_bytes());
-        put_u32(
-            &mut bytes,
-            u32::try_from(append.extent).map_err(|_| Error::new("EN extent index exceeds u32"))?,
-        );
-        put_u32(&mut bytes, append.offset.get());
-        put_u32(&mut bytes, append.logical.get());
-        put_u32(&mut bytes, append.first_record.get());
-        put_option_u64(&mut bytes, append.scn.map(Scn::number));
-        put_stage_ref(&mut bytes, append.stage);
-        put_holds(&mut bytes, append.holds);
-        bytes.push(u8::from(append.written));
-        bytes.push(u8::from(append.quorum));
-        put_count(&mut bytes, append.blocks.len(), "EN checkpoint append blocks")?;
-        for block in &append.blocks {
-            if block.stage.is_none()
-                || block.stage_ad.is_none()
-                || block.stage_timestamp.is_none()
-                || block.stage_part.is_none()
-            {
-                return Err(Error::new("EN checkpoint append block is missing its stage locator"));
+    let append_count: usize = extents.extents.iter().map(|extent| extent.appends.len()).sum();
+    put_count(&mut bytes, append_count, "EN checkpoint appends")?;
+    for (place, extent) in extents.extents.iter().enumerate() {
+        for append in &extent.appends {
+            if !append.written || append.stage.is_none() || append.scn.is_none() {
+                return Err(Error::new(
+                    "EN checkpoint contains an append without durable stage data",
+                ));
             }
-            put_u32(&mut bytes, block.logical.get());
-            put_u32(&mut bytes, block.first_record.get());
-            put_holds(&mut bytes, block.holds);
-            put_u64(&mut bytes, block.crc);
-            let (kind, width) = block.framing.wire();
-            bytes.push(kind);
-            put_u32(&mut bytes, width);
-            put_vec(&mut bytes, &block.sealed)?;
-            put_stage_ref(&mut bytes, block.stage);
-            bytes.extend_from_slice(&block.stage_tag);
-            match &block.stage_ad {
-                Some(ad) => {
-                    bytes.push(1);
-                    put_vec(&mut bytes, ad)?;
+            bytes.extend_from_slice(&Op::EnCkAppend.code().to_le_bytes());
+            put_u32(
+                &mut bytes,
+                u32::try_from(place).map_err(|_| Error::new("EN extent index exceeds u32"))?,
+            );
+            put_u32(&mut bytes, append.offset.get());
+            put_u32(&mut bytes, append.logical.get());
+            put_u32(&mut bytes, append.first_record.get());
+            put_option_u64(&mut bytes, append.scn.map(Scn::number));
+            put_stage_ref(&mut bytes, append.stage);
+            put_holds(&mut bytes, append.holds);
+            bytes.push(u8::from(append.written));
+            bytes.push(u8::from(append.quorum));
+            put_count(&mut bytes, append.blocks.len(), "EN checkpoint append blocks")?;
+            for block in &append.blocks {
+                if block.stage.is_none()
+                    || block.stage_ad.is_none()
+                    || block.stage_timestamp.is_none()
+                    || block.stage_part.is_none()
+                {
+                    return Err(Error::new(
+                        "EN checkpoint append block is missing its stage locator",
+                    ));
                 }
-                None => bytes.push(0),
-            }
-            put_option_u64(&mut bytes, block.stage_timestamp.map(TimeSec::number));
-            match block.stage_part {
-                Some((at, len)) => {
-                    bytes.push(1);
-                    put_u32(&mut bytes, at);
-                    put_u32(&mut bytes, len);
+                put_u32(&mut bytes, block.logical.get());
+                put_u32(&mut bytes, block.first_record.get());
+                put_holds(&mut bytes, block.holds);
+                put_u64(&mut bytes, block.crc);
+                let (kind, width) = block.framing.wire();
+                bytes.push(kind);
+                put_u32(&mut bytes, width);
+                put_vec(&mut bytes, &block.sealed)?;
+                put_stage_ref(&mut bytes, block.stage);
+                bytes.extend_from_slice(&block.stage_tag);
+                match &block.stage_ad {
+                    Some(ad) => {
+                        bytes.push(1);
+                        put_vec(&mut bytes, ad)?;
+                    }
+                    None => bytes.push(0),
                 }
-                None => bytes.push(0),
+                put_option_u64(&mut bytes, block.stage_timestamp.map(TimeSec::number));
+                match block.stage_part {
+                    Some((at, len)) => {
+                        bytes.push(1);
+                        put_u32(&mut bytes, at);
+                        put_u32(&mut bytes, len);
+                    }
+                    None => bytes.push(0),
+                }
             }
         }
     }
