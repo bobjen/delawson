@@ -2,9 +2,10 @@
 
 Use the existing `laws bench-create` and `laws bench-info` commands. The standard
 workload is **20 million objects**, created once in batches of **1,000**, with
-**16 clients × 16 requests in flight**. Measure ObjectInfo (batch 1) and
-BatchObjectInfo (batch 1,000), each for three 5-second trials. `bench-create`
-must use `--trials 1`: its default of three creates 60 million objects.
+**16 clients × 16 requests in flight** for BatchCreate and BatchObjectInfo.
+Measure ObjectInfo (batch 1) with **16 clients × 128 requests in flight**.
+Measure both lookup workloads for three 5-second trials. `bench-create` must
+use `--trials 1`: its default of three creates 60 million objects.
 
 ## Keep the cluster alive until measurements finish
 
@@ -73,7 +74,7 @@ while true; do
 done
 client=(./target/release/laws --config "$output/run/cluster-effective.toml" --to FE0)
 "${client[@]}" bench-create --objects 20000000 --batch 1000 --clients 16 --depth 16 --trials 1
-"${client[@]}" bench-info --objects 20000000 --batch 1 --clients 16 --depth 16 --seconds 5 --trials 3 --trial 1
+"${client[@]}" bench-info --objects 20000000 --batch 1 --clients 16 --depth 128 --seconds 5 --trials 3 --trial 1
 "${client[@]}" bench-info --objects 20000000 --batch 1000 --clients 16 --depth 16 --seconds 5 --trials 3 --trial 1
 ''')
 with (output / "output.log").open("w") as log:
@@ -1797,3 +1798,25 @@ bytes); 12 SN snapshots (148,407,339 bytes) and 12 SN journal files
 files remaining after the run, not total bytes written if files were rotated or
 replaced. The detached runner exited 0 after cluster cleanup. Logs and run data:
 `/var/tmp/delawson-object-bench-lanukejp/`.
+
+
+## ObjectInfo concurrency sweep, 2026-12-10
+
+Release commit `a46b20c`, detached run under `/tmp` (tmpfs). The workload used
+20M objects, BatchCreate at 16 clients × depth 16, ObjectInfo at 16 × depth
+128, and BatchObjectInfo at 16 × depth 16. Detail flags were 23; both lookup
+workloads had three 5-second trials. No extents or instances were created.
+
+| Workload | Result |
+| --- | ---: |
+| BatchCreate, batch 1,000 | 20M in 24.88 s; 803,739 objects/s |
+| ObjectInfo, batch 1 | 131,136 names/s |
+| BatchObjectInfo, batch 1,000 | 380,433 names/s |
+
+ObjectInfo trials were 127,252, 132,846, and 133,311 names/s (range
+127,252–133,311; 4.6% spread). BatchObjectInfo trials were 371,191, 390,588,
+and 379,520 names/s (range 371,191–390,588; 5.1% spread). All 20M objects
+were created, and every lookup was answered and found. Sample responses were
+231 bytes for ObjectInfo and 216,053 bytes for BatchObjectInfo, including the
+four-byte frame. The detached runner exited 0 after cleanup. Logs and run data:
+`/tmp/delawson-objectinfo-depth128-final-3_5heiud/`.
