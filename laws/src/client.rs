@@ -41,17 +41,17 @@ impl Conn {
     pub fn send(&mut self, request: &Req) -> Result<u32> {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
-        put_request(&mut self.link.plain, &request.clone().id(id))?;
+        put_request(&mut self.link.plain, &request.clone().id(id)).context("buffering request")?;
         Ok(id)
     }
 
     pub fn flush(&mut self) -> Result<()> {
         let Link { wire, plain, .. } = &mut self.link;
-        wire.send(plain)
+        wire.send(plain).context("flushing buffered request batch")
     }
 
     pub fn recv(&mut self) -> Result<Resp> {
-        self.link.reader.response()
+        self.link.reader.response().context("receiving response")
     }
 
     pub fn call(&mut self, request: &Req) -> Result<Resp> {

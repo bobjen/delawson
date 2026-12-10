@@ -29,7 +29,7 @@ pub struct Options {
     pub allow_stale_reads: bool,
 }
 const CLIENT_BATCH: usize = 128;
-const CLIENT_INTERVAL: Duration = Duration::ZERO;
+const CLIENT_INTERVAL: Duration = Duration::from_millis(1);
 const CLIENT_BYTES: usize = 64 * 1024;
 // Fixed framing for an encoded Raft Entry containing a Client action list.
 const CLIENT_ENTRY_BYTES: usize = 39;

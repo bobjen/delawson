@@ -1202,6 +1202,10 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                             payload.flag(keyed);
                             payload.number_u8(kind);
                             payload.number_u32(width);
+                            if batch == 1 {
+                                payload.text("");
+                                payload.flag(false);
+                            }
                         }
                         let request =
                             Req::new(if batch == 1 { Op::CreateObject } else { Op::BatchCreate })

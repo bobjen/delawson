@@ -1945,7 +1945,13 @@ impl Wire {
             let end = segment_end(plain, at)?;
             self.sealed.clear();
             self.seal.seal_segmented(&mut plain.bytes, at..end, &mut self.sealed.bytes)?;
-            self.sealed.write_to(&mut self.stream)?;
+            if let Err(error) = self.sealed.write_to(&mut self.stream) {
+                return Err(Error::new(format!(
+                    "writing sealed segment ({} plaintext bytes, {} sealed bytes): {error}",
+                    end - at,
+                    self.sealed.len()
+                )));
+            }
             self.sealed.clear();
             at = end;
         }
@@ -2005,13 +2011,15 @@ impl Reader {
 
     fn fill(&mut self) -> Result<()> {
         let mut header = [0u8; seal::HEADER];
-        self.stream.read_exact(&mut header)?;
+        self.stream.read_exact(&mut header).context("reading sealed segment header")?;
         self.arrived = Instant::now();
         let length = u32::from_le_bytes(header[..4].try_into().expect("length")) as usize;
         if length > MAX_SEGMENT_BYTES + seal::OVERHEAD {
             return Err(Error::new(format!("peer announced a {length}-byte segment")));
         }
-        self.sealed.receive(&mut self.stream, length)?;
+        self.sealed
+            .receive(&mut self.stream, length)
+            .context(format!("reading sealed segment body ({length} bytes)"))?;
         self.open.clear();
         self.at = 0;
         let first = self.sealed.bytes.chunk(0).unwrap_or(&[]);
