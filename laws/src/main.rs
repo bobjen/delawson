@@ -362,6 +362,9 @@ enum Cmd {
         /// Objects per request. One is a create apiece; more is a batch.
         #[arg(long, default_value_t = 1000)]
         batch: usize,
+        /// Create each object with one nonempty append that seals it.
+        #[arg(long)]
+        append_and_seal: bool,
         #[arg(long, default_value_t = 16)]
         clients: usize,
         /// Requests in flight per client.
@@ -875,11 +878,21 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::BenchCreate { objects, batch, clients, depth, prefix, flavor, trials } => {
+        Cmd::BenchCreate {
+            objects,
+            batch,
+            append_and_seal,
+            clients,
+            depth,
+            prefix,
+            flavor,
+            trials,
+        } => {
             let target = resolve(&cluster, &cli, ServiceKind::Fe)?;
             let plan = Objects {
                 objects: *objects,
                 batch: *batch,
+                append_and_seal: *append_and_seal,
                 clients: *clients,
                 depth: *depth,
                 prefix: prefix.clone(),
@@ -906,6 +919,7 @@ fn run(cli: Cli) -> Result<()> {
             let plan = Objects {
                 objects: *objects,
                 batch: *batch,
+                append_and_seal: false,
                 clients: *clients,
                 depth: *depth,
                 prefix: prefix.clone(),
@@ -1131,6 +1145,7 @@ fn once(target: &Target, plan: &Bench, messaging: &Messaging) -> Result<f64> {
 struct Objects {
     objects: u64,
     batch: usize,
+    append_and_seal: bool,
     clients: usize,
     depth: usize,
     prefix: String,
@@ -1167,9 +1182,18 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
     if plan.batch == 0 || plan.clients == 0 || plan.depth == 0 {
         return Err(Error::new("--batch, --clients and --depth must all be positive"));
     }
+    if plan.append_and_seal && plan.batch != 1 {
+        return Err(Error::new("--append-and-seal requires --batch 1"));
+    }
     // Line-framed, which is what a benchmark of creating objects wants: a framing
     // is not what it is measuring, and every object needs one.
     let (kind, width) = Framing::Lf.wire();
+    let append_template = if plan.append_and_seal {
+        let block = frame(Framing::Lf, b"benchmark")?;
+        Some(append_parts(Framing::Lf, &block)?)
+    } else {
+        None
+    };
     let addr = target.address;
     let identity = target.identity.clone();
     let shared = Arc::new(messaging.clone());
@@ -1180,7 +1204,9 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
         .map(|client| {
             let identity = identity.clone();
             let (messaging, prefix) = (Arc::clone(&shared), plan.prefix.clone());
-            let (batch, depth, keyed, timeout) = (plan.batch, plan.depth, plan.keyed, plan.timeout);
+            let (batch, depth, keyed, timeout, append_and_seal) =
+                (plan.batch, plan.depth, plan.keyed, plan.timeout, plan.append_and_seal);
+            let append_template = append_template.clone();
             let mine: Vec<u64> = ((client as u64)..batches).step_by(plan.clients).collect();
             std::thread::spawn(move || -> Result<(u64, Tally)> {
                 let mut conn = Conn::open(addr, &identity, timeout, &messaging)?;
@@ -1192,24 +1218,42 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                     while sent.len() < depth && at < mine.len() {
                         let first = mine[at] * batch as u64;
                         at += 1;
-                        let mut payload = common::StructWriter::new();
-                        if batch != 1 {
-                            payload.number_u64(batch as u64);
-                        }
-                        for n in first..first + batch as u64 {
-                            let name = format!("{prefix}{n}");
+                        let request = if append_and_seal {
+                            let name = format!("{prefix}{first}");
+                            let parts = append_template.as_ref().expect("append template");
+                            let mut payload = common::StructWriter::new();
                             payload.text(&name);
-                            payload.flag(keyed);
+                            expecting(&None)?.write(&mut payload);
                             payload.number_u8(kind);
                             payload.number_u32(width);
-                            if batch == 1 {
-                                payload.text("");
-                                payload.flag(false);
+                            payload.number_u64(0);
+                            payload.number_u32(parts.len() as u32);
+                            for (holds, stored, _) in parts {
+                                holds.write(&mut payload);
+                                payload.number_u64(0);
+                                payload.bytes(stored);
                             }
-                        }
-                        let request =
+                            AppendFlags::SEAL.write(&mut payload);
+                            Req::new(Op::AppendRecord).structure(payload)
+                        } else {
+                            let mut payload = common::StructWriter::new();
+                            if batch != 1 {
+                                payload.number_u64(batch as u64);
+                            }
+                            for n in first..first + batch as u64 {
+                                let name = format!("{prefix}{n}");
+                                payload.text(&name);
+                                payload.flag(keyed);
+                                payload.number_u8(kind);
+                                payload.number_u32(width);
+                                if batch == 1 {
+                                    payload.text("");
+                                    payload.flag(false);
+                                }
+                            }
                             Req::new(if batch == 1 { Op::CreateObject } else { Op::BatchCreate })
-                                .structure(payload);
+                                .structure(payload)
+                        };
                         let id = conn.send(&request)?;
                         sent.insert(id, std::time::Instant::now());
                     }

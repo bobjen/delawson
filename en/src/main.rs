@@ -2507,6 +2507,8 @@ fn durable_request(
     Req::new(Op::WriteDurable).structure(payload)
 }
 
+type SealReply = Box<dyn FnOnce(Resp) + Send + 'static>;
+
 struct Disk {
     held: Mutex<Extents>,
     storage: RwLock<Option<Arc<journal::DiskFiles>>>,
@@ -2523,7 +2525,7 @@ struct Disk {
     /// Appends parked while a force-seal record is made durable.
     seal_waiting: Mutex<HashMap<(SnId, ExtentId), Vec<(AppendBlock, Reply)>>>,
     /// Duplicate force-seal requests join the current durability wait.
-    seal_replies: Mutex<HashMap<(SnId, ExtentId), Vec<Reply>>>,
+    seal_replies: Mutex<HashMap<(SnId, ExtentId), Vec<SealReply>>>,
 }
 
 impl Disk {
@@ -2878,19 +2880,38 @@ impl Disk {
         created: TimeSec,
         reply: Reply,
     ) {
+        self.seal_wait_with(
+            process,
+            mine,
+            sn,
+            extent,
+            created,
+            Box::new(move |answer| reply.send(answer)),
+        );
+    }
+
+    fn seal_wait_with(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        mine: (EnId, DiskId),
+        sn: SnId,
+        extent: ExtentId,
+        created: TimeSec,
+        reply: SealReply,
+    ) {
         let storage = self.storage.read().expect("disk storage").clone();
         let sealed: Result<(Filled, bool, Option<JournalEvent>, bool)> = {
             let mut held = self.held.lock().expect("extents");
             let Some(&place) = held.at.get(&(sn, extent)) else {
-                reply.send(bad(format!("no extent {extent} of sn {sn}")));
+                reply(bad(format!("no extent {extent} of sn {sn}")));
                 return;
             };
             if held.extents[place].created != created {
-                reply.send(bad("force-seal extent has the wrong creation second"));
+                reply(bad("force-seal extent has the wrong creation second"));
                 return;
             }
             if !held.extents[place].deletion.readable(false) {
-                reply.send(bad("extent is deleted"));
+                reply(bad("extent is deleted"));
                 return;
             }
             let stage_id = held.extents[place].stage_id;
@@ -2924,7 +2945,7 @@ impl Disk {
             };
             if closing {
                 if let Err(error) = held.touch_extent(place, TimeSec::now()) {
-                    reply.send(bad(error));
+                    reply(bad(error));
                     return;
                 }
             }
@@ -2932,7 +2953,7 @@ impl Disk {
                 match held.journal_state(sn, extent, true) {
                     Ok(event) => Some(event),
                     Err(error) => {
-                        reply.send(bad(error));
+                        reply(bad(error));
                         return;
                     }
                 }
@@ -2947,7 +2968,7 @@ impl Disk {
         let (filled, closing, event, gated) = match sealed {
             Ok(value) => value,
             Err(error) => {
-                reply.send(bad(error));
+                reply(bad(error));
                 return;
             }
         };
@@ -2961,7 +2982,7 @@ impl Disk {
                 if gated {
                     disk.finish_seal_waiters(&process, mine, sn, extent, Ok(filled));
                 }
-                reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
+                reply(Resp::from_args(Status::Ok, filled.args()).id(0));
             }
             Err(error) => {
                 logw!("EN seal was not durable", "{}", error);
@@ -2969,7 +2990,7 @@ impl Disk {
                 if gated {
                     disk.finish_seal_waiters(&process, mine, sn, extent, Err(answer.clone()));
                 }
-                reply.send(answer);
+                reply(answer);
             }
         });
     }
@@ -3023,7 +3044,7 @@ impl Disk {
                     reply.send(Resp::from_args(Status::Sealed, filled.args()).id(0));
                 }
                 for reply in seals {
-                    reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
+                    reply(Resp::from_args(Status::Ok, filled.args()).id(0));
                 }
             }
             Err(answer) => {
@@ -3038,7 +3059,7 @@ impl Disk {
                     }
                 }
                 for reply in seals {
-                    reply.send(answer.clone());
+                    reply(answer.clone());
                 }
             }
         }
@@ -3399,8 +3420,56 @@ impl Disk {
                 notifier_disk.notify_durable(&notifier_process, peers, sn, extent, created, mark);
             }
         });
+        let pending_reply: PendingReply = if appending.seal_after {
+            let disk = Arc::clone(self);
+            let process = Arc::clone(process);
+            Box::new(move |appended| {
+                if appended.status != Status::Ok {
+                    return reply.send(appended);
+                }
+                let (receipt, sealed) = match EnReceipt::read_with_seal(appended.args()) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return reply.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                };
+                if sealed.is_some() {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "an append returned seal totals before the primary sealed it",
+                    ));
+                }
+                disk.seal_wait_with(
+                    &process,
+                    mine,
+                    sn,
+                    extent,
+                    created,
+                    Box::new(move |answer| {
+                        if answer.status != Status::Ok {
+                            return reply.send(answer);
+                        }
+                        let filled = match Filled::of_args(answer.args()) {
+                            Ok((filled, [])) => filled,
+                            _ => {
+                                return reply.send(Resp::error(
+                                    Status::Internal,
+                                    "the EN seal returned no extent totals",
+                                ));
+                            }
+                        };
+                        reply.send(
+                            Resp::from_args(Status::Ok, receipt.write_with_seal(Some(filled)))
+                                .id(0),
+                        );
+                    }),
+                );
+            })
+        } else {
+            Box::new(move |answer| reply.send(answer))
+        };
         let pending =
-            Arc::new(Pending::new(receipt, quorum_wants, reply, after_quorum, after_reply));
+            Arc::new(Pending::new(receipt, quorum_wants, pending_reply, after_quorum, after_reply));
         match landed.records == ERoff::ZERO {
             true => {
                 let mut waiting = self.waiting.lock().expect("waiting");
@@ -3837,6 +3906,7 @@ impl Disk {
 struct EN {
     config: ENConfig,
     disks: RwLock<Vec<Option<Arc<Disk>>>>,
+    fake_extent_fills: Option<Mutex<HashMap<(SnId, ExtentId, TimeSec), Filled>>>,
     extent_tree_pool: Arc<ExtentTreePool>,
     journal_extent_tree_pool: Arc<JournalExtentTreePool>,
     _daily_cache: Arc<DailyKeyCache>,
@@ -3882,6 +3952,8 @@ impl EN {
         EN {
             config,
             disks: RwLock::new(disks),
+            fake_extent_fills: std::env::var_os("DELAWSON_FAKE_EXTENT_FILLS")
+                .map(|_| Mutex::new(HashMap::new())),
             extent_tree_pool,
             journal_extent_tree_pool,
             _daily_cache: daily_cache,
@@ -4704,12 +4776,19 @@ impl EN {
         if en != EnId::new(process.entry.number()) {
             return reply.send(bad("force-seal request reached the wrong EN"));
         }
-        match self.disk(disk) {
-            Ok(storage_disk) => {
-                storage_disk.seal_wait(process, (en, disk), sn, extent, created, reply)
-            }
-            Err(error) => reply.send(bad(error)),
+        let storage_disk = match self.disk(disk) {
+            Ok(storage_disk) => storage_disk,
+            Err(error) => return reply.send(bad(error)),
+        };
+        if let Some(fake_extent_fills) = &self.fake_extent_fills {
+            let Some(filled) =
+                fake_extent_fills.lock().expect("fake extent fills").remove(&(sn, extent, created))
+            else {
+                return reply.send(bad(format!("no extent {extent} of sn {sn}")));
+            };
+            return reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
         }
+        storage_disk.seal_wait(process, (en, disk), sn, extent, created, reply);
     }
 
     #[cfg(test)]
@@ -4777,13 +4856,45 @@ impl EN {
                 format!("append aimed at EN{en} reached EN{mine}"),
             ));
         }
+        if let Some(fake_extent_fills) = &self.fake_extent_fills {
+            if let Err(error) = self.disk(disk_id) {
+                return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+            }
+            let filled = Filled {
+                records: appending.holds.records,
+                logical: appending.holds.logical,
+                compressed: appending.holds.compressed,
+            };
+            if !appending.seal_after {
+                fake_extent_fills
+                    .lock()
+                    .expect("fake extent fills")
+                    .insert((appending.sn, appending.extent, appending.created), filled);
+            }
+            let receipt = EnReceipt {
+                sn: appending.sn,
+                logical: ELoff::ZERO,
+                first_record: ERoff::ZERO,
+                records: appending.holds.records,
+                extent: appending.extent,
+                created: appending.created,
+                length: appending.holds.logical,
+            };
+            return reply.send(
+                Resp::from_args(
+                    Status::Ok,
+                    receipt.write_with_seal(appending.seal_after.then_some(filled)),
+                )
+                .id(0),
+            );
+        }
         match self.disk(disk_id) {
             Ok(disk) => {
-                if let Err(e) = disk.append(process, (en, disk_id), appending, reply) {
-                    logw!("append failed", "disk {disk_id},{e}");
+                if let Err(error) = disk.append(process, (en, disk_id), appending, reply) {
+                    logw!("append failed", "disk {disk_id},{error}");
                 }
             }
-            Err(e) => reply.send(Resp::error(Status::BadRequest, e.to_string())),
+            Err(error) => reply.send(Resp::error(Status::BadRequest, error.to_string())),
         }
     }
 
@@ -4965,7 +5076,8 @@ impl Quorum {
 
 type QuorumHook = Box<dyn FnOnce() -> Option<Mark> + Send + 'static>;
 type ReplyHook = Box<dyn FnOnce(Option<Mark>) + Send + 'static>;
-type PendingDone = (Reply, Option<Mark>, Option<ReplyHook>);
+type PendingReply = Box<dyn FnOnce(Resp) + Send + 'static>;
+type PendingDone = (PendingReply, Option<Mark>, Option<ReplyHook>);
 
 struct Pending {
     gates: Mutex<Gates>,
@@ -4976,7 +5088,7 @@ struct Pending {
 struct Gates {
     quorum: bool,
     whole: bool,
-    reply: Option<Reply>,
+    reply: Option<PendingReply>,
     mark: Option<Mark>,
     on_quorum: Option<QuorumHook>,
     after_reply: Option<ReplyHook>,
@@ -4986,7 +5098,7 @@ impl Pending {
     fn new(
         receipt: Vec<Arg>,
         quorum: usize,
-        reply: Reply,
+        reply: PendingReply,
         on_quorum: QuorumHook,
         after_reply: ReplyHook,
     ) -> Pending {
@@ -5035,7 +5147,7 @@ impl Pending {
 
     fn complete(&self, done: Option<PendingDone>) {
         if let Some((reply, mark, after_reply)) = done {
-            reply.send(Resp::from_args(Status::Ok, self.receipt.clone()).id(0));
+            reply(Resp::from_args(Status::Ok, self.receipt.clone()).id(0));
             if let Some(after_reply) = after_reply {
                 after_reply(mark);
             }
@@ -5043,15 +5155,18 @@ impl Pending {
     }
 
     fn lost(&self) {
-        let mut gates = self.gates.lock().expect("pending");
-        if let Some(reply) = gates.reply.take() {
-            reply.send(Resp::error(
+        let reply = {
+            let mut gates = self.gates.lock().expect("pending");
+            gates.on_quorum = None;
+            gates.after_reply = None;
+            gates.reply.take()
+        };
+        if let Some(reply) = reply {
+            reply(Resp::error(
                 Status::Internal,
                 format!("could not reach a quorum of {} instances", self.quorum),
             ));
         }
-        gates.on_quorum = None;
-        gates.after_reply = None;
     }
 }
 
@@ -5257,6 +5372,7 @@ mod tests {
             record_offset: None,
             bytes: bytes.to_vec(),
             pieces: Vec::new(),
+            seal_after: false,
         }
     }
 

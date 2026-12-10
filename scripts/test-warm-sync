@@ -151,7 +151,22 @@ def main():
         value = "written-after-cold-sync"
         syncs_before_append = sync_answers(en_log())
         commits_before_append = len(re.findall(r"Raft entry committed,", sn_log()))
-        run(laws + ["append", path, "--data", value, "--seal"], timeout=60)
+        append = laws + ["append", path, "--data", value, "--seal"]
+        stage_deadline = time.monotonic() + 30
+        while True:
+            try:
+                run(append, timeout=60)
+                break
+            except RuntimeError as error:
+                # The first stage is placed asynchronously after the SN receives
+                # its disk-usage report. Retry only this explicit pre-append
+                # response; all other errors still fail the test immediately.
+                if (
+                    "no ready staging area; stage creation is in progress" not in str(error)
+                    or time.monotonic() >= stage_deadline
+                ):
+                    raise
+                time.sleep(0.2)
         syncs_after_append = sync_answers(en_log())
         commits_after_append = len(re.findall(r"Raft entry committed,", sn_log()))
 

@@ -7,6 +7,8 @@ mod linear;
 pub use linear::{LinearEntry, LinearHash};
 mod bitmap;
 pub use bitmap::*;
+mod delayed;
+pub use delayed::*;
 #[cfg(test)]
 mod concurrency;
 mod locked;
@@ -18,7 +20,7 @@ const NONE: u32 = u32::MAX;
 pub struct Error(String);
 
 impl Error {
-    fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
@@ -33,20 +35,27 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Initialization hook for fresh slots. Byte arrays intentionally do nothing.
-/// The pool calls this once when it first assigns raw storage to a slot; it does
-/// not reset items when their blocks are returned or reused.
+/// Initialization hook for fresh slots. The pool calls this once when it first
+/// assigns raw storage to a slot unless `ZEROED_VALID` is true; it does not
+/// reset items when their blocks are returned or reused.
 ///
 /// # Safety
 /// `init` must be safe to call once on a fresh slot and must prepare any typed
 /// state that callers expect to read. It must not panic.
 pub unsafe trait PoolItem: Sized {
+    /// Whether an all-zero slot is already a valid initialized value and needs
+    /// no work from `init`. Bitmap pools use zero-filled anonymous mappings;
+    /// implementations opting in must uphold this for every field of `Self`.
+    const ZEROED_VALID: bool = false;
+
     /// # Safety
     /// `slot` is aligned writable storage for one fresh `Self` value.
     unsafe fn init(_slot: *mut Self) {}
 }
 
-unsafe impl<const N: usize> PoolItem for [u8; N] {}
+unsafe impl<const N: usize> PoolItem for [u8; N] {
+    const ZEROED_VALID: bool = true;
+}
 
 struct Mapping {
     raw: NonNull<u8>,

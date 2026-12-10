@@ -40,9 +40,8 @@ use parking_lot::{
 };
 use raft::codec::Wire;
 use raft::runtime::{Host, Settings as RaftSettings};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
-#[cfg(test)]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -554,8 +553,6 @@ type StreamPool = pool::LockedPool<
 /// only a vacant or reclaimed slot can be reserved for a create action.
 struct StreamTable {
     pool: StreamPool,
-    /// High-water index visible to StreamId lookups. The pool itself starts
-    /// with one free slot even while this table is empty.
     len: usize,
 }
 
@@ -1246,6 +1243,187 @@ struct BatchCountGather {
     failed: Option<Resp>,
 }
 
+#[repr(transparent)]
+struct IdLink(AtomicU32);
+
+// SAFETY: a fresh ID slot contains only an atomic retired-list link.
+unsafe impl pool::PoolItem for IdLink {
+    const ZEROED_VALID: bool = true;
+}
+
+impl pool::DelayedItem for IdLink {
+    fn retired_next(&self) -> &AtomicU32 {
+        &self.0
+    }
+}
+
+/// Identity allocation is separate from the object-name and stream tables.
+struct DelayedIds {
+    pool: pool::DelayedPool<IdLink, 4>,
+    pending: Mutex<HashSet<u32>>,
+    fresh_next: AtomicU32,
+    reuse_after_second: AtomicU64,
+}
+
+impl DelayedIds {
+    fn new(max: u32, issued: u32) -> pool::Result<Self> {
+        Ok(Self {
+            pool: pool::DelayedPool::new(max, issued)?,
+            pending: Mutex::new(HashSet::new()),
+            fresh_next: AtomicU32::new(issued),
+            reuse_after_second: AtomicU64::new(0),
+        })
+    }
+
+    fn allocate(&self, count: usize) -> pool::Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        ids.try_reserve(count).map_err(|e| pool::Error::new(e.to_string()))?;
+        let reuse_after = self.reuse_after_second.load(Ordering::SeqCst);
+        let fresh_only = if reuse_after == 0 {
+            false
+        } else if TimeSec::now().number() <= reuse_after {
+            true
+        } else {
+            let _ = self.reuse_after_second.compare_exchange(
+                reuse_after,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            false
+        };
+        if fresh_only {
+            match self.allocate_fresh(count) {
+                Ok(mut fresh) => ids.append(&mut fresh),
+                Err(error) => return Err(error),
+            }
+        } else {
+            for _ in 0..count {
+                match self.pool.allocate() {
+                    Ok(index) => ids.push(index),
+                    Err(error) => {
+                        for id in &ids {
+                            // SAFETY: this failed batch still owns each ID it allocated.
+                            unsafe { self.pool.retire_index(*id) };
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let mut pending = self.pending.lock().expect("pending DN IDs");
+        for id in &ids {
+            assert!(pending.insert(*id), "identifier was already pending");
+        }
+        Ok(ids)
+    }
+
+    /// While starting from persisted state, mint IDs above its high-water mark
+    /// for one full second. Missing bitmap slots may have been retired just
+    /// before a crash, and their retirement queues are intentionally volatile.
+    fn allocate_fresh(&self, count: usize) -> pool::Result<Vec<u32>> {
+        let count = u32::try_from(count)
+            .map_err(|_| pool::Error::new("too many DN identifiers in one reservation"))?;
+        let mut ids = Vec::new();
+        ids.try_reserve(count as usize).map_err(|error| pool::Error::new(error.to_string()))?;
+        let first = loop {
+            let first = self.fresh_next.load(Ordering::SeqCst);
+            let end = first
+                .checked_add(count)
+                .ok_or_else(|| pool::Error::new("DN identifier table is full"))?;
+            if self
+                .fresh_next
+                .compare_exchange_weak(first, end, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break first;
+            }
+        };
+        self.pool.prepare_restore(first + count)?;
+        for index in first..first + count {
+            if !self.pool.claim_index(index)? {
+                for id in &ids {
+                    // SAFETY: this failed reservation still owns each claimed ID.
+                    unsafe { self.pool.retire_index(*id) };
+                }
+                return Err(pool::Error::new("fresh DN identifier was already allocated"));
+            }
+            ids.push(index);
+        }
+        Ok(ids)
+    }
+
+    fn can_reserve(&self, id: u32) -> bool {
+        id != u32::MAX
+            && (self.pending.lock().expect("pending DN IDs").contains(&id)
+                || self.pool.can_claim_index(id).unwrap_or(false))
+    }
+
+    fn claim_for_apply(&self, id: u32) -> common::Result<()> {
+        if self.pending.lock().expect("pending DN IDs").remove(&id) {
+            return Ok(());
+        }
+        if self.pool.claim_index(id).map_err(|error| common::Error::new(error.to_string()))? {
+            self.fresh_next.fetch_max(id.saturating_add(1), Ordering::SeqCst);
+            return Ok(());
+        }
+        Err(common::Error::new(format!("DN object ID {id} is already allocated")))
+    }
+
+    fn cancel_pending(&self, id: u32) {
+        if self.pending.lock().expect("pending DN IDs").remove(&id) {
+            // SAFETY: this pending reservation still owns the bitmap slot.
+            unsafe { self.pool.retire_index(id) };
+        }
+    }
+
+    fn retire(&self, id: u32) {
+        // SAFETY: the owning record has been removed under the global X-lock.
+        unsafe { self.pool.retire_index(id) };
+    }
+
+    fn advance(&self, now_second: u64) {
+        self.pool.advance(now_second);
+    }
+
+    fn reclaim_ready(&self) {
+        self.pool.reclaim_ready().expect("reclaiming delayed DN object IDs");
+    }
+
+    fn issued_blocks(&self) -> u32 {
+        self.pool.issued_blocks()
+    }
+
+    fn restore(
+        &mut self,
+        max: u32,
+        issued: u32,
+        live_ids: impl IntoIterator<Item = u32>,
+    ) -> common::Result<()> {
+        self.pool = pool::DelayedPool::new(max, issued)
+            .map_err(|error| common::Error::new(error.to_string()))?;
+        self.pending.lock().expect("pending DN IDs").clear();
+        self.fresh_next.store(issued, Ordering::SeqCst);
+        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
+        for id in live_ids {
+            if id >= issued
+                || !self
+                    .pool
+                    .claim_index(id)
+                    .map_err(|error| common::Error::new(error.to_string()))?
+            {
+                return Err(common::Error::new("invalid or duplicate ID in DN checkpoint"));
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_recovery_window(&self) {
+        self.fresh_next.store(0, Ordering::SeqCst);
+        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 struct Respond(Arc<Mutex<Option<Box<dyn FnOnce(Resp) + Send + 'static>>>>);
 
@@ -1271,6 +1449,8 @@ impl From<Reply> for Respond {
 struct DNState {
     object_table: ObjectTable,
     stream_table: StreamTable,
+    object_ids: DelayedIds,
+    stream_ids: DelayedIds,
 }
 
 impl DNState {
@@ -1279,6 +1459,12 @@ impl DNState {
             object_table: ObjectTable::new()?,
             stream_table: StreamTable::new()
                 .map_err(|error| common::Error::new(format!("create DN stream pool: {error}")))?,
+            object_ids: DelayedIds::new(ObjectId::NONE.get(), 0).map_err(|error| {
+                common::Error::new(format!("create DN object ID pool: {error}"))
+            })?,
+            stream_ids: DelayedIds::new(StreamId::NONE.get(), 0).map_err(|error| {
+                common::Error::new(format!("create DN stream ID pool: {error}"))
+            })?,
         })
     }
 
@@ -1287,7 +1473,47 @@ impl DNState {
             object_table: ObjectTable::with_buckets(buckets)?,
             stream_table: StreamTable::new()
                 .map_err(|error| common::Error::new(format!("create DN stream pool: {error}")))?,
+            object_ids: DelayedIds::new(ObjectId::NONE.get(), 0).map_err(|error| {
+                common::Error::new(format!("create DN object ID pool: {error}"))
+            })?,
+            stream_ids: DelayedIds::new(StreamId::NONE.get(), 0).map_err(|error| {
+                common::Error::new(format!("create DN stream ID pool: {error}"))
+            })?,
         })
+    }
+
+    fn restore_id_pools(&mut self, next_object: u64, next_stream: u64) -> common::Result<()> {
+        let next_object = u32::try_from(next_object)
+            .map_err(|_| common::Error::new("DN object ID high-water mark is out of range"))?;
+        let next_stream = u32::try_from(next_stream)
+            .map_err(|_| common::Error::new("DN stream ID high-water mark is out of range"))?;
+        let mut live_objects = Vec::new();
+        self.object_table.for_each(|object| live_objects.push(object.id));
+        self.object_ids.restore(
+            ObjectId::NONE.get(),
+            next_object,
+            live_objects.into_iter().map(ObjectId::get),
+        )?;
+        let live_streams = self
+            .stream_table
+            .iter()
+            .enumerate()
+            .filter(|(index, stream)| {
+                stream.id.get() as usize == *index && !stream.deletion.retired()
+            })
+            .map(|(_, stream)| stream.id.get());
+        self.stream_ids.restore(StreamId::NONE.get(), next_stream, live_streams)?;
+        Ok(())
+    }
+
+    fn advance_id_pools(&self, now_second: u64) {
+        self.object_ids.advance(now_second);
+        self.stream_ids.advance(now_second);
+    }
+
+    fn reclaim_ready_ids(&self) {
+        self.object_ids.reclaim_ready();
+        self.stream_ids.reclaim_ready();
     }
 }
 
@@ -1295,12 +1521,19 @@ impl raft::execution::Application for DNState {
     fn reset(&mut self) {
         self.object_table.clear();
         self.stream_table.reset();
+        self.object_ids =
+            DelayedIds::new(ObjectId::NONE.get(), 0).expect("rebuilding DN object ID pool");
+        self.stream_ids =
+            DelayedIds::new(StreamId::NONE.get(), 0).expect("rebuilding DN stream ID pool");
+        self.object_ids.begin_recovery_window();
+        self.stream_ids.begin_recovery_window();
     }
 
     fn reclaim(&mut self) {
         // Raft calls this immediately before releasing the global X-lock.
         self.object_table.reclaim();
         self.stream_table.reclaim();
+        self.advance_id_pools(TimeSec::now().number());
     }
 }
 
@@ -1323,8 +1556,6 @@ struct DN {
     /// Streams handed to objects after their first, which is what a stream sealing
     /// costs.
     streams: AtomicU64,
-    next_object: AtomicU64,
-    next_stream: AtomicU64,
     /// The current DN serves one range (`mine`). StreamId indexes this range's table.
     // Sparse, range-scoped metadata. Lock owner before extras, never the reverse.
     object_extras: Mutex<Extras<(ObjectId, TimeSec)>>,
@@ -1517,18 +1748,26 @@ impl DN {
         let worker = thread::Builder::new()
             .name("dn-gc".into())
             .spawn(move || {
+                let mut checked_second = 0;
                 loop {
                     let Some(dn) = dn.upgrade() else { break };
                     if dn.gc_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let guard = dn.global_lock.read();
-                    thread::sleep(Duration::from_millis(10));
-                    drop(guard);
+                    {
+                        let state = dn.common.global_lock.read();
+                        state.reclaim_ready_ids();
+                    }
+                    let now_second = TimeSec::now().number();
+                    if now_second > checked_second {
+                        let state = dn.common.global_lock.write();
+                        state.advance_id_pools(now_second);
+                        checked_second = now_second;
+                    }
                     if dn.gc_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(20));
                 }
             })
             .map_err(|error| common::Error::new(format!("starting DN GC thread: {error}")))?;
@@ -1565,7 +1804,7 @@ impl DN {
         let maximum = process.cluster.max_soft_delete_retention_secs;
         let (ids, deletion) = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table } = &mut *state;
+            let DNState { object_table, stream_table, .. } = &mut *state;
             let Some(object) = object_table.get_mut(path.as_str()) else {
                 return if self.retired_objects.lock().unwrap().contains(path) {
                     Ok(())
@@ -1670,6 +1909,7 @@ impl DN {
                 };
                 assert!(reclaimed);
                 state.stream_table.retire(id);
+                state.stream_ids.retire(id.get());
             }
         }
         if deletion.hard {
@@ -1681,7 +1921,8 @@ impl DN {
                 &mut object.deletion,
                 TimeSec::now()
             ));
-            state.object_table.remove(path.as_str());
+            let removed = state.object_table.remove(path.as_str()).expect("reclaimed object");
+            state.object_ids.retire(removed.id.get());
             self.retired_objects.lock().unwrap().insert(path.clone());
             self.objects.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1874,7 +2115,7 @@ impl DN {
 
         let result = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table } = &mut *state;
+            let DNState { object_table, stream_table, .. } = &mut *state;
             let tail_exists = object_table.get(name.as_str()).is_some_and(|object| {
                 object.streams.last().is_some_and(|id| stream_table[id.get() as usize].id == *id)
             });
@@ -2172,16 +2413,27 @@ impl DN {
                 Ok(id) => id,
                 Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
             };
+            let object_id = match self.reserve_object_id() {
+                Ok(id) => id,
+                Err(e) => {
+                    self.cancel_stream_ids(&[stream]);
+                    return reply.send(Resp::error(Status::Internal, e.to_string()));
+                }
+            };
             let created = TimeSec::now();
             let event = {
                 let mut state = self.state_write();
                 if state.object_table.contains_key(destination.as_str()) {
+                    state.object_ids.cancel_pending(object_id.get());
+                    state.stream_ids.cancel_pending(stream.get());
                     return reply.send(Resp::error(
                         Status::BadRequest,
                         format!("{destination} exists already"),
                     ));
                 }
                 if let Err(error) = state.object_table.try_reserve(1) {
+                    state.object_ids.cancel_pending(object_id.get());
+                    state.stream_ids.cancel_pending(stream.get());
                     return reply.send(Resp::error(
                         Status::Internal,
                         format!("reserve DN object slot: {error}"),
@@ -2192,7 +2444,7 @@ impl DN {
                     name: Box::default(),
                     deletion: Flags::default(),
                     purge_only: false,
-                    id: ObjectId::new(self.next_object.fetch_add(1, Ordering::Relaxed) as u32),
+                    id: object_id,
                     framing: framing.expect("at least two sources"),
                     streams: Vec::new(),
                     localflags: AtomicU8::new(0),
@@ -2204,6 +2456,10 @@ impl DN {
                     &object.localflags,
                     APPEND_IN_PROGRESS,
                 );
+                state
+                    .object_ids
+                    .claim_for_apply(object_id.get())
+                    .expect("reserved concat object ID");
                 state
                     .object_table
                     .insert_value(&destination, object)
@@ -2229,10 +2485,12 @@ impl DN {
             let dn = Arc::clone(self);
             let destination_name = destination.clone();
             let named = sn.clone();
+            let failed_stream = stream;
             if let Err(e) = process.ask(&sn, &ask, move |answer| {
                 if answer.status != Status::Ok {
                     return dn.fail_concat(
                         &destination_name,
+                        stream,
                         Resp::error(
                             answer.status,
                             format!("{named} would not concatenate streams"),
@@ -2248,7 +2506,11 @@ impl DN {
                     compressed,
                 );
             }) {
-                self.fail_concat(&destination, Resp::error(Status::Internal, e.to_string()));
+                self.fail_concat(
+                    &destination,
+                    failed_stream,
+                    Resp::error(Status::Internal, e.to_string()),
+                );
             }
             return;
         }
@@ -2263,22 +2525,35 @@ impl DN {
             Ok(id) => id,
             Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
         };
+        let object_id = match self.reserve_object_id() {
+            Ok(id) => id,
+            Err(e) => {
+                self.cancel_stream_ids(&[stream]);
+                return reply.send(Resp::error(Status::Internal, e.to_string()));
+            }
+        };
         let created = TimeSec::now();
         let event = {
             let mut state = self.state_write();
             if state.object_table.contains_key(destination.as_str()) {
+                state.object_ids.cancel_pending(object_id.get());
+                state.stream_ids.cancel_pending(stream.get());
                 return reply.send(Resp::error(
                     Status::BadRequest,
                     format!("{destination} exists already"),
                 ));
             }
             if let Err(error) = state.object_table.try_reserve(1) {
+                state.object_ids.cancel_pending(object_id.get());
+                state.stream_ids.cancel_pending(stream.get());
                 return reply.send(Resp::error(
                     Status::Internal,
                     format!("reserve DN object slot: {error}"),
                 ));
             }
             if let Err(error) = self.retain_streams_in(&mut state, &copied) {
+                state.object_ids.cancel_pending(object_id.get());
+                state.stream_ids.cancel_pending(stream.get());
                 return reply.send(Resp::error(Status::BadRequest, error.to_string()));
             }
             let object = Object {
@@ -2286,7 +2561,7 @@ impl DN {
                 name: Box::default(),
                 deletion: Flags::default(),
                 purge_only: false,
-                id: ObjectId::new(self.next_object.fetch_add(1, Ordering::Relaxed) as u32),
+                id: object_id,
                 framing: framing.expect("at least two sources"),
                 streams: copied,
                 localflags: AtomicU8::new(0),
@@ -2298,6 +2573,7 @@ impl DN {
                 &object.localflags,
                 APPEND_IN_PROGRESS,
             );
+            state.object_ids.claim_for_apply(object_id.get()).expect("reserved concat object ID");
             state
                 .object_table
                 .insert_value(&destination, object)
@@ -2311,16 +2587,22 @@ impl DN {
         let dn = Arc::clone(self);
         let named = sn.clone();
         let destination_name = destination.clone();
+        let failed_stream = stream;
         if let Err(e) = process.ask(&sn, &ask, move |answer| {
             if answer.status != Status::Ok {
                 return dn.fail_concat(
                     &destination_name,
+                    stream,
                     Resp::error(answer.status, format!("{named} would not make concat stream")),
                 );
             }
             dn.finish_concat(&destination_name, stream, sn_number);
         }) {
-            self.fail_concat(&destination, Resp::error(Status::Internal, e.to_string()));
+            self.fail_concat(
+                &destination,
+                failed_stream,
+                Resp::error(Status::Internal, e.to_string()),
+            );
         }
     }
 
@@ -2374,10 +2656,13 @@ impl DN {
     fn finish_concat(&self, name: &str, stream: StreamId, sn: SnId) {
         let (event, answer) = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table } = &mut *state;
+            let DNState { object_table, stream_table, stream_ids, .. } = &mut *state;
             let Some(created) = object_table.get(name).map(|object| object.created) else {
+                stream_ids.cancel_pending(stream.get());
                 return;
             };
+            stream_ids.claim_for_apply(stream.get()).expect("reserved concat stream ID");
+            stream_table.reclaim();
             stream_table
                 .install(Stream::new(stream, sn, created))
                 .expect("prechecked DN stream slot");
@@ -2409,10 +2694,13 @@ impl DN {
     ) {
         let (event, answer) = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table } = &mut *state;
+            let DNState { object_table, stream_table, stream_ids, .. } = &mut *state;
             let Some(created) = object_table.get(name).map(|object| object.created) else {
+                stream_ids.cancel_pending(stream.get());
                 return;
             };
+            stream_ids.claim_for_apply(stream.get()).expect("reserved concat stream ID");
+            stream_table.reclaim();
             stream_table
                 .install(Stream {
                     id: stream,
@@ -2443,9 +2731,10 @@ impl DN {
 
     /// Remove a concat object that could not obtain its final stream and answer all
     /// readers that were parked behind its creation.
-    fn fail_concat(&self, name: &str, failure: Resp) {
+    fn fail_concat(&self, name: &str, stream: StreamId, failure: Resp) {
         let event = {
             let mut state = self.state_write();
+            state.stream_ids.cancel_pending(stream.get());
             match state.object_table.remove(name) {
                 Some(object) => {
                     let event = self.pending_events.finish(
@@ -2454,6 +2743,7 @@ impl DN {
                         APPEND_IN_PROGRESS,
                     );
                     self.release_streams_in(&mut state, &object.streams);
+                    state.object_ids.retire(object.id.get());
                     event
                 }
                 None => None,
@@ -2600,22 +2890,23 @@ impl DN {
         };
         let sn_number =
             SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
-        let first_object =
-            match claim_ids(&self.next_object, wanted.len(), ObjectId::NONE.number(), "object") {
-                Ok(first) => first,
-                Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
-            };
+        let objects = match self.reserve_object_ids(wanted.len()) {
+            Ok(ids) => ids,
+            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+        };
         let streams = match self.allocate_stream_ids(wanted.len()) {
             Ok(streams) => streams,
-            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+            Err(error) => {
+                self.cancel_object_ids(&objects);
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
         };
         let rows: Vec<_> = wanted
             .iter()
-            .zip(streams)
-            .enumerate()
-            .map(|(offset, (one, stream))| DnCreateRow {
+            .zip(objects.into_iter().zip(streams))
+            .map(|(one, (id, stream))| DnCreateRow {
                 name: one.name.clone(),
-                id: ObjectId::new((first_object + offset as u64) as u32),
+                id,
                 keyed: one.keyed,
                 framing: one.framing,
                 created,
@@ -2623,9 +2914,14 @@ impl DN {
                 sn: sn_number,
             })
             .collect();
+        let first_object = rows[0].id;
+        let reserved_rows = rows.clone();
         let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags }) {
             Ok(action) => action,
-            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+            Err(error) => {
+                self.cancel_pending_ids(&reserved_rows);
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
         };
         let dn = Arc::clone(self);
         let process = Arc::clone(process);
@@ -2636,6 +2932,7 @@ impl DN {
                 dn.when_applied(index, move |applied| {
                     workers.run(move || match applied {
                         Err(error) => {
+                            applied_dn.cancel_pending_ids(&reserved_rows);
                             logw!("DN create action did not finish", "error {error}");
                             reply.send(Resp::error(Status::Internal, error.to_string()));
                         }
@@ -2644,8 +2941,9 @@ impl DN {
                                 .create_rejects
                                 .lock()
                                 .expect("create rejects")
-                                .take(ObjectId::new(first_object as u32))
+                                .take(first_object)
                             {
+                                applied_dn.cancel_pending_ids(&reserved_rows);
                                 return reply.send(answer);
                             }
                             let (by_sn, made) = match applied_dn.create_targets(&wanted, &rows) {
@@ -2668,6 +2966,7 @@ impl DN {
                 });
             }
             Err(error) => {
+                dn.cancel_pending_ids(&reserved_rows);
                 workers.run(move || reply.send(Resp::error(Status::Internal, error.to_string())))
             }
         });
@@ -2835,22 +3134,23 @@ impl DN {
         };
         let sn_number =
             SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
-        let first_object =
-            match claim_ids(&self.next_object, wanted.len(), ObjectId::NONE.number(), "object") {
-                Ok(first) => first,
-                Err(error) => return Resp::error(Status::Internal, error.to_string()),
-            };
+        let objects = match self.reserve_object_ids(wanted.len()) {
+            Ok(ids) => ids,
+            Err(error) => return Resp::error(Status::Internal, error.to_string()),
+        };
         let streams = match self.allocate_stream_ids(wanted.len()) {
             Ok(streams) => streams,
-            Err(error) => return Resp::error(Status::Internal, error.to_string()),
+            Err(error) => {
+                self.cancel_object_ids(&objects);
+                return Resp::error(Status::Internal, error.to_string());
+            }
         };
         let rows: Vec<_> = wanted
             .iter()
-            .zip(streams)
-            .enumerate()
-            .map(|(offset, (one, stream))| DnCreateRow {
+            .zip(objects.into_iter().zip(streams))
+            .map(|(one, (id, stream))| DnCreateRow {
                 name: one.name.clone(),
-                id: ObjectId::new((first_object + offset as u64) as u32),
+                id,
                 keyed: one.keyed,
                 framing: one.framing,
                 created,
@@ -2858,28 +3158,36 @@ impl DN {
                 sn: sn_number,
             })
             .collect();
+        let first_object = rows[0].id;
         let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags }) {
             Ok(action) => action,
-            Err(error) => return Resp::error(Status::Internal, error.to_string()),
+            Err(error) => {
+                self.cancel_pending_ids(&rows);
+                return Resp::error(Status::Internal, error.to_string());
+            }
         };
         let ticket = match self.queue_client(action) {
             Ok(ticket) => ticket,
-            Err(error) => return Resp::error(Status::Internal, error.to_string()),
+            Err(error) => {
+                self.cancel_pending_ids(&rows);
+                return Resp::error(Status::Internal, error.to_string());
+            }
         };
         let index = match ticket.wait() {
             Ok(index) => index,
-            Err(error) => return Resp::error(Status::Internal, error.to_string()),
+            Err(error) => {
+                self.cancel_pending_ids(&rows);
+                return Resp::error(Status::Internal, error.to_string());
+            }
         };
         if let Err(error) = self.wait_applied(index) {
+            self.cancel_pending_ids(&rows);
             logw!("DN create action did not finish", "error {error}");
             return Resp::error(Status::Internal, error.to_string());
         }
-        if let Some(answer) = self
-            .create_rejects
-            .lock()
-            .expect("create rejects")
-            .take(ObjectId::new(first_object as u32))
+        if let Some(answer) = self.create_rejects.lock().expect("create rejects").take(first_object)
         {
+            self.cancel_pending_ids(&rows);
             return answer;
         }
 
@@ -2989,7 +3297,7 @@ impl DN {
         let mut pending_event = None;
         let next = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table } = &mut *state;
+            let DNState { object_table, stream_table, .. } = &mut *state;
             match object_table.get_mut(name.as_str()) {
                 None => Next::Say(Resp::error(Status::NotFound, format!("no object {name}"))),
                 Some(object) if !object.deletion.readable(false) => {
@@ -3075,6 +3383,7 @@ impl DN {
         let sn = match process.pick(ServiceKind::Sn) {
             Ok(sn) => sn.to_string(),
             Err(e) => {
+                self.cancel_stream_ids(&[stream]);
                 return reply.send(self.gave_up(&name, object, Status::Internal, e.to_string()));
             }
         };
@@ -3095,9 +3404,11 @@ impl DN {
         let checked = cmd.clone();
         self.queue_seal(process, cmd, move |result| {
             if let Err(error) = result {
+                dn.cancel_stream_ids(&[stream]);
                 return reply.send(dn.gave_up(&name, object, Status::Internal, error.to_string()));
             }
             if dn.seal_answer(&checked).status != Status::Ok {
+                dn.cancel_stream_ids(&[stream]);
                 return reply.send(dn.gave_up(
                     &name,
                     object,
@@ -3118,7 +3429,7 @@ impl DN {
                 }
                 let (event, answer) = {
                     let mut state = dn.state_write();
-                    let DNState { object_table, stream_table } = &mut *state;
+                    let DNState { object_table, stream_table, .. } = &mut *state;
                     if let Some(object) = object_table.get_mut(name.as_str()).filter(|held| {
                         held.id == checked.object && held.created == checked.object_created
                     }) {
@@ -3639,7 +3950,8 @@ impl DN {
     /// Apply only to the object and stream named when the action was submitted.
     /// Stale requests are no-ops; their callers check the result after application.
     fn apply_seal_state(&self, state: &mut DNState, cmd: &DnSealCmd) -> common::Result<()> {
-        let DNState { object_table, stream_table } = state;
+        let DNState { object_table, stream_table, stream_ids, .. } = state;
+        stream_table.reclaim();
         let Some(object) = object_table.get_mut(cmd.name.as_str()) else { return Ok(()) };
         if object.id != cmd.object
             || object.created != cmd.object_created
@@ -3656,7 +3968,10 @@ impl DN {
             return Ok(());
         }
         if let Some(next) = cmd.next {
-            if next.stream.is_none() || next.sn.is_none() || !stream_table.can_reserve(next.stream)
+            if next.stream.is_none()
+                || next.sn.is_none()
+                || !stream_ids.can_reserve(next.stream.get())
+                || !stream_table.can_reserve(next.stream)
             {
                 return Err(common::Error::new("DN rollover stream slot is unavailable"));
             }
@@ -3668,11 +3983,11 @@ impl DN {
             if end.number() >= OPEN_STREAM_RECORD_LIMIT {
                 return Ok(());
             }
+            stream_ids.claim_for_apply(next.stream.get())?;
             stream_table
                 .install(Stream::new(next.stream, next.sn, next.created))
                 .map_err(|error| common::Error::new(error.to_string()))?;
             object.streams.push(next.stream);
-            self.next_stream.fetch_max(next.stream.get() as u64 + 1, Ordering::Relaxed);
             self.streams.fetch_add(1, Ordering::Relaxed);
         }
         stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
@@ -3753,6 +4068,7 @@ impl DN {
         state: &mut DNState,
         cmd: DnCreateCmd,
     ) -> common::Result<Option<CreateReject>> {
+        let DNState { object_table, stream_table, object_ids, stream_ids } = state;
         #[derive(Clone, Copy)]
         enum Choice {
             New,
@@ -3765,18 +4081,19 @@ impl DN {
         }
 
         let mut names = std::collections::HashSet::new();
-        let mut object_ids = std::collections::HashSet::new();
-        let mut stream_ids = std::collections::HashSet::new();
+        let mut seen_object_ids = std::collections::HashSet::new();
+        let mut seen_stream_ids = std::collections::HashSet::new();
         let mut choices = Vec::with_capacity(cmd.rows.len());
         let mut add_objects = 0usize;
-        let objects = &state.object_table;
+        stream_table.reclaim();
+        let objects = &*object_table;
         for row in &cmd.rows {
             if row.id.is_none() || row.stream.is_none() || row.sn.is_none() {
                 return Err(common::Error::new("DN create action has a sentinel id"));
             }
             if !names.insert(row.name.as_str())
-                || !object_ids.insert(row.id)
-                || !stream_ids.insert(row.stream)
+                || !seen_object_ids.insert(row.id)
+                || !seen_stream_ids.insert(row.stream)
             {
                 return Err(common::Error::new("DN create action repeats an identity"));
             }
@@ -3820,14 +4137,19 @@ impl DN {
             };
             choices.push(choice);
         }
-        state
-            .object_table
+        object_table
             .try_reserve(add_objects)
             .map_err(|error| common::Error::new(format!("reserve DN objects: {error}")))?;
-        let table = &state.stream_table;
+        let table = &*stream_table;
         for (row, choice) in cmd.rows.iter().zip(&choices) {
             if matches!(choice, Choice::Keep) {
                 continue;
+            }
+            if matches!(choice, Choice::New) && !object_ids.can_reserve(row.id.get()) {
+                return Err(common::Error::new(format!(
+                    "DN create action cannot reserve object ID {}",
+                    row.id
+                )));
             }
             let slot = row.stream.get() as usize;
             if slot < table.len() {
@@ -3853,7 +4175,10 @@ impl DN {
                 && table[slot].created == row.created
                 && table[slot].sn == row.sn
                 && !table[slot].deletion.retired();
-            if matches!(choice, Choice::New) && !same_live && !table.can_reserve(row.stream) {
+            if matches!(choice, Choice::New)
+                && !same_live
+                && (!stream_ids.can_reserve(row.stream.get()) || !table.can_reserve(row.stream))
+            {
                 return Err(common::Error::new(format!(
                     "DN create action cannot reserve stream {}",
                     row.stream
@@ -3862,8 +4187,13 @@ impl DN {
         }
 
         let mut added = 0u64;
-        let table = &mut state.stream_table;
+        let table = &mut *stream_table;
         for (row, choice) in cmd.rows.into_iter().zip(choices) {
+            if matches!(choice, Choice::Keep) {
+                object_ids.cancel_pending(row.id.get());
+                stream_ids.cancel_pending(row.stream.get());
+                continue;
+            }
             if !matches!(choice, Choice::New) {
                 continue;
             }
@@ -3873,13 +4203,14 @@ impl DN {
                 && table[slot].created == row.created
                 && table[slot].sn == row.sn
                 && !table[slot].deletion.retired();
+            object_ids.claim_for_apply(row.id.get())?;
             if !same_live {
+                stream_ids.claim_for_apply(row.stream.get())?;
                 let mut stream = Stream::new(row.stream, row.sn, row.created);
                 stream.deletion = Flags::live();
                 table.install(stream).expect("prechecked DN stream slot");
             }
-            state
-                .object_table
+            if let Some(retired) = object_table
                 .insert_value(
                     &row.name,
                     Object {
@@ -3897,10 +4228,11 @@ impl DN {
                 )
                 .map_err(|error| {
                     common::Error::new(format!("insert DN object {}: {error}", row.name))
-                })?;
+                })?
+            {
+                object_ids.retire(retired.id.get());
+            }
             self.retired_objects.lock().expect("retired objects").remove(row.name.as_str());
-            self.next_object.fetch_max(row.id.get() as u64 + 1, Ordering::Relaxed);
-            self.next_stream.fetch_max(row.stream.get() as u64 + 1, Ordering::Relaxed);
             added += 1;
         }
         self.objects.fetch_add(added, Ordering::Relaxed);
@@ -3920,16 +4252,52 @@ impl DN {
     }
 
     fn reserve_streams(&self, count: usize) -> common::Result<Vec<StreamId>> {
-        let first = claim_ids(&self.next_stream, count, StreamId::NONE.number(), "stream")?;
-        let end = first
-            .checked_add(count as u64)
-            .ok_or_else(|| common::Error::new("stream table size overflow"))?;
-        let mut ids = Vec::new();
-        ids.try_reserve(count).map_err(|e| common::Error::new(e.to_string()))?;
-        for n in first..end {
-            ids.push(StreamId::new(n as u32));
+        let state = self.state_read();
+        state.reclaim_ready_ids();
+        state
+            .stream_ids
+            .allocate(count)
+            .map(|ids| ids.into_iter().map(StreamId::new).collect())
+            .map_err(|error| common::Error::new(error.to_string()))
+    }
+
+    fn reserve_object_ids(&self, count: usize) -> common::Result<Vec<ObjectId>> {
+        let state = self.state_read();
+        state.reclaim_ready_ids();
+        state
+            .object_ids
+            .allocate(count)
+            .map(|ids| ids.into_iter().map(ObjectId::new).collect())
+            .map_err(|error| common::Error::new(error.to_string()))
+    }
+
+    fn reserve_object_id(&self) -> common::Result<ObjectId> {
+        self.reserve_object_ids(1)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| common::Error::new("no object ID was reserved"))
+    }
+
+    fn cancel_pending_ids(&self, rows: &[DnCreateRow]) {
+        let state = self.state_read();
+        for row in rows {
+            state.object_ids.cancel_pending(row.id.get());
+            state.stream_ids.cancel_pending(row.stream.get());
         }
-        Ok(ids)
+    }
+
+    fn cancel_object_ids(&self, ids: &[ObjectId]) {
+        let state = self.state_read();
+        for id in ids {
+            state.object_ids.cancel_pending(id.get());
+        }
+    }
+
+    fn cancel_stream_ids(&self, ids: &[StreamId]) {
+        let state = self.state_read();
+        for id in ids {
+            state.stream_ids.cancel_pending(id.get());
+        }
     }
 
     fn retain_streams_in(&self, state: &mut DNState, ids: &[StreamId]) -> common::Result<()> {
@@ -4052,17 +4420,19 @@ impl DN {
             snapshot_interval_secs: 24 * 60 * 60,
             allow_stale_reads: config.knobs.allow_stale_reads,
         };
-        let (state, object_extras, stream_extras, next_object, next_stream, seed) = match restored {
-            Some(saved) => (
-                saved.state,
-                saved.object_extras,
-                saved.stream_extras,
-                saved.next_object,
-                saved.next_stream,
-                Some(saved.index),
-            ),
-            None => (DNState::new()?, Extras::default(), SharedExtras::default(), 0, 0, None),
-        };
+        let (mut state, object_extras, stream_extras, next_object, next_stream, seed) =
+            match restored {
+                Some(saved) => (
+                    saved.state,
+                    saved.object_extras,
+                    saved.stream_extras,
+                    saved.next_object,
+                    saved.next_stream,
+                    Some(saved.index),
+                ),
+                None => (DNState::new()?, Extras::default(), SharedExtras::default(), 0, 0, None),
+            };
+        state.restore_id_pools(next_object, next_stream)?;
         let object_count = state.object_table.len();
         let stream_count = state
             .stream_table
@@ -4084,10 +4454,6 @@ impl DN {
             parked: AtomicU64::new(0),
             objects: AtomicU64::new(object_count),
             streams: AtomicU64::new(stream_count),
-            // ⚠️ From zero, because the sentinel is at the top of the range now: slot 0 of an
-            // arena is a real object, and starting at one would waste it (§17.37.2).
-            next_object: AtomicU64::new(next_object),
-            next_stream: AtomicU64::new(next_stream),
             object_extras: Mutex::new(object_extras),
             stream_extras: Mutex::new(stream_extras),
             #[cfg(test)]
@@ -4360,22 +4726,6 @@ fn dn_action(cmd: &DnCreateCmd) -> common::Result<raft::Action> {
     Ok(raft::Action::new(Op::DnCreate, raft::codec::encode(cmd)?))
 }
 
-fn claim_ids(next: &AtomicU64, count: usize, limit: u64, kind: &str) -> common::Result<u64> {
-    let count =
-        u64::try_from(count).map_err(|_| common::Error::new(format!("too many {kind}s")))?;
-    let mut first = next.load(Ordering::Relaxed);
-    loop {
-        let end = first
-            .checked_add(count)
-            .filter(|end| *end <= limit)
-            .ok_or_else(|| common::Error::new(format!("{kind} table is full")))?;
-        match next.compare_exchange_weak(first, end, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return Ok(first),
-            Err(actual) => first = actual,
-        }
-    }
-}
-
 /// Decode the rollover request using the same ID and record widths as its writer.
 fn create_streams(names: &[StreamName]) -> Req {
     let mut payload = StructWriter::new();
@@ -4442,8 +4792,6 @@ impl Host for DN {
         *self.stream_extras.lock().expect("stream extras") = SharedExtras::default();
         self.retired_objects.lock().expect("retired objects").clear();
         *self.create_rejects.lock().expect("create rejects") = CreateRejects::default();
-        self.next_object.store(0, Ordering::Relaxed);
-        self.next_stream.store(0, Ordering::Relaxed);
         self.objects.store(0, Ordering::Relaxed);
         self.streams.store(0, Ordering::Relaxed);
         self.parked.store(0, Ordering::Relaxed);
@@ -4487,8 +4835,8 @@ impl Host for DN {
         drop(stream_guard);
         drop(object_guard);
         let range = self.mine;
-        let next_object = self.next_object.load(Ordering::Acquire);
-        let next_stream = self.next_stream.load(Ordering::Acquire);
+        let next_object = application.object_ids.issued_blocks() as u64;
+        let next_stream = application.stream_ids.issued_blocks() as u64;
         let sequence = mark.sequence();
         let workers = self.config.raft.checkpoint_workers;
         Ok(Some(Box::new(move |file| {
@@ -4977,7 +5325,7 @@ mod tests {
         drop(table);
         // A failed concat gives back every repeated reference it acquired.
         dn.objects_mut().insert(Box::from("/failed"), second);
-        dn.fail_concat("/failed", Resp::error(Status::Internal, "test"));
+        dn.fail_concat("/failed", id, Resp::error(Status::Internal, "test"));
         assert_eq!(counts(&dn, &dn.streams()[0]).1, 1);
     }
 
@@ -5214,6 +5562,7 @@ mod tests {
             let object = objects.get("/p").expect("an object");
             ObjectName { range: dn.mine, object: object.id, created: object.created }
         };
+        let next_id = AtomicU32::new(0);
         let put = |dn: &DN| {
             dn.objects_mut().insert(
                 Box::from("/p"),
@@ -5222,7 +5571,7 @@ mod tests {
                     name: Box::default(),
                     deletion: Flags::default(),
                     purge_only: false,
-                    id: ObjectId::new(dn.next_object.fetch_add(1, Ordering::Relaxed) as u32),
+                    id: ObjectId::new(next_id.fetch_add(1, Ordering::Relaxed)),
                     framing: Framing::Lf,
                     streams: Vec::new(),
                     localflags: AtomicU8::new(0),
@@ -5309,12 +5658,14 @@ mod tests {
         let key = (ObjectId::FIRST, TimeSec::new(10));
         assert!(events.get(key).is_none());
 
-        let started = events.start(key, &localflags);
+        let started = events.start(key, &localflags, APPEND_IN_PROGRESS);
         assert_ne!(localflags.load(Ordering::Acquire) & APPEND_IN_PROGRESS, 0);
         let found = events.get(key).expect("event is discoverable while pending");
         assert!(Arc::ptr_eq(&started, &found));
 
-        let finished = events.finish(key, &localflags).expect("event is removed at completion");
+        let finished = events
+            .finish(key, &localflags, APPEND_IN_PROGRESS)
+            .expect("event is removed at completion");
         assert!(Arc::ptr_eq(&started, &finished));
         assert_eq!(localflags.load(Ordering::Acquire) & APPEND_IN_PROGRESS, 0);
         assert!(events.get(key).is_none());

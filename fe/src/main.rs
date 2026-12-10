@@ -666,57 +666,16 @@ impl FE {
                     }
                 }
             };
-            let mut payload = StructWriter::new();
-            payload.range_id(located.stream.range);
-            payload.stream_id(located.stream.stream);
-            payload.time_sec(located.stream.created);
-            payload.extent_id(open.id);
-            payload.eroff(filled.records);
-            payload.eloff(filled.logical);
-            payload.ecoff(filled.compressed);
-            let seal = Req::new(Op::SealStream).structure(payload);
-            let stream = located.stream;
-            let fe2 = Arc::clone(&fe);
-            let sn = format!("SN{}", located.sn);
-            let onward = Arc::clone(&callback_process);
-            let stream_process = Arc::clone(&onward);
-            let fe_on_error = Arc::clone(&fe2);
-            let process_on_error = Arc::clone(&stream_process);
-            let path_on_error = path.clone();
-            let reply_on_sn_error = reply.clone();
-            if let Err(e) = onward.ask(&sn, &seal, move |answer| {
-                if answer.status != Status::Ok {
-                    if gated {
-                        fe2.abort_sn_gate(&stream_process, located);
-                        fe2.abort_dn_gate(&stream_process, located, &path);
-                    }
-                    return reply.send(answer);
-                }
-                let done = match StreamDone::of_args(answer.args()) {
-                    Ok((done, [])) => done,
-                    _ => {
-                        if gated {
-                            fe2.abort_sn_gate(&stream_process, located);
-                            fe2.abort_dn_gate(&stream_process, located, &path);
-                        }
-                        return reply.send(Resp::error(
-                            Status::Internal,
-                            "sealed-stream returned no record count",
-                        ));
-                    }
-                };
-                if let Some(state) = fe2.streams.lock().expect("streams").get_mut(&stream) {
-                    state.seal_open(filled.records);
-                }
-                fe2.finish_dn_seal(&stream_process, path, located, done, reply, after);
-            }) {
-                logw!("could not reach an SN", "sn {sn},{e}");
-                if gated {
-                    fe_on_error.abort_sn_gate(&process_on_error, located);
-                    fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
-                }
-                reply_on_sn_error.send(Resp::error(Status::Internal, e.to_string()));
-            }
+            fe.finish_extent_seal(
+                &callback_process,
+                path,
+                located,
+                open.id,
+                filled,
+                reply,
+                after,
+                gated,
+            );
         }) {
             logw!("could not reach an EN", "en {en},{e}");
             if gated {
@@ -724,6 +683,70 @@ impl FE {
                 fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
             }
             reply_on_en_error.send(Resp::error(Status::Internal, e.to_string()));
+        }
+    }
+
+    fn finish_extent_seal(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        path: String,
+        located: Located,
+        extent: ExtentId,
+        filled: Filled,
+        reply: Respond,
+        after: Option<Resp>,
+        gated: bool,
+    ) {
+        let mut payload = StructWriter::new();
+        payload.range_id(located.stream.range);
+        payload.stream_id(located.stream.stream);
+        payload.time_sec(located.stream.created);
+        payload.extent_id(extent);
+        payload.eroff(filled.records);
+        payload.eloff(filled.logical);
+        payload.ecoff(filled.compressed);
+        let seal = Req::new(Op::SealStream).structure(payload);
+        let stream = located.stream;
+        let fe = Arc::clone(self);
+        let fe_on_error = Arc::clone(self);
+        let onward = Arc::clone(process);
+        let callback_process = Arc::clone(&onward);
+        let process_on_error = Arc::clone(&onward);
+        let path_on_error = path.clone();
+        let reply_on_sn_error = reply.clone();
+        let sn = format!("SN{}", located.sn);
+        if let Err(error) = process.ask(&sn, &seal, move |answer| {
+            if answer.status != Status::Ok {
+                if gated {
+                    fe.abort_sn_gate(&callback_process, located);
+                    fe.abort_dn_gate(&callback_process, located, &path);
+                }
+                return reply.send(answer);
+            }
+            let done = match StreamDone::of_args(answer.args()) {
+                Ok((done, [])) => done,
+                _ => {
+                    if gated {
+                        fe.abort_sn_gate(&callback_process, located);
+                        fe.abort_dn_gate(&callback_process, located, &path);
+                    }
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "sealed-stream returned no record count",
+                    ));
+                }
+            };
+            if let Some(state) = fe.streams.lock().expect("streams").get_mut(&stream) {
+                state.seal_open(filled.records);
+            }
+            fe.finish_dn_seal(&callback_process, path, located, done, reply, after);
+        }) {
+            logw!("could not reach an SN", "sn {sn},{error}");
+            if gated {
+                fe_on_error.abort_sn_gate(&process_on_error, located);
+                fe_on_error.abort_dn_gate(&process_on_error, located, &path_on_error);
+            }
+            reply_on_sn_error.send(Resp::error(Status::Internal, error.to_string()));
         }
     }
     fn new(config: FEConfig) -> FE {
@@ -1037,8 +1060,13 @@ impl FE {
             wanting;
         let identity = format!("EN{}", open.disks[0].0);
         let stage_metadata_pending = Arc::clone(&open.stage_metadata_pending);
-        let ask =
-            append_request(&open, framing, AppendPart { holds, crc, body: body.clone() }, &tail);
+        let ask = append_request(
+            &open,
+            framing,
+            AppendPart { holds, crc, body: body.clone() },
+            &tail,
+            flags.seal(),
+        );
         let named = identity.clone();
         let fe = Arc::clone(self);
         let onward = Arc::clone(process);
@@ -1053,12 +1081,25 @@ impl FE {
             }
             let _ = (framing, crc, tries);
             if answer.status == Status::Ok && flags.seal() {
-                let ack = receipt(&located, &open, answer);
-                return fe.force_seal(
+                let (en_receipt, sealed) = match EnReceipt::read_with_seal(answer.args()) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return reply.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                };
+                let Some(filled) = sealed else {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "the EN append did not return the requested seal",
+                    ));
+                };
+                let ack = receipt_from_en(&located, &open, en_receipt);
+                return fe.finish_extent_seal(
                     &onward,
                     path,
                     located,
-                    open,
+                    open.id,
+                    filled,
                     Respond::new(move |answer| reply.send(answer)),
                     Some(ack),
                     false,
@@ -1554,7 +1595,13 @@ fn object_lookup(path: &str, record: Option<ORoff>, expect: Expecting) -> Req {
 }
 
 /// Add routing to opaque append pieces without changing their bytes or checksums.
-fn append_request(open: &Open, framing: Framing, first: AppendPart, tail: &[AppendPart]) -> Req {
+fn append_request(
+    open: &Open,
+    framing: Framing,
+    first: AppendPart,
+    tail: &[AppendPart],
+    seal_after: bool,
+) -> Req {
     let include_stage_metadata = open.stage_metadata_pending.load(Ordering::Acquire);
     let pieces = std::iter::once(&first)
         .chain(tail)
@@ -1576,6 +1623,7 @@ fn append_request(open: &Open, framing: Framing, first: AppendPart, tail: &[Appe
         record_offset: None,
         bytes: first.body,
         pieces,
+        seal_after,
     }
     .request(open.disks[0].0, open.disks[0].1, Op::AppendExtent)
 }
@@ -1819,10 +1867,14 @@ fn receipt(located: &Located, open: &Open, answer: Resp) -> Resp {
     if answer.status != Status::Ok {
         return answer;
     }
-    let receipt = match EnReceipt::read(answer.args()) {
-        Ok(receipt) => receipt,
+    let receipt = match EnReceipt::read_with_seal(answer.args()) {
+        Ok((receipt, _)) => receipt,
         Err(_) => return Resp::error(Status::Internal, "that append answered with no receipt"),
     };
+    receipt_from_en(located, open, receipt)
+}
+
+fn receipt_from_en(located: &Located, open: &Open, receipt: EnReceipt) -> Resp {
     // The stream-local record number, and then the object-local one, which is the
     // address a reader gives back.
     let in_stream = SRoff::new(open.first_record.number() + receipt.first_record.number());

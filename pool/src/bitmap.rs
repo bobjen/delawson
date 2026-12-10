@@ -186,11 +186,13 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
             random_probes,
             _slot: PhantomData,
         };
-        for index in 0..initial_blocks {
-            // SAFETY: this is a fresh slot in the data mapping.
-            unsafe { T::init(pool.slot(index)) };
-            pool.set_free(index);
+        if !T::ZEROED_VALID {
+            for index in 0..initial_blocks {
+                // SAFETY: this is a fresh slot in the data mapping.
+                unsafe { T::init(pool.slot(index)) };
+            }
         }
+        pool.set_free_range(0, initial_blocks);
         Ok(pool)
     }
 
@@ -217,8 +219,32 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
     }
 
     fn set_free_range(&self, start: u32, count: u32) {
-        for index in start..start + count {
-            self.set_free(index);
+        let mut at = start as usize;
+        let end = at + count as usize;
+        while at < end {
+            let group_start = at / INTERLEAVE_BITS * INTERLEAVE_BITS;
+            let group_end = end.min(group_start + INTERLEAVE_BITS);
+            let local_start = at - group_start;
+            let local_end = group_end - group_start;
+            let word_start = group_start / INTERLEAVE_BITS * INTERLEAVE_WORDS;
+            if local_start == 0 && local_end == INTERLEAVE_BITS {
+                for word in 0..INTERLEAVE_WORDS {
+                    self.word(word_start + word).store(u64::MAX, SeqCst);
+                }
+            } else {
+                let mut index = local_start;
+                while index < local_end {
+                    let bit = index / BITS;
+                    let offset = index % BITS;
+                    let span = (local_end - index).min(BITS - offset);
+                    let mask = 1u64 << bit;
+                    for word in offset..offset + span {
+                        self.word(word_start + word).fetch_or(mask, SeqCst);
+                    }
+                    index += span;
+                }
+            }
+            at = group_end;
         }
     }
 
@@ -347,6 +373,28 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
         self.next.load(SeqCst)
     }
 
+    /// Initialize and publish slots through `count`, leaving them available for
+    /// allocation. Existing issued slots are left unchanged.
+    pub fn ensure_issued(&self, count: u32) -> Result<()> {
+        if count > self.max_blocks {
+            return Err(Error::new("block pool issued length is out of range"));
+        }
+        let _growth = self.growth.lock().expect("pool growth lock");
+        let issued = self.next.load(SeqCst);
+        if count <= issued {
+            return Ok(());
+        }
+        if !T::ZEROED_VALID {
+            for index in issued..count {
+                // SAFETY: the growth lock gives this caller a unique fresh slot.
+                unsafe { T::init(self.slot(index)) };
+            }
+        }
+        self.next.store(count, SeqCst);
+        self.set_free_range(issued, count - issued);
+        Ok(())
+    }
+
     /// Stable pointer to slot zero, initialized during construction.
     pub fn base_ptr(&self) -> NonNull<T> {
         self.mapping.base.cast()
@@ -420,6 +468,29 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
             return Err(Error::new("block pool index is already allocated"));
         }
         Ok(Block { pool: self, index })
+    }
+
+    /// Claim an exact index, extending and initializing the issued prefix if
+    /// necessary. Returns `false` when another owner already holds the index.
+    pub fn claim_index(&self, index: u32) -> Result<bool> {
+        if index >= self.max_blocks {
+            return Err(Error::new("block pool index is out of range"));
+        }
+        if index >= self.issued_blocks() {
+            self.ensure_issued(index + 1)?;
+        }
+        Ok(self.take_index(index))
+    }
+
+    /// Whether an exact index can currently be claimed.
+    pub fn can_claim_index(&self, index: u32) -> Result<bool> {
+        if index >= self.max_blocks {
+            return Ok(false);
+        }
+        if index >= self.issued_blocks() {
+            return Ok(true);
+        }
+        self.is_free(index)
     }
 
     /// Reserve one exact index, publishing newly initialized slots to `len`

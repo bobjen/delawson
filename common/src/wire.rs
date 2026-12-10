@@ -1415,6 +1415,9 @@ pub struct AppendBlock {
     /// Compressed pieces belonging to this atomic append. Empty means the
     /// legacy single-piece fields above are being used.
     pub pieces: Vec<AppendPiece>,
+    /// Seal the primary instance after this append is durable. Replicas receive
+    /// the append without this flag; the primary applies the seal after quorum.
+    pub seal_after: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1467,6 +1470,33 @@ impl EnReceipt {
         }
         payload.done()?;
         Ok(receipt)
+    }
+
+    /// Append receipts optionally include the primary's final extent totals when
+    /// the append requested an immediate seal. Keeping the two Op-coded values
+    /// separate lets ordinary append receipts retain their compact shape.
+    pub fn write_with_seal(self, sealed: Option<crate::range::Filled>) -> Vec<Arg> {
+        let mut args = vec![self.write()];
+        if let Some(sealed) = sealed {
+            args.extend(sealed.args());
+        }
+        args
+    }
+
+    pub fn read_with_seal(args: &[Arg]) -> Result<(EnReceipt, Option<crate::range::Filled>)> {
+        let Some(first) = args.first() else {
+            return Err(Error::new("an EN append response has no receipt"));
+        };
+        let receipt = Self::read(std::slice::from_ref(first))?;
+        let Some(rest) = args.get(1..) else { unreachable!() };
+        if rest.is_empty() {
+            return Ok((receipt, None));
+        }
+        let (sealed, rest) = crate::range::Filled::of_args(rest)?;
+        if !rest.is_empty() {
+            return Err(Error::new("an EN append response has trailing arguments"));
+        }
+        Ok((receipt, Some(sealed)))
     }
 }
 
@@ -1607,15 +1637,22 @@ impl Receipt {
 
 impl AppendBlock {
     pub fn request(&self, en: EnId, disk: DiskId, op: Op) -> Req {
-        self.request_with_optional_scn(en, disk, op, None)
+        self.request_with_optional_scn(en, disk, op, None, self.seal_after)
     }
 
     /// Replicate an append with the SCN assigned by its primary EN.
     pub fn request_with_scn(&self, en: EnId, disk: DiskId, scn: Scn) -> Req {
-        self.request_with_optional_scn(en, disk, Op::WriteAppend, Some(scn))
+        self.request_with_optional_scn(en, disk, Op::WriteAppend, Some(scn), false)
     }
 
-    fn request_with_optional_scn(&self, en: EnId, disk: DiskId, op: Op, scn: Option<Scn>) -> Req {
+    fn request_with_optional_scn(
+        &self,
+        en: EnId,
+        disk: DiskId,
+        op: Op,
+        scn: Option<Scn>,
+        seal_after: bool,
+    ) -> Req {
         let request = Req::new(op);
         let mut payload = StructWriter::new();
         let (kind, width) = self.framing.wire();
@@ -1657,6 +1694,7 @@ impl AppendBlock {
             payload.number_u64(piece.crc);
             payload.bytes(&piece.bytes);
         }
+        payload.flag(seal_after);
         payload.flag(scn.is_some());
         payload.number_u64(scn.map_or(0, Scn::number));
         request.structure(payload)
@@ -1722,6 +1760,7 @@ impl AppendBlock {
                 bytes: payload.bytes()?,
             });
         }
+        let seal_after = payload.flag()?;
         let has_scn = payload.flag()?;
         let scn = Scn::new(payload.number_u64()?);
         payload.done()?;
@@ -1751,6 +1790,7 @@ impl AppendBlock {
                 record_offset: has_record.then_some(record),
                 bytes: pieces.first().map_or_else(Vec::new, |piece| piece.bytes.clone()),
                 pieces,
+                seal_after,
             },
         ))
     }
@@ -2564,6 +2604,7 @@ mod tests {
                 crc: 0xae8b_1486_0a79_9888,
                 bytes: b"squeezed".to_vec(),
             }],
+            seal_after: false,
         };
         let en = EnId::new(2);
         let disk = DiskId::new(1);
@@ -2594,7 +2635,7 @@ mod tests {
                 crc: 0xae8b_1486_0a79_9888,
                 bytes: b"squeezed".to_vec(),
             }],
-            ..block
+            ..block.clone()
         };
         let (_, _, read) = AppendBlock::of(&bare.request(en, disk, Op::AppendExtent)).unwrap();
         assert_eq!(read.holds.compressed, crate::offset::ECoff::ZERO);
@@ -2603,6 +2644,40 @@ mod tests {
             crate::offset::ELoff::new(10),
             "what it holds survives either way"
         );
+
+        let sealing = AppendBlock { seal_after: true, ..block.clone() };
+        let (_, _, read) = AppendBlock::of(&sealing.request(en, disk, Op::AppendExtent)).unwrap();
+        assert!(read.seal_after, "the primary EN sees the seal request on the append");
+        let (_, _, replicated) =
+            AppendBlock::of(&sealing.request_with_scn(en, disk, crate::scn::Scn::new(17))).unwrap();
+        assert!(
+            !replicated.seal_after,
+            "replicas receive the append but do not independently seal it"
+        );
+    }
+
+    #[test]
+    fn append_receipt_can_include_sealed_extent_totals() {
+        let receipt = EnReceipt {
+            sn: SnId::new(3),
+            logical: ELoff::new(128),
+            first_record: ERoff::new(7),
+            records: ERoff::new(2),
+            extent: ExtentId::new(17),
+            created: TimeSec::new(1_000_000),
+            length: ELoff::new(12),
+        };
+        let filled = crate::range::Filled {
+            records: ERoff::new(9),
+            logical: ELoff::new(140),
+            compressed: ECoff::new(96),
+        };
+
+        let ordinary = receipt.write_with_seal(None);
+        assert_eq!(EnReceipt::read_with_seal(&ordinary).unwrap(), (receipt, None));
+
+        let sealed = receipt.write_with_seal(Some(filled));
+        assert_eq!(EnReceipt::read_with_seal(&sealed).unwrap(), (receipt, Some(filled)));
     }
 
     #[test]
@@ -2637,6 +2712,7 @@ mod tests {
                 AppendPiece { holds: first, crc: 11, bytes: b"one".to_vec() },
                 AppendPiece { holds: second, crc: 22, bytes: b"two".to_vec() },
             ],
+            seal_after: false,
         };
         let (_, _, read) =
             AppendBlock::of(&block.request(EnId::new(2), DiskId::new(1), Op::WriteAppend)).unwrap();
