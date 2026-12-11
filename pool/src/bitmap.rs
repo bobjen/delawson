@@ -561,6 +561,15 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
             let mut at = random_word(words, random());
             let mut free = self.take_probe(at);
 
+            if free == 0 && probes < self.random_probes {
+                // Fresh slots are issued at the high end of the bitmap. Give
+                // that tail a probe before searching the whole bitmap again.
+                let tail_words = words.min(INTERLEAVE_WORDS);
+                at = words - tail_words + random_word(tail_words, random());
+                probes += 1;
+                free = self.take_probe(at);
+            }
+
             while free == 0 && probes < self.random_probes {
                 at = random_word(words, random());
                 probes += 1;
