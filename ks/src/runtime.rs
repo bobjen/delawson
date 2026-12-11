@@ -299,6 +299,7 @@ impl Ks {
         node.propose(Command::Client(vec![raft::Action::new(Op::KsKey, sealed)]))?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn propose_key(&self, epoch: MasterEpoch) -> Result<u64> {
         let _proposal = self.proposing.lock().map_err(|_| Error::new("proposal lock poisoned"))?;
         self.propose_key_locked(epoch)

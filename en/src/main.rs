@@ -5200,7 +5200,7 @@ mod tests {
         let request =
             |retention, hard| Delete { target: target.clone(), retention, hard }.request().unwrap();
         assert_eq!(en.delete_instance(&process, &request(None, true)).status, Status::BadRequest);
-        assert_eq!(disk.held.lock().unwrap().appends.len(), 1);
+        assert_eq!(disk.held.lock().unwrap().append_count(), 1);
         let soft = request(Some(TimeIntSec64::MIN), false);
         assert_eq!(en.delete_instance(&process, &soft).status, Status::Ok);
         assert_eq!(en.delete_instance(&process, &soft).status, Status::Ok);
@@ -5229,7 +5229,7 @@ mod tests {
         );
         assert!(disk.take(&process, &block(0, 1, b"late\n"), ROOM).is_err());
         assert_eq!(en.delete_instance(&process, &request(None, true)).status, Status::Ok);
-        assert!(disk.held.lock().unwrap().appends.is_empty());
+        assert_eq!(disk.held.lock().unwrap().append_count(), 0);
         assert_eq!(
             disk.read_including(
                 &process,
@@ -5245,7 +5245,7 @@ mod tests {
         assert!(disk.take(&process, &block(0, 1, b"late\n"), ROOM).is_err());
         assert_eq!(en.delete_instance(&process, &soft).status, Status::Ok);
         assert_eq!(en.delete_instance(&process, &request(None, true)).status, Status::Ok);
-        assert!(disk.held.lock().unwrap().appends.is_empty());
+        assert_eq!(disk.held.lock().unwrap().append_count(), 0);
     }
 
     #[test]
@@ -5576,7 +5576,7 @@ mod tests {
             disk.take(&testing::process(), &batch, ECoff::new(1)),
             Ok(Took::Sealed { .. })
         ));
-        assert!(disk.held.lock().unwrap().appends.is_empty());
+        assert_eq!(disk.held.lock().unwrap().append_count(), 0);
     }
 
     #[test]

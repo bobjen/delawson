@@ -1829,11 +1829,6 @@ fn first_branch_slot(children: &BranchChildren) -> Option<usize> {
 }
 
 #[cfg(test)]
-fn previous_branch_slot(children: &BranchChildren, before: usize) -> Option<usize> {
-    (0..before.min(BRANCH_SLOTS)).rev().find(|&slot| children[slot] != NONE)
-}
-
-#[cfg(test)]
 fn next_branch_slot(children: &BranchChildren, from: usize) -> Option<usize> {
     (from..BRANCH_SLOTS).find(|&slot| children[slot] != NONE)
 }

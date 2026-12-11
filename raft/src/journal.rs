@@ -43,6 +43,7 @@ fn journal_header_after(state: &State, start: u64, pos: JournalPos) -> Vec<u8> {
     bytes[184..192].copy_from_slice(&state.scn_at(state.last()).unwrap().number().to_le_bytes());
     bytes
 }
+#[cfg(test)]
 fn check_journal_header(reader: &mut impl Read, ring: &str, ignore: bool) -> Result<u64> {
     Ok(read_journal_header(reader, ring, ignore)?.0)
 }
@@ -1677,7 +1678,7 @@ impl Journal {
                 write_all_at(&file, &footer, &mut offset)?;
                 file.sync_all()?;
             }
-            let mut next_file = OpenOptions::new()
+            let next_file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)

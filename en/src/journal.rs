@@ -191,12 +191,6 @@ pub(crate) struct Record {
     pub end: u64,
 }
 
-impl Record {
-    pub fn cursor(&self) -> JournalCursor {
-        JournalCursor { file: self.file, end: self.end }
-    }
-}
-
 /// Advisory per-extent marks carried by a later append or seal record.
 /// `append_end` is present only for append records.
 #[derive(Debug, Clone)]

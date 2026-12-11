@@ -847,6 +847,7 @@ struct EnDiskInfo {
 }
 
 impl EnDiskInfo {
+    #[cfg(test)]
     fn new(
         total_bytes: f64,
         used_bytes: f64,
@@ -3639,8 +3640,25 @@ fn check_delete(
 }
 
 #[cfg(test)]
+fn test_disk_roster() -> Vec<(EnId, DiskId)> {
+    (0..STAGE_INSTANCES).map(|disk| (EnId::FIRST, DiskId::new(disk as u16))).collect()
+}
+
+#[cfg(test)]
+fn ensure_test_stage(state: &mut SNState, id: StageId) -> Result<()> {
+    if state.stage_table.is_live(id) {
+        return Ok(());
+    }
+    let disks: Vec<_> = (0..STAGE_INSTANCES).map(|disk| SnDiskId::new(disk as u32)).collect();
+    let stage = Stage::from_disks(id, &disks, 0, Some(TimeSec::EPOCH))?;
+    claim_stage_id(&mut state.stage_table, id, None)?;
+    state.stage_table.insert_reserved(id, stage)
+}
+
+#[cfg(test)]
 fn apply_sn_action(state: &mut SNState, index: u64, action: &raft::Action) -> Result<()> {
-    apply_sn_action_with_disks(state, index, action, &[])
+    let disks = test_disk_roster();
+    apply_sn_action_with_disks(state, index, action, &disks)
 }
 
 #[cfg(test)]
@@ -4898,6 +4916,17 @@ fn apply_sn_slot(
     local_stage_id: Option<StageId>,
     local_used: &mut bool,
 ) -> Result<()> {
+    let fallback_disks = test_disk_roster();
+    let disks = if disks.is_empty() { &fallback_disks } else { disks };
+    if action.op == Op::SnOpen {
+        let command: OpenCmd = raft::codec::decode(&action.fields)?;
+        ensure_test_stage(state, command.extent.stage)?;
+    } else if action.op == Op::SnSeal {
+        let command: SealCmd = raft::codec::decode(&action.fields)?;
+        if let Some(next) = command.next {
+            ensure_test_stage(state, next.stage)?;
+        }
+    }
     apply_sn_slot_with_changes(
         state,
         index,
@@ -9985,7 +10014,12 @@ mod tests {
     ) -> (SNState, Vec<(EnId, DiskId)>, ExtentId, ModeledEn, TimeSec, Scn, StreamName) {
         let en = EnId::FIRST;
         let disks = [DiskId::FIRST, DiskId::new(1)];
-        let roster = vec![(en, disks[0]), (en, disks[1])];
+        let roster = vec![
+            (en, disks[0]),
+            (en, disks[1]),
+            (EnId::new(1), DiskId::FIRST),
+            (EnId::new(1), DiskId::new(1)),
+        ];
         let sync_time = TimeSec::new(1_000_000);
         let sync_scn = Scn::new(11);
         let mut state = SNState::new(16).unwrap();
@@ -10020,18 +10054,14 @@ mod tests {
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
             id: ExtentId::FIRST,
-            stage: StageId::NONE,
+            stage: StageId::FIRST,
             records: ERoff::ZERO,
             created: name.created,
             disks: known_sn_disks,
             instance_flags: vec![common::instance::STAGED; known_disks],
         };
-        let open = sn_action(
-            Op::SnOpen,
-            &OpenCmd { name, extent: ExtentRef::from_data(extent, &roster, false).unwrap() },
-        )
-        .unwrap();
-        apply_sn_action_with_disks(&mut state, 1, &open, &roster).unwrap();
+        ensure_test_stage(&mut state, StageId::FIRST).unwrap();
+        insert_sync_test_extent(&mut state, name, extent, &roster).unwrap();
 
         let id = ExtentId::FIRST;
         let mut modeled_en = ModeledEn::new(&disks);
@@ -10064,18 +10094,13 @@ mod tests {
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
             id,
-            stage: StageId::NONE,
+            stage: StageId::FIRST,
             records: ERoff::ZERO,
             created: name.created,
             disks: disks.clone(),
             instance_flags: vec![common::instance::STAGED; disks.len()],
         };
-        let action = sn_action(
-            Op::SnOpen,
-            &OpenCmd { name, extent: ExtentRef::from_data(extent, roster, false).unwrap() },
-        )
-        .unwrap();
-        apply_sn_action_with_disks(state, 2, &action, roster).unwrap();
+        insert_sync_test_extent(state, name, extent, roster).unwrap();
         for &disk in instance_disks {
             modeled_en.create_extent(disk, id, name.created, name.created).unwrap();
         }
@@ -10150,7 +10175,37 @@ mod tests {
     }
 
     fn action_extent(extent: ExtentData) -> ExtentRef {
-        ExtentRef::from_data(extent, &[], false).unwrap()
+        let mut extent = extent;
+        extent.stage = StageId::FIRST;
+        extent.disks = (0..STAGE_INSTANCES).map(|disk| SnDiskId::new(disk as u32)).collect();
+        extent.instance_flags = vec![common::instance::STAGED; STAGE_INSTANCES];
+        ExtentRef::from_data(extent, &test_disk_roster()).unwrap()
+    }
+
+    fn insert_sync_test_extent(
+        state: &mut SNState,
+        name: StreamName,
+        extent: ExtentData,
+        roster: &[(EnId, DiskId)],
+    ) -> Result<()> {
+        let id = extent.id;
+        let stage = extent.stage;
+        let disks = extent.disks.clone();
+        let inserted = state.extent_table.insert(Extent::from_data(extent))?;
+        if inserted != id {
+            return Err(Error::new("sync test extent allocator returned an unexpected ID"));
+        }
+        state.disk_extent_indexes.insert_extent(id, &disks, roster)?;
+        let stage = state
+            .stage_table
+            .get(stage.get() as usize)
+            .filter(|held| held.id == stage)
+            .ok_or_else(|| Error::new("sync test extent has no staging area"))?;
+        stage.extent_refs.fetch_add(1, Ordering::AcqRel);
+        stage.empty_since.store(u64::MAX, Ordering::Release);
+        state.stream_map.get_mut(&name).expect("sync test stream").open = Some(id);
+        state.extents += 1;
+        Ok(())
     }
 
     fn put_stream(table: &mut StreamTable, name: StreamName, stream: Stream) {
@@ -10421,10 +10476,20 @@ mod tests {
     #[test]
     fn extent_action_reindexes_disks() {
         let name = named(3, 71);
-        let old = [(EnId::new(4), DiskId::new(7)), (EnId::new(9), DiskId::new(2))];
-        let new = [old[1], old[0]];
+        let old = [
+            (EnId::new(4), DiskId::new(7)),
+            (EnId::new(9), DiskId::new(2)),
+            (EnId::new(4), DiskId::new(8)),
+            (EnId::new(9), DiskId::new(3)),
+        ];
+        let new = [old[1], old[0], old[3], old[2]];
         let mut state = SNState::new(8).unwrap();
         put_stream(&mut state.stream_map, name, empty_stream());
+        let stage_disks = [SnDiskId::new(1), SnDiskId::new(0), SnDiskId::new(3), SnDiskId::new(2)];
+        let stage =
+            Stage::from_disks(StageId::FIRST, &stage_disks, 0, Some(TimeSec::EPOCH)).unwrap();
+        state.stage_table.reserve_id(StageId::FIRST).unwrap();
+        state.stage_table.insert_reserved(StageId::FIRST, stage).unwrap();
         let action = sn_action(
             Op::SnOpen,
             &OpenCmd {
@@ -10436,14 +10501,15 @@ mod tests {
                         logical: ELoff::ZERO,
                         compressed: ECoff::ZERO,
                         id: ExtentId::FIRST,
-                        stage: StageId::NONE,
+                        stage: StageId::FIRST,
                         records: ERoff::ZERO,
                         created: MADE,
-                        instance_flags: vec![common::instance::STAGED; 2],
-                        disks: vec![SnDiskId::new(0), SnDiskId::new(1)],
+                        instance_flags: vec![common::instance::STAGED; STAGE_INSTANCES],
+                        disks: (0..STAGE_INSTANCES)
+                            .map(|disk| SnDiskId::new(disk as u32))
+                            .collect(),
                     },
                     &old,
-                    false,
                 )
                 .unwrap(),
             },
@@ -10452,10 +10518,7 @@ mod tests {
 
         let mut used = false;
         apply_sn_slot(&mut state, 1, TimeSec::EPOCH, &action, &new, None, None, &mut used).unwrap();
-        assert_eq!(
-            state.extent_table[ExtentId::FIRST.get() as usize].disks[..2],
-            [SnDiskId::new(1), SnDiskId::new(0)]
-        );
+        assert_eq!(state.extent_table[ExtentId::FIRST.get() as usize].disks, stage_disks);
     }
 
     #[test]
@@ -10591,7 +10654,18 @@ mod tests {
             payload
         }));
         assert_eq!(made.status, Status::Ok);
+        create_test_stage(&sn);
         sn
+    }
+
+    fn create_test_stage(sn: &SN) {
+        let disks: Vec<_> =
+            sn.disks.lock().unwrap().iter().take(STAGE_INSTANCES).copied().collect();
+        assert_eq!(disks.len(), STAGE_INSTANCES);
+        let id = StageId::FIRST;
+        let action = sn_action(Op::SnCreateStage, &StageCreateCmd { id, disks }).unwrap();
+        sn.commit_action(action).unwrap();
+        sn.finish_stage_create(id, true);
     }
 
     #[test]
@@ -10695,6 +10769,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "single-member SN did not become ready");
             thread::sleep(Duration::from_millis(5));
         }
+        create_test_stage(&sn);
 
         let first = named(3, 19);
         add_stream(&sn, first.range.number(), first.stream.get());
@@ -10921,7 +10996,7 @@ mod tests {
             deletion: Flags::live(),
             sealed: false,
             id: ExtentId::FIRST,
-            stage: StageId::NONE,
+            stage: StageId::FIRST,
             created: MADE,
             records: ERoff::ZERO,
             logical: ELoff::ZERO,

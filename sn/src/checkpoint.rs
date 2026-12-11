@@ -2452,6 +2452,7 @@ pub(super) struct Restored {
 }
 
 /// Read the application image after Raft has selected this checkpoint.
+#[cfg(test)]
 pub(super) fn read_state(path: &Path, max_extents: u32) -> Result<Restored> {
     read_state_with_workers(path, max_extents, 16, false)
 }

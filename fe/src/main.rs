@@ -2700,9 +2700,16 @@ mod tests {
             assert_eq!(parsed.flags, flags);
             assert_eq!(parsed.first.crc, checksums[0]);
             assert_eq!(parsed.tail[0].crc, checksums[1]);
-            let request = append_request(&extent(1, 0), parsed.framing, parsed.first, &parsed.tail);
+            let request = append_request(
+                &extent(1, 0),
+                parsed.framing,
+                parsed.first,
+                &parsed.tail,
+                parsed.flags.seal(),
+            );
             let (_, _, forwarded) = AppendBlock::of(&request).unwrap();
             assert_eq!(forwarded.pieces.len(), 2);
+            assert!(forwarded.seal_after);
             for (piece, checksum) in forwarded.pieces.iter().zip(checksums) {
                 assert_eq!(piece.crc, checksum);
                 assert_eq!(piece.bytes, stored);

@@ -20,7 +20,9 @@ use common::ids::{ExtentId, ObjectId, RangeId, StreamId};
 use common::info::{
     AppendFlags, Batch, Described, Expecting, ExtentRow, ObjectName, Shape, StreamRow, UNKNOWN,
 };
-use common::offset::{ELoff, ERoff, OLoff, ORoff, SCoff, SLoff, SRoff};
+#[cfg(test)]
+use common::offset::ELoff;
+use common::offset::{ERoff, OLoff, ORoff, SCoff, SLoff, SRoff};
 use common::placement::{self, Expansion};
 
 use common::range::{Budget, Detail, ObjectCovered, ObjectPiece as Piece, Range, Start, Want};

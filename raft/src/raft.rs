@@ -1296,6 +1296,7 @@ struct RecordQueue {
     primaries: VecDeque<(u64, MemberId)>,
 }
 impl RecordQueue {
+    #[cfg(test)]
     fn from_state(state: &State, log2: u8) -> Result<Self> {
         Self::from_history(RecordHistory::from_state(state, log2)?, state, log2)
     }

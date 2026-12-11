@@ -1,5 +1,6 @@
 //! KS application checkpoint codec.
 use super::{KeyHistory, KsState, MasterEpoch, Peer, TimeSec};
+#[cfg(test)]
 use common::scn::Scn;
 use common::{Error, Op, Result};
 use raft::codec;

@@ -3962,9 +3962,7 @@ impl DN {
             return Ok(());
         }
         if let Some(next) = cmd.next {
-            if next.stream.is_none()
-                || next.sn.is_none()
-                || !stream_table.can_reserve(next.stream)
+            if next.stream.is_none() || next.sn.is_none() || !stream_table.can_reserve(next.stream)
             {
                 return Err(common::Error::new("DN rollover stream slot is unavailable"));
             }
@@ -4157,10 +4155,7 @@ impl DN {
                 && table[slot].created == row.created
                 && table[slot].sn == row.sn
                 && !table[slot].deletion.retired();
-            if matches!(choice, Choice::New)
-                && !same_live
-                && !table.can_reserve(row.stream)
-            {
+            if matches!(choice, Choice::New) && !same_live && !table.can_reserve(row.stream) {
                 return Err(common::Error::new(format!(
                     "DN create action cannot reserve stream {}",
                     row.stream
@@ -4311,6 +4306,7 @@ impl DN {
         let id = stream.id;
         let mut state = self.state_write();
         assert!(state.stream_table.can_reserve(id), "stream index is not available");
+        state.stream_ids.claim_for_apply(id.get()).expect("claim test DN stream ID");
         state.stream_table.install(stream).expect("prechecked DN stream index");
         id
     }
@@ -5173,7 +5169,7 @@ mod tests {
         dn.retain_streams(&[StreamId::FIRST]).unwrap();
         let mut object = grown();
         object.streams = vec![StreamId::FIRST, StreamId::FIRST];
-        dn.objects_mut().insert("/retry".into(), object);
+        install_object(&dn, "/retry", object);
         dn.objects.store(1, Ordering::Relaxed);
         let process = testing::process();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5306,7 +5302,7 @@ mod tests {
         assert_eq!(second.logical(&table), OLoff::new(224));
         drop(table);
         // A failed concat gives back every repeated reference it acquired.
-        dn.objects_mut().insert(Box::from("/failed"), second);
+        install_object(&dn, "/failed", second);
         dn.fail_concat("/failed", id, Resp::error(Status::Internal, "test"));
         assert_eq!(counts(&dn, &dn.streams()[0]).1, 1);
     }
@@ -5588,12 +5584,16 @@ mod tests {
     }
 
     fn install(dn: &DN, stream: Stream) -> StreamId {
-        let id = stream.id;
-        let len = dn.streams().len();
-        if len <= id.get() as usize {
-            dn.reserve_streams(id.get() as usize + 1 - len).unwrap();
-        }
         dn.install_stream(stream)
+    }
+
+    fn install_object(dn: &DN, name: &str, object: Object) {
+        let mut state = dn.state_write();
+        state.object_ids.claim_for_apply(object.id.get()).expect("claim test DN object ID");
+        assert!(
+            state.object_table.insert(Box::from(name), object).is_none(),
+            "test object name is unique"
+        );
     }
 
     fn grown_streams() -> Vec<Stream> {
