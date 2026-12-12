@@ -1902,6 +1902,10 @@ struct ConcatCmd {
 struct OpenCmd {
     name: StreamName,
     extent: ExtentRef,
+    create_stream: bool,
+    creator: SnId,
+    sealed: Option<Filled>,
+    per_stream: u64,
 }
 
 struct StageCreateCmd {
@@ -2973,8 +2977,29 @@ sn_wire!(
     |v: &OpenCmd, w: &mut StructWriter| {
         write_name(w, v.name);
         write_extent(w, &v.extent);
+        w.flag(v.create_stream);
+        w.sn_id(v.creator);
+        w.flag(v.sealed.is_some());
+        if let Some(filled) = v.sealed {
+            w.eroff(filled.records);
+            w.eloff(filled.logical);
+            w.ecoff(filled.compressed);
+        }
+        w.number_u64(v.per_stream);
     },
-    |r: &mut StructReader<'_>| Ok(OpenCmd { name: read_name(r)?, extent: read_extent(r)? })
+    |r: &mut StructReader<'_>| {
+        let name = read_name(r)?;
+        let extent = read_extent(r)?;
+        let create_stream = r.flag()?;
+        let creator = r.sn_id()?;
+        let sealed = if r.flag()? {
+            Some(Filled { records: r.eroff()?, logical: r.eloff()?, compressed: r.ecoff()? })
+        } else {
+            None
+        };
+        let per_stream = r.number_u64()?;
+        Ok(OpenCmd { name, extent, create_stream, creator, sealed, per_stream })
+    }
 );
 
 sn_wire!(
@@ -5162,26 +5187,68 @@ fn apply_sn_slot_with_changes(
                 stage_table,
                 disk_extent_indexes,
                 extent_extras,
+                retired_streams,
+                ens,
+                streams,
                 extents,
+                sealed,
+                sealed_streams,
                 ..
             } = state;
-            let held = stream_map
-                .get_mut(&cmd.name)
-                .ok_or_else(|| Error::new("open action names no stream"))?;
-            if !held.deletion.readable(false) || held.sealed_stream {
-                return Err(Error::new("open action names a deleted or sealed stream"));
+            let prior = match stream_map.get(&cmd.name) {
+                Some(held) => {
+                    if !held.deletion.readable(false) || held.sealed_stream {
+                        return Err(Error::new("open action names a deleted or sealed stream"));
+                    }
+                    if held.open.is_some() {
+                        return Ok(());
+                    }
+                    held.sealed_records
+                }
+                None if cmd.create_stream => {
+                    if retired_streams.contains(&cmd.name) {
+                        return Err(Error::new("open action names a retired stream identity"));
+                    }
+                    SRoff::ZERO
+                }
+                None => return Err(Error::new("open action names no stream")),
+            };
+            if cmd.sealed.is_some() && cmd.per_stream == 0 {
+                return Err(Error::new("open action has an invalid per-stream extent limit"));
             }
-            if held.open.is_some() {
-                return Ok(());
-            }
-            let id = extent.id;
+            let sealed_records = cmd
+                .sealed
+                .map(|filled| prior.plus(SRoff::from_extent(filled.records)))
+                .transpose()?;
             let (stored, overflow) = Extent::from_data_with_overflow(extent)?;
+            let id = stored.id;
+            let inserted_stream = if stream_map.contains_key(&cmd.name) {
+                false
+            } else {
+                match stream_map
+                    .find_or_create(&cmd.name, |name| Stream::new(name.created, cmd.creator))
+                {
+                    Ok((_, true)) => true,
+                    Ok((_, false)) => {
+                        return Err(Error::new("open stream appeared during Raft apply"));
+                    }
+                    Err(error) => {
+                        return Err(Error::new(format!("insert SN stream: {error}")));
+                    }
+                }
+            };
             if let Err(error) = claim_extent_id(extent_table, id, local_id) {
+                if inserted_stream {
+                    assert!(stream_map.remove(&cmd.name), "rollback lost newly opened stream");
+                }
                 return Err(error);
             }
             if let Err(error) = extent_table.insert_reserved(id, stored) {
                 if local_id.is_none() {
                     release_extent_id(extent_table, id);
+                }
+                if inserted_stream {
+                    assert!(stream_map.remove(&cmd.name), "rollback lost newly opened stream");
                 }
                 return Err(Error::new(error.to_string()));
             }
@@ -5198,6 +5265,9 @@ fn apply_sn_slot_with_changes(
                 extent_table[id.get() as usize] = Extent::blank();
                 if local_id.is_none() {
                     release_extent_id(extent_table, id);
+                }
+                if inserted_stream {
+                    assert!(stream_map.remove(&cmd.name), "rollback lost newly opened stream");
                 }
                 return Err(error);
             }
@@ -5216,12 +5286,40 @@ fn apply_sn_slot_with_changes(
                     if local_id.is_none() {
                         release_extent_id(extent_table, id);
                     }
+                    if inserted_stream {
+                        assert!(stream_map.remove(&cmd.name), "rollback lost newly opened stream");
+                    }
                     return Err(error);
                 }
             }
+            let held = stream_map.get_mut(&cmd.name).expect("opened stream exists");
             held.open = Some(id);
+            *streams += u64::from(inserted_stream);
             *extents += 1;
             *local_used = true;
+            if let Some(filled) = cmd.sealed {
+                held.open = None;
+                held.sealed_records = sealed_records.expect("sealed record total was checked");
+                held.sealed.push(id);
+                let is_full = held.sealed.len() as u64 >= cmd.per_stream;
+                let data = &mut extent_table[id.get() as usize];
+                data.records = filled.records;
+                data.logical = filled.logical;
+                data.compressed = filled.compressed;
+                data.sealed = true;
+                *sealed += 1;
+                if is_full {
+                    held.sealed_stream = true;
+                    *sealed_streams += 1;
+                }
+                let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
+                let source = data
+                    .instances(overflow)?
+                    .next()
+                    .map(|(disk, _)| disk)
+                    .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
+                enqueue_seal_in_ens(ens, data, overflow, source, disks, now)?;
+            }
             Ok(())
         }
         Op::SnSeal => {
@@ -7650,32 +7748,228 @@ impl SN {
             let seal = Req::new(Op::SealExtent).structure(payload);
             let sn = Arc::clone(self);
             let onward = Arc::clone(&process);
-            self.seal_async(
+            self.seal_before_append_async(
                 &process,
                 &seal,
                 Respond::new(move |answer| {
-                    sn.append_intent_opened(onward, intent, answer, 8, reply)
+                    if answer.status != Status::Ok && answer.status != Status::Sealed {
+                        reply.send(answer);
+                    } else {
+                        sn.append_intent_resolve(onward, intent, 8, reply);
+                    }
                 }),
             );
         } else {
-            let mut payload = StructWriter::new();
-            payload.range_id(intent.stream.range);
-            payload.stream_id(intent.stream.stream);
-            payload.time_sec(intent.stream.created);
-            let open = Req::new(Op::OpenExtent).structure(payload);
-            let sn = Arc::clone(self);
-            let onward = Arc::clone(&process);
-            self.open_to(
-                &process,
-                &open,
-                OpenWaiter::Callback {
-                    workers: process.worker_queue(),
-                    done: Respond::new(move |answer| {
-                        sn.append_intent_opened(onward, intent, answer, 8, reply)
-                    }),
-                },
-            );
+            self.append_intent_resolve(process, intent, 8, reply);
         }
+    }
+
+    fn append_open_waiter(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        intent: AppendIntent,
+        tries: u32,
+        reply: Respond,
+    ) -> OpenWaiter {
+        let sn = Arc::clone(self);
+        let onward = Arc::clone(process);
+        OpenWaiter::Callback {
+            workers: process.worker_queue(),
+            done: Respond::new(move |answer| {
+                if answer.status != Status::Ok {
+                    reply.send(answer);
+                } else {
+                    sn.append_intent_resolve(onward, intent, tries, reply);
+                }
+            }),
+        }
+    }
+
+    /// Reserve an extent and its placement locally, write the first append to EN,
+    /// then publish the stream and extent together through one SN Raft action.
+    fn append_intent_resolve(
+        self: &Arc<Self>,
+        process: Arc<Process>,
+        intent: AppendIntent,
+        tries: u32,
+        reply: Respond,
+    ) {
+        let name = intent.stream;
+        let waiter = self.append_open_waiter(&process, intent.clone(), tries, reply.clone());
+
+        {
+            let state = self.global_lock.read();
+            let stream = state.stream_map.get(&name);
+            if stream.is_none() && !intent.new_stream {
+                drop(state);
+                return reply.send(Resp::error(Status::NotFound, format!("no {name}")));
+            }
+            if stream.is_some_and(Stream::seal_in_progress) {
+                if let Some(gate) = state.seal_gates.get(&name) {
+                    gate.waiters.push(waiter);
+                } else {
+                    reply.send(Resp::error(Status::Internal, "stream seal gate has no waiters"));
+                }
+                return;
+            }
+            if stream.is_some() {
+                match open_check(&state, name) {
+                    OpenCheck::Answer(answer) => {
+                        drop(state);
+                        return reply.send(answer);
+                    }
+                    OpenCheck::Extent(extent, first) => {
+                        if state
+                            .extent_table
+                            .get(extent.id.get() as usize)
+                            .is_some_and(Extent::seal_in_progress)
+                        {
+                            if let Some(gate) = state.extent_seal_gates.get(&extent.id) {
+                                gate.push(waiter);
+                            } else {
+                                reply.send(Resp::error(
+                                    Status::Internal,
+                                    "extent seal gate has no waiters",
+                                ));
+                            }
+                            return;
+                        }
+                        drop(state);
+                        let answer = self.extent_reply(extent, first);
+                        return self
+                            .append_intent_opened(process, intent, answer, tries, None, reply);
+                    }
+                    OpenCheck::Create => {}
+                }
+            }
+            if let Some(pending) = state.pending_opens.get(&name) {
+                pending.push(waiter);
+                return;
+            }
+        }
+
+        // The pending entry serializes appenders while EN receives the first write.
+        // It is process-local and is removed when the SnOpen action applies.
+        {
+            let mut state = self.global_lock.write();
+            let stream = state.stream_map.get(&name);
+            if stream.is_none() && !intent.new_stream {
+                drop(state);
+                return reply.send(Resp::error(Status::NotFound, format!("no {name}")));
+            }
+            if stream.is_some_and(Stream::seal_in_progress) {
+                if let Some(gate) = state.seal_gates.get(&name) {
+                    gate.waiters.push(waiter);
+                } else {
+                    reply.send(Resp::error(Status::Internal, "stream seal gate has no waiters"));
+                }
+                return;
+            }
+            if stream.is_some() {
+                match open_check(&state, name) {
+                    OpenCheck::Answer(answer) => {
+                        drop(state);
+                        return reply.send(answer);
+                    }
+                    OpenCheck::Extent(extent, first) => {
+                        if state
+                            .extent_table
+                            .get(extent.id.get() as usize)
+                            .is_some_and(Extent::seal_in_progress)
+                        {
+                            if let Some(gate) = state.extent_seal_gates.get(&extent.id) {
+                                gate.push(waiter);
+                            } else {
+                                reply.send(Resp::error(
+                                    Status::Internal,
+                                    "extent seal gate has no waiters",
+                                ));
+                            }
+                            return;
+                        }
+                        drop(state);
+                        let answer = self.extent_reply(extent, first);
+                        return self
+                            .append_intent_opened(process, intent, answer, tries, None, reply);
+                    }
+                    OpenCheck::Create => {}
+                }
+            }
+            if let Some(pending) = state.pending_opens.get(&name) {
+                pending.push(waiter);
+                return;
+            }
+            state.pending_opens.insert(name, PendingOpen::default());
+        }
+
+        let first = {
+            let _serial = self.deleting.lock().expect("SN mutation");
+            let state = self.global_lock.read();
+            let stream = state.stream_map.get(&name);
+            if stream.is_none() && !intent.new_stream {
+                drop(state);
+                let error = Resp::error(Status::NotFound, format!("no {name}"));
+                self.fail_open(name, error.clone());
+                return reply.send(error);
+            }
+            if let Some(stream) = stream {
+                if stream.seal_in_progress() {
+                    drop(state);
+                    let error = Resp::error(Status::Sealed, "stream is sealing");
+                    self.fail_open(name, error.clone());
+                    return reply.send(error);
+                }
+                if let Some(id) = stream.open {
+                    let extent =
+                        state.extent_snapshot(id).expect("open extent has valid instance metadata");
+                    let first = stream.sealed_records;
+                    drop(state);
+                    let answer = self.extent_reply(extent, first);
+                    self.finish_open(name, answer.clone());
+                    return self.append_intent_opened(process, intent, answer, tries, None, reply);
+                }
+                if stream.sealed_stream || !stream.deletion.readable(false) {
+                    let answer = if stream.sealed_stream {
+                        sealed_reply(&state, stream, Status::Sealed)
+                    } else {
+                        bad("stream is deleted")
+                    };
+                    drop(state);
+                    self.fail_open(name, answer.clone());
+                    return reply.send(answer);
+                }
+                stream.sealed_records
+            } else {
+                SRoff::ZERO
+            }
+        };
+        let (extent, ids) = match self.reserve_new_staged_extent() {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.fail_open(name, answer.clone());
+                return reply.send(answer);
+            }
+        };
+        let placement = Resp::from_args(Status::Ok, self.extent_data_args(&extent, first)).id(0);
+        let extent_ref = match self.extent_ref(extent) {
+            Ok(extent) => extent,
+            Err(error) => {
+                self.release_extent_id(ids.extent);
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.fail_open(name, answer.clone());
+                return reply.send(answer);
+            }
+        };
+        let pending = OpenCmd {
+            name,
+            extent: extent_ref,
+            create_stream: intent.new_stream,
+            creator: self.mine,
+            sealed: None,
+            per_stream: self.per_stream as u64,
+        };
+        self.append_intent_opened(process, intent, placement, tries, Some((pending, ids)), reply);
     }
 
     fn append_intent_opened(
@@ -7684,18 +7978,34 @@ impl SN {
         intent: AppendIntent,
         answer: Resp,
         tries: u32,
+        pending_open: Option<(OpenCmd, PendingSlots)>,
         reply: Respond,
     ) {
+        let mut pending_open = pending_open;
         if answer.status != Status::Ok {
+            if let Some((command, ids)) = pending_open.take() {
+                self.release_extent_id(ids.extent);
+                self.fail_open(command.name, answer.clone());
+            }
             return reply.send(answer);
         }
         let Some(placement) = answer.args().first().cloned() else {
-            return reply.send(Resp::error(Status::Internal, "SN opened no extent"));
+            let failed = Resp::error(Status::Internal, "SN opened no extent");
+            if let Some((command, ids)) = pending_open.take() {
+                self.release_extent_id(ids.extent);
+                self.fail_open(command.name, failed.clone());
+            }
+            return reply.send(failed);
         };
         let (extent, stage, created, _first_record, members) = match append_placement(&placement) {
             Ok(placement) => placement,
             Err(error) => {
-                return reply.send(Resp::error(Status::Internal, error.to_string()));
+                let failed = Resp::error(Status::Internal, error.to_string());
+                if let Some((command, ids)) = pending_open.take() {
+                    self.release_extent_id(ids.extent);
+                    self.fail_open(command.name, failed.clone());
+                }
+                return reply.send(failed);
             }
         };
         let mut total = intent.pieces[0].holds;
@@ -7709,7 +8019,12 @@ impl SN {
             })() {
                 Ok(total) => total,
                 Err(error) => {
-                    return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                    let failed = Resp::error(Status::BadRequest, error.to_string());
+                    if let Some((command, ids)) = pending_open.take() {
+                        self.release_extent_id(ids.extent);
+                        self.fail_open(command.name, failed.clone());
+                    }
+                    return reply.send(failed);
                 }
             };
         }
@@ -7736,11 +8051,17 @@ impl SN {
         let onward = Arc::clone(&process);
         let named = identity.clone();
         let failed_reply = reply.clone();
+        let failed_open = pending_open.as_ref().map(|(command, ids)| (command.name, *ids));
         if let Err(error) = process.ask(&identity, &request, move |answer| {
             if answer.status == Status::Sealed {
-                if tries == 0 {
-                    return reply
-                        .send(Resp::error(Status::Internal, "append kept finding sealed extents"));
+                if let Some((command, ids)) = pending_open.take() {
+                    sn.release_extent_id(ids.extent);
+                    let failed = Resp::error(
+                        Status::Internal,
+                        "a reserved empty extent was already sealed before its first append",
+                    );
+                    sn.fail_open(command.name, failed.clone());
+                    return reply.send(failed);
                 }
                 let (filled, rest) = match Filled::of_args(answer.args()) {
                     Ok(result) => result,
@@ -7769,24 +8090,85 @@ impl SN {
                 let next_intent = intent.clone();
                 let next_process = Arc::clone(&onward);
                 let next_sn = Arc::clone(&sn);
-                sn.seal_async(
+                sn.seal_before_append_async(
                     &onward,
                     &seal,
                     Respond::new(move |next| {
-                        next_sn.append_intent_opened(
-                            next_process,
-                            next_intent,
-                            next,
-                            tries - 1,
-                            reply,
-                        )
+                        if next.status != Status::Ok && next.status != Status::Sealed {
+                            return reply.send(next);
+                        }
+                        if tries == 0 {
+                            return reply.send(Resp::error(
+                                Status::Internal,
+                                "append kept finding sealed extents",
+                            ));
+                        }
+                        next_sn.append_intent_resolve(next_process, next_intent, tries - 1, reply)
                     }),
                 );
                 return;
             }
             if answer.status != Status::Ok {
+                if let Some((command, ids)) = pending_open.take() {
+                    sn.release_extent_id(ids.extent);
+                    sn.fail_open(command.name, answer.clone());
+                }
                 return reply.send(answer);
             }
+
+            if let Some((mut command, ids)) = pending_open.take() {
+                let (_, sealed) = match EnReceipt::read_with_seal(answer.args()) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        sn.release_extent_id(ids.extent);
+                        let failed = Resp::error(Status::Internal, error.to_string());
+                        sn.fail_open(command.name, failed.clone());
+                        return reply.send(failed);
+                    }
+                };
+                if intent.seal_after && sealed.is_none() {
+                    sn.release_extent_id(ids.extent);
+                    let failed = Resp::error(
+                        Status::Internal,
+                        "the EN append did not return its requested seal",
+                    );
+                    sn.fail_open(command.name, failed.clone());
+                    return reply.send(failed);
+                }
+                command.sealed = sealed;
+                let name = command.name;
+                let action = match sn_action(Op::SnOpen, &command) {
+                    Ok(action) => action,
+                    Err(error) => {
+                        sn.release_extent_id(ids.extent);
+                        let failed = Resp::error(Status::Internal, error.to_string());
+                        sn.fail_open(name, failed.clone());
+                        return reply.send(failed);
+                    }
+                };
+                let mut returned = vec![placement];
+                returned.extend(answer.args().iter().cloned());
+                let success = Resp::from_args(Status::Ok, returned).id(0);
+                let workers = onward.worker_queue();
+                if let Some(primary) = sn.service_arc() {
+                    let on_done = Arc::clone(&primary);
+                    primary.submit_ext_action(workers, action, ids, move |result| match result {
+                        Ok(()) => reply.send(success),
+                        Err(error) => {
+                            on_done
+                                .fail_open(name, Resp::error(Status::Internal, error.to_string()));
+                            reply.send(Resp::error(Status::Internal, error.to_string()));
+                        }
+                    });
+                } else if let Err(error) = sn.commit_ext_action(action, ids) {
+                    sn.fail_open(name, Resp::error(Status::Internal, error.to_string()));
+                    reply.send(Resp::error(Status::Internal, error.to_string()));
+                } else {
+                    reply.send(success);
+                }
+                return;
+            }
+
             let mut returned = vec![placement];
             returned.extend(answer.args().iter().cloned());
             let answer = Resp::from_args(Status::Ok, returned).id(0);
@@ -7815,7 +8197,7 @@ impl SN {
             payload.ecoff(filled.compressed);
             let seal = Req::new(Op::SealExtent).structure(payload);
             let args = answer.args().to_vec();
-            sn.seal_async(
+            sn.seal_before_append_async(
                 &onward,
                 &seal,
                 Respond::new(move |seal_answer| {
@@ -7828,6 +8210,10 @@ impl SN {
             );
         }) {
             logw!("could not reach an EN", "en {named},{error}");
+            if let Some((name, ids)) = failed_open {
+                self.release_extent_id(ids.extent);
+                self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
+            }
             failed_reply.send(Resp::error(Status::Internal, error.to_string()));
         }
     }
@@ -7979,7 +8365,17 @@ impl SN {
                 return;
             }
         };
-        let action = match sn_action(Op::SnOpen, &OpenCmd { name, extent }) {
+        let action = match sn_action(
+            Op::SnOpen,
+            &OpenCmd {
+                name,
+                extent,
+                create_stream: false,
+                creator: self.mine,
+                sealed: None,
+                per_stream: self.per_stream as u64,
+            },
+        ) {
             Ok(action) => action,
             Err(error) => {
                 self.release_extent_id(ids.extent);
@@ -8256,7 +8652,7 @@ impl SN {
     }
 
     fn seal(&self, process: &Process, request: &Req) -> Resp {
-        self.seal_with(process, request, |action, next_ids, name, id, first, next_error| {
+        self.seal_with(process, request, true, |action, next_ids, name, id, first, next_error| {
             let result = match next_ids {
                 Some(ids) => self.commit_ext_action(action, ids),
                 None => self.commit_action(action),
@@ -8277,8 +8673,11 @@ impl SN {
         let workers = process.worker_queue();
         let mut reply = Some(reply);
         let mut queued = false;
-        let answer =
-            self.seal_with(process, request, |action, next_ids, name, id, first, next_error| {
+        let answer = self.seal_with(
+            process,
+            request,
+            true,
+            |action, next_ids, name, id, first, next_error| {
                 queued = true;
                 let reply = reply.take().expect("seal-extent reply");
                 let result_sn = Arc::clone(&sn);
@@ -8295,9 +8694,52 @@ impl SN {
                     None => sn.submit_action(workers, action, done),
                 }
                 Resp::ok()
-            });
+            },
+        );
         if !queued {
             reply.expect("unanswered seal-extent reply").send(answer);
+        }
+    }
+
+    /// Record a completed prior extent without creating its successor. The append
+    /// that follows will reserve and write the successor before publishing it.
+    fn seal_before_append_async(
+        self: &Arc<Self>,
+        process: &Process,
+        request: &Req,
+        reply: Respond,
+    ) {
+        let sn = Arc::clone(self);
+        let workers = process.worker_queue();
+        let mut reply = Some(reply);
+        let mut queued = false;
+        let answer = self.seal_with(
+            process,
+            request,
+            false,
+            |action, next_ids, _name, id, _first, _next_error| {
+                queued = true;
+                let reply = reply.take().expect("seal-before-append reply");
+                let result_sn = Arc::clone(&sn);
+                let done = move |result: Result<()>| {
+                    let answer = match result {
+                        Ok(()) => Resp::ok(),
+                        Err(error) => Resp::error(Status::Internal, error.to_string()),
+                    };
+                    result_sn.finish_extent_seal_gate(id, answer.clone());
+                    reply.send(answer);
+                };
+                match next_ids {
+                    Some(_) => done(Err(Error::new(
+                        "seal-before-append unexpectedly reserved a successor extent",
+                    ))),
+                    None => sn.submit_action(workers, action, done),
+                }
+                Resp::ok()
+            },
+        );
+        if !queued {
+            reply.expect("unanswered seal-before-append reply").send(answer);
         }
     }
 
@@ -8305,6 +8747,7 @@ impl SN {
         &self,
         process: &Process,
         request: &Req,
+        open_next: bool,
         finish: impl FnOnce(
             raft::Action,
             Option<PendingSlots>,
@@ -8383,7 +8826,7 @@ impl SN {
         let mut next = None;
         let mut next_error = None;
         let mut next_ids = None;
-        if !is_full {
+        if !is_full && open_next {
             match self.reserve_new_staged_extent() {
                 Ok((extent, ids)) => {
                     next_ids = Some(ids);
@@ -8876,6 +9319,16 @@ impl Host for SN {
         };
         let mut local_used = false;
         let mut stage_changes = StageChanges::default();
+        let open_before = if action.op == Op::SnOpen {
+            let command: OpenCmd = raft::codec::decode(&action.fields)?;
+            let first = state
+                .stream_map
+                .get(&command.name)
+                .map_or(SRoff::ZERO, |stream| stream.sealed_records);
+            Some((command.name, command.extent.id, first))
+        } else {
+            None
+        };
         let result = apply_sn_slot_with_changes(
             state,
             context.index,
@@ -8930,19 +9383,13 @@ impl Host for SN {
             );
         }
         if action.op == Op::SnOpen {
-            let command: OpenCmd = raft::codec::decode(&action.fields)?;
-            if let Some(pending) = state.pending_opens.remove(&command.name) {
-                let stream = state.stream_map.get(&command.name);
-                let extent = stream.and_then(|stream| {
-                    stream.open.map(|id| {
-                        (
-                            state
-                                .extent_snapshot(id)
-                                .expect("opened extent has valid instance metadata"),
-                            stream.sealed_records,
-                        )
-                    })
-                });
+            let (name, id, first) = open_before.expect("SnOpen captured its completion state");
+            if let Some(pending) = state.pending_opens.remove(&name) {
+                let extent = state
+                    .extent_table
+                    .is_live(id)
+                    .then(|| state.extent_snapshot(id).expect("opened extent metadata is valid"))
+                    .map(|extent| (extent, first));
                 done.push(OpenDone { waiters: pending.take(), extent });
             }
         }
@@ -10691,6 +11138,10 @@ mod tests {
                     instance_flags: Vec::new(),
                     disks: Vec::new(),
                 }),
+                create_stream: false,
+                creator: SnId::FIRST,
+                sealed: None,
+                per_stream: 100,
             },
         )
         .unwrap();
@@ -10750,6 +11201,10 @@ mod tests {
                     &old,
                 )
                 .unwrap(),
+                create_stream: false,
+                creator: SnId::FIRST,
+                sealed: None,
+                per_stream: 100,
             },
         )
         .unwrap();
@@ -10790,6 +11245,10 @@ mod tests {
                     instance_flags: Vec::new(),
                     disks: Vec::new(),
                 }),
+                create_stream: false,
+                creator: SnId::FIRST,
+                sealed: None,
+                per_stream: 100,
             },
         )
         .unwrap();
@@ -10827,6 +11286,10 @@ mod tests {
                     instance_flags: Vec::new(),
                     disks: Vec::new(),
                 }),
+                create_stream: false,
+                creator: SnId::FIRST,
+                sealed: None,
+                per_stream: 100,
             },
         )
         .unwrap();
@@ -11245,7 +11708,18 @@ mod tests {
                 .collect(),
         };
         let extent = sn.extent_ref(extent).unwrap();
-        let action = sn_action(Op::SnOpen, &OpenCmd { name, extent }).unwrap();
+        let action = sn_action(
+            Op::SnOpen,
+            &OpenCmd {
+                name,
+                extent,
+                create_stream: false,
+                creator: SnId::FIRST,
+                sealed: None,
+                per_stream: 100,
+            },
+        )
+        .unwrap();
         sn.commit_action(action).unwrap();
         let one = got_one.recv_timeout(Duration::from_secs(1)).unwrap();
         let two = got_two.recv_timeout(Duration::from_secs(1)).unwrap();

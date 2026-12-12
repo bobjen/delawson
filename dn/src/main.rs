@@ -2822,6 +2822,10 @@ impl DN {
         if let Err(answer) = validate_create_names(std::slice::from_ref(&wanted)) {
             return reply.send(answer);
         }
+        if append.as_ref().is_some_and(|metadata| metadata.payload_len() != 0) {
+            let metadata = append.expect("nonempty append metadata");
+            return self.create_one_after_append(process, wanted, flags, metadata, reply);
+        }
         let name = wanted.name.clone();
         self.record_async(
             process,
@@ -2834,6 +2838,138 @@ impl DN {
             append,
             reply,
         );
+    }
+
+    /// Reserve the object and stream identities on the way down. SN and EN create
+    /// and write the first extent before DN publishes the object through Raft.
+    fn create_one_after_append(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        wanted: Wanted,
+        flags: AppendFlags,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        let sn = match process.pick(ServiceKind::Sn) {
+            Ok(sn) => sn.to_string(),
+            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+        };
+        let sn_number =
+            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
+        let id = match self.reserve_object_id() {
+            Ok(id) => id,
+            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+        };
+        let stream = match self.reserve_stream() {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.cancel_object_ids(&[id]);
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        };
+        let row = DnCreateRow {
+            name: wanted.name.clone(),
+            id,
+            keyed: wanted.keyed,
+            framing: wanted.framing,
+            created: TimeSec::now(),
+            stream,
+            sn: sn_number,
+        };
+        let stream_name = StreamName { range: self.mine, stream, created: row.created };
+        let intent = AppendIntent {
+            stream: stream_name,
+            new_stream: true,
+            sealed: None,
+            framing: metadata.framing,
+            pieces: metadata.pieces,
+            seal_after: metadata.seal_after,
+            fe: metadata.fe,
+            ticket: metadata.ticket,
+        };
+        let identity = sn.clone();
+        let dn = Arc::clone(self);
+        let process = Arc::clone(process);
+        let workers = process.worker_queue();
+        let failed_reply = reply.clone();
+        let reserved = vec![row.clone()];
+        let reserved_on_error = reserved.clone();
+        if let Err(error) = process.ask(&identity, &intent.request(), move |appended| {
+            if appended.status != Status::Ok {
+                dn.cancel_pending_ids(&reserved);
+                return reply.send(appended);
+            }
+            let action = match dn_action(&DnCreateCmd { rows: reserved.clone(), flags }) {
+                Ok(action) => action,
+                Err(error) => {
+                    dn.cancel_pending_ids(&reserved);
+                    return reply.send(Resp::error(Status::Internal, error.to_string()));
+                }
+            };
+            let applied_dn = Arc::clone(&dn);
+            let appended_args = appended.args().to_vec();
+            let name = wanted.name.clone();
+            dn.queue_client_async(action, move |proposal| match proposal {
+                Ok(index) => {
+                    let dn = Arc::clone(&applied_dn);
+                    let completed_dn = Arc::clone(&dn);
+                    dn.when_applied(index, move |applied| {
+                        workers.run(move || match applied {
+                            Err(error) => {
+                                completed_dn.cancel_pending_ids(&reserved);
+                                logw!("DN create action did not finish", "error {error}");
+                                reply.send(Resp::error(Status::Internal, error.to_string()));
+                            }
+                            Ok(()) => {
+                                if let Some(answer) = completed_dn
+                                    .create_rejects
+                                    .lock()
+                                    .expect("create rejects")
+                                    .take(id)
+                                {
+                                    completed_dn.cancel_pending_ids(&reserved);
+                                    return reply.send(answer);
+                                }
+                                let made = match completed_dn
+                                    .create_targets(std::slice::from_ref(&wanted), &reserved)
+                                {
+                                    Ok((_, made)) => made,
+                                    Err(error) => {
+                                        return reply.send(Resp::error(
+                                            Status::Internal,
+                                            error.to_string(),
+                                        ));
+                                    }
+                                };
+                                if made != 1 {
+                                    completed_dn.cancel_pending_ids(&reserved);
+                                    return reply.send(Resp::error(
+                                        Status::BadRequest,
+                                        format!("object {name} already exists"),
+                                    ));
+                                }
+                                let Some(mut args) = completed_dn.look(&name) else {
+                                    return reply.send(Resp::error(
+                                        Status::Internal,
+                                        format!("{name} went missing after create"),
+                                    ));
+                                };
+                                args.extend(appended_args);
+                                reply.send(Resp::from_args(Status::Ok, args).id(0));
+                            }
+                        });
+                    });
+                }
+                Err(error) => {
+                    applied_dn.cancel_pending_ids(&reserved);
+                    workers
+                        .run(move || reply.send(Resp::error(Status::Internal, error.to_string())));
+                }
+            });
+        }) {
+            self.cancel_pending_ids(&reserved_on_error);
+            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        }
     }
 
     fn create_many_async(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
@@ -3034,6 +3170,7 @@ impl DN {
             };
             let intent = AppendIntent {
                 stream,
+                new_stream: false,
                 sealed: None,
                 framing: metadata.framing,
                 pieces: metadata.pieces,
@@ -3451,6 +3588,18 @@ impl DN {
         append: Option<AppendPayloadMetadata>,
         reply: Respond,
     ) {
+        if append.as_ref().is_some_and(|metadata| metadata.payload_len() != 0) {
+            return self.next_stream_after_append(
+                process,
+                name,
+                object,
+                sealed,
+                stream_created,
+                done,
+                append.expect("nonempty append metadata"),
+                reply,
+            );
+        }
         let created = TimeSec::now();
         let stream = match self.reserve_stream() {
             Ok(id) => id,
@@ -3514,6 +3663,7 @@ impl DN {
                 if let Some(metadata) = append {
                     let intent = AppendIntent {
                         stream: stream_name,
+                        new_stream: false,
                         sealed: None,
                         framing: metadata.framing,
                         pieces: metadata.pieces,
@@ -3572,6 +3722,127 @@ impl DN {
                 ));
             }
         });
+    }
+
+    /// Reserve a successor stream, finish its first append through SN/EN, and only
+    /// then seal the old DN stream and publish the successor in one Raft action.
+    fn next_stream_after_append(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        name: String,
+        object: ObjectName,
+        sealed: StreamId,
+        stream_created: TimeSec,
+        done: StreamDone,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        let stream = match self.reserve_stream() {
+            Ok(id) => id,
+            Err(error) => {
+                return reply.send(self.gave_up(
+                    &name,
+                    object,
+                    Status::Internal,
+                    error.to_string(),
+                ));
+            }
+        };
+        let sn = match process.pick(ServiceKind::Sn) {
+            Ok(sn) => sn.to_string(),
+            Err(error) => {
+                self.cancel_stream_ids(&[stream]);
+                return reply.send(self.gave_up(
+                    &name,
+                    object,
+                    Status::Internal,
+                    error.to_string(),
+                ));
+            }
+        };
+        let sn_number =
+            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
+        let stream_name = StreamName { range: self.mine, stream, created: TimeSec::now() };
+        let intent = AppendIntent {
+            stream: stream_name,
+            new_stream: true,
+            sealed: None,
+            framing: metadata.framing,
+            pieces: metadata.pieces,
+            seal_after: metadata.seal_after,
+            fe: metadata.fe,
+            ticket: metadata.ticket,
+        };
+        let cmd = DnSealCmd {
+            name: name.clone(),
+            object: object.object,
+            object_created: object.created,
+            stream: sealed,
+            stream_created,
+            done,
+            next: Some(DnNext { stream, sn: sn_number, created: stream_name.created }),
+        };
+        let identity = sn.clone();
+        let dn = Arc::clone(self);
+        let process = Arc::clone(process);
+        let callback_process = Arc::clone(&process);
+        let failed_reply = reply.clone();
+        let failed_name = name.clone();
+        let failed_stream = stream;
+        if let Err(error) = process.ask(&identity, &intent.request(), move |appended| {
+            if appended.status != Status::Ok {
+                dn.cancel_stream_ids(&[stream]);
+                return reply.send(dn.gave_up(
+                    &name,
+                    object,
+                    appended.status,
+                    format!("SN {sn} could not append to the reserved stream"),
+                ));
+            }
+            let checked = cmd.clone();
+            let append_args = appended.args().to_vec();
+            let action_dn = Arc::clone(&dn);
+            let completed_dn = Arc::clone(&action_dn);
+            action_dn.queue_seal(&callback_process, cmd, move |result| {
+                if let Err(error) = result {
+                    completed_dn.cancel_stream_ids(&[stream]);
+                    return reply.send(completed_dn.gave_up(
+                        &name,
+                        object,
+                        Status::Internal,
+                        error.to_string(),
+                    ));
+                }
+                let applied = completed_dn.seal_answer(&checked);
+                if applied.status != Status::Ok {
+                    completed_dn.cancel_stream_ids(&[stream]);
+                    return reply.send(completed_dn.gave_up(
+                        &name,
+                        object,
+                        applied.status,
+                        "rollover was not applied".into(),
+                    ));
+                }
+                let (event, object_answer) = completed_dn.finish_append_gate(&name, object);
+                if let Some(event) = event {
+                    completed_dn.wake(event, object_answer.clone());
+                }
+                if object_answer.status != Status::Ok {
+                    return reply.send(object_answer);
+                }
+                let mut args = object_answer.args().to_vec();
+                args.extend(append_args);
+                reply.send(Resp::from_args(Status::Ok, args).id(0));
+            });
+        }) {
+            self.cancel_stream_ids(&[failed_stream]);
+            failed_reply.send(self.gave_up(
+                &failed_name,
+                object,
+                Status::Internal,
+                error.to_string(),
+            ));
+        }
     }
 
     /// Clear an in-flight rollover after its successor stream has been created and,

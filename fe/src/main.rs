@@ -1478,6 +1478,7 @@ impl FE {
         let (ticket, metadata) = self.append_payload_metadata(process, &wanting);
         let intent = AppendIntent {
             stream: wanting.located.stream,
+            new_stream: false,
             sealed,
             framing: metadata.framing,
             pieces: metadata.pieces,

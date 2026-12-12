@@ -1439,6 +1439,8 @@ pub struct AppendPiece {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendIntent {
     pub stream: crate::info::StreamName,
+    /// The stream has been reserved by DN but is not visible in Raft yet.
+    pub new_stream: bool,
     /// The extent that just filled, if this request is rolling over from it.
     pub sealed: Option<(ExtentId, crate::range::Filled)>,
     pub framing: crate::framing::Framing,
@@ -1512,6 +1514,7 @@ impl AppendIntent {
         payload.range_id(self.stream.range);
         payload.stream_id(self.stream.stream);
         payload.time_sec(self.stream.created);
+        payload.flag(self.new_stream);
         payload.flag(self.sealed.is_some());
         if let Some((extent, filled)) = self.sealed {
             payload.extent_id(extent);
@@ -1540,6 +1543,7 @@ impl AppendIntent {
             stream: payload.stream_id()?,
             created: payload.time_sec()?,
         };
+        let new_stream = payload.flag()?;
         let sealed = if payload.flag()? {
             Some((
                 payload.extent_id()?,
@@ -1556,6 +1560,7 @@ impl AppendIntent {
         payload.done()?;
         Ok(Self {
             stream,
+            new_stream,
             sealed,
             framing: metadata.framing,
             pieces: metadata.pieces,
