@@ -3,9 +3,9 @@
 //!
 //! Authorization does not exist yet, so what FE does today is forward and
 //! coordinate. A create or a lookup goes to a DN, and the DN goes on to an SN. An
-//! append takes three hops: the DN says which stream the object is, the SN says
-//! which extent that stream is appending to and where its stage is, and the
-//! primary instance takes the bytes.
+//! An append is routed by the DN to a stream, then by the SN to an extent and
+//! stage. A cached open extent can take the bytes directly; on rollover, FE sends
+//! metadata to SN and the primary EN fetches the retained payload from FE.
 //!
 //! **A forward holds nothing while it waits.** The request is handed on with the
 //! client's `Reply` attached to the answer, and the read loop goes back to reading.
@@ -18,6 +18,10 @@
 //! the write path, which it cannot do if every write consults it. Losing what is
 //! remembered costs one ask and nothing else, so an FE holding it is still an FE
 //! that holds no state.
+//!
+//! **One last-object route is a temporary cache while the broader FE design waits.**
+//! Once SN has confirmed its stream is open, another append to that path skips DN;
+//! an open extent then lets it skip SN too.
 
 use common::Result;
 use common::block::{Holds, expand, squeeze};
@@ -41,11 +45,11 @@ use common::routing;
 use common::server::{self, Process, Reply, Service};
 use common::time::TimeSec;
 use common::{
-    AppendBlock, AppendPiece, Arg, EnReceipt, Op, Receipt, Req, Resp, Status, StructWriter,
-    structure,
+    AppendBlock, AppendIntent, AppendPayloadMetadata, AppendPiece, Arg, EnReceipt, Op, Receipt,
+    Req, Resp, Status, StructWriter, structure,
 };
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SERVES: &[Op] = &[
@@ -72,6 +76,7 @@ const SERVES: &[Op] = &[
     Op::Scan,
     Op::Count,
     Op::TimeRange,
+    Op::FetchAppendPayload,
 ];
 
 /// What a DN can answer on its own. The rest of `SERVES` is here so that a client
@@ -174,7 +179,7 @@ struct Wanting {
     holds: Holds,
     tail: Vec<AppendPart>,
     tries: u32,
-    reply: Reply,
+    reply: Respond,
 }
 
 /// A one-shot continuation that can be shared between the seal and delete paths.
@@ -195,6 +200,12 @@ impl Respond {
     }
 }
 
+impl From<Reply> for Respond {
+    fn from(reply: Reply) -> Self {
+        Self::new(move |answer| reply.send(answer))
+    }
+}
+
 #[derive(Clone)]
 struct AppendPart {
     holds: Holds,
@@ -208,6 +219,12 @@ struct AppendPart {
 struct Stream {
     /// The extent appends are landing in.
     open: Option<Open>,
+    /// Whether the current extent is known to have sealed. `None` means FE has not
+    /// learned about a current extent yet; an open extent is never guessed from a
+    /// stale route.
+    extent_sealed: Option<bool>,
+    /// The last seal FE learned, including the totals SN needs to roll it over.
+    last_sealed: Option<(ExtentId, Filled)>,
     /// Extents that have sealed, so a read knows where a record lives without asking
     /// the SN. Learned two ways: by being the one to report a seal, and from a read
     /// the SN answered — since an SN naming a sealed extent says how much it holds.
@@ -230,11 +247,13 @@ enum Plan {
 
 impl Stream {
     /// Cache the last extent's own count after an explicit seal.
-    fn seal_open(&mut self, records: ERoff) {
+    fn seal_open(&mut self, filled: Filled) {
         if let Some(mut old) = self.open.take() {
-            old.records = records;
+            old.records = filled.records;
+            self.last_sealed = Some((old.id, filled));
             self.remember(old);
         }
+        self.extent_sealed = Some(true);
     }
 
     /// Decide what an append should do, and record what the decision implies.
@@ -244,8 +263,18 @@ impl Stream {
     /// those records skip the SN afterwards.
     fn plan(&mut self, sealed: Option<(ExtentId, ERoff)>) -> Plan {
         let stale = sealed.map(|(id, _)| id);
+        if self.extent_sealed == Some(true) && sealed.is_none() {
+            return match &self.getting {
+                Some(_) => Plan::Join,
+                None => {
+                    self.getting = Some(Vec::new());
+                    Plan::Ask
+                }
+            };
+        }
         if self.open.is_some() && self.open.as_ref().map(|open| open.id) != stale {
             // Either nothing has filled, or somebody has already replaced what did.
+            self.extent_sealed = Some(false);
             return Plan::Use;
         }
         if let Some((id, records)) = sealed
@@ -253,6 +282,7 @@ impl Stream {
         {
             open.records = records;
             self.remember(open);
+            self.extent_sealed = Some(true);
         }
         match &self.getting {
             Some(_) => Plan::Join,
@@ -279,11 +309,26 @@ impl Stream {
 
 struct FE {
     config: FEConfig,
+    /// Temporary one-entry path-to-stream cache, not the broader FE cache design.
+    /// A known open stream can skip DN; sealed or unknown routes cannot.
+    last_object: Mutex<Option<(String, ObjectRoute)>>,
+    /// Payloads remain available for an EN retry until the append response returns.
+    append_payloads: Mutex<HashMap<u64, Vec<Vec<u8>>>>,
+    next_append_ticket: AtomicU64,
+    /// The first nonempty append after FE creates an object is sent through SN,
+    /// allowing the selected EN to fetch its payload before the next FE request.
+    newly_created_streams: Mutex<HashSet<StreamName>>,
     /// Per `(RangeId, StreamId)`.
     /// Keyed by the stream's whole name (#109), which is also what the SN keys by — so a
     /// recycled id in a later second cannot find a cached open extent belonging to the old
     /// stream (`A-NAME-IS-NEVER-REMINTED-IN-ITS-OWN-SECOND`).
     streams: Mutex<HashMap<StreamName, Stream>>,
+}
+
+#[derive(Clone, Copy)]
+struct ObjectRoute {
+    located: Located,
+    stream_sealed: Option<bool>,
 }
 
 impl Service for FE {
@@ -308,6 +353,9 @@ impl Service for FE {
     }
 
     fn handle(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
+        if request.op() == Op::FetchAppendPayload {
+            return self.fetch_append_payload(&request, reply);
+        }
         match request.op() {
             Op::SoftDeleteObject | Op::DeleteObject => {
                 return self.delete_after_seal(process, &request, reply);
@@ -343,6 +391,43 @@ impl Service for FE {
 }
 
 impl FE {
+    fn remember_object(&self, path: &str, located: Located, stream_sealed: Option<bool>) {
+        *self.last_object.lock().expect("last object route") =
+            Some((path.to_owned(), ObjectRoute { located, stream_sealed }));
+    }
+
+    fn note_object_stream(&self, path: &str, stream: StreamName, sealed: bool) {
+        let mut last = self.last_object.lock().expect("last object route");
+        if let Some((cached_path, route)) = last.as_mut()
+            && cached_path == path
+            && route.located.stream == stream
+        {
+            route.stream_sealed = Some(sealed);
+        }
+    }
+
+    fn note_extent(&self, stream: StreamName, sealed: bool) {
+        if let Some(cached) = self.streams.lock().expect("streams").get_mut(&stream) {
+            cached.extent_sealed = Some(sealed);
+        }
+    }
+
+    fn forget_object(&self, path: &str) {
+        let mut last = self.last_object.lock().expect("last object route");
+        if last.as_ref().is_some_and(|(cached_path, _)| cached_path == path) {
+            *last = None;
+        }
+    }
+
+    fn forget_object_stream(&self, path: &str, stream: StreamName) {
+        let mut last = self.last_object.lock().expect("last object route");
+        if last.as_ref().is_some_and(|(cached_path, route)| {
+            cached_path == path && route.located.stream == stream
+        }) {
+            *last = None;
+        }
+    }
+
     /// Force the current tail extent closed, then close its stream and record the
     /// final stream count at the DN. This is deliberately separate from extent
     /// filling: an object may be closed while its last extent is only partly full.
@@ -401,15 +486,23 @@ impl FE {
                 let reply = Respond::new(move |answer| reply.send(answer));
                 let process = Arc::clone(process);
                 let process_for_delete = Arc::clone(&process);
+                let fe_for_done = Arc::clone(fe);
+                let path_for_delete = path.clone();
                 let done = Respond::new(move |answer| {
                     if answer.status != Status::Ok {
                         return reply.send(answer);
                     }
                     let dn = format!("DN{}", located.dn);
+                    let fe_for_delete = Arc::clone(&fe_for_done);
+                    let deleted_path = path_for_delete.clone();
                     let reply_on_error = reply.clone();
                     if let Err(error) =
-                        process_for_delete
-                            .ask(&dn, &delete_request, move |answer| reply.send(answer))
+                        process_for_delete.ask(&dn, &delete_request, move |answer| {
+                            if answer.status == Status::Ok {
+                                fe_for_delete.forget_object(&deleted_path);
+                            }
+                            reply.send(answer);
+                        })
                     {
                         reply_on_error.send(Resp::error(Status::Internal, error.to_string()));
                     }
@@ -598,6 +691,7 @@ impl FE {
         let reply_on_error = reply.clone();
         if let Err(error) = process.ask(&dn, &ask, move |answer| {
             if answer.status == Status::Ok {
+                fe.note_object_stream(&path_for_callback, located.stream, true);
                 reply.send(after.unwrap_or(answer));
             } else {
                 fe.abort_dn_gate(&process_for_callback, located, &path_for_callback);
@@ -737,8 +831,9 @@ impl FE {
                 }
             };
             if let Some(state) = fe.streams.lock().expect("streams").get_mut(&stream) {
-                state.seal_open(filled.records);
+                state.seal_open(filled);
             }
+            fe.note_object_stream(&path, stream, true);
             fe.finish_dn_seal(&callback_process, path, located, done, reply, after);
         }) {
             logw!("could not reach an SN", "sn {sn},{error}");
@@ -750,7 +845,103 @@ impl FE {
         }
     }
     fn new(config: FEConfig) -> FE {
-        FE { config, streams: Mutex::new(HashMap::new()) }
+        FE {
+            config,
+            last_object: Mutex::new(None),
+            append_payloads: Mutex::new(HashMap::new()),
+            next_append_ticket: AtomicU64::new(1),
+            newly_created_streams: Mutex::new(HashSet::new()),
+            streams: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn fetch_append_payload(&self, request: &Req, reply: Reply) {
+        let (mut payload, rest) =
+            match structure(&request.args(), Op::FetchAppendPayload, "an append payload fetch") {
+                Ok(value) => value,
+                Err(error) => {
+                    return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                }
+            };
+        let ticket = match payload.number_u64() {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+            }
+        };
+        if !rest.is_empty() || payload.done().is_err() {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "an append payload fetch has trailing arguments",
+            ));
+        }
+        let payloads = self.append_payloads.lock().expect("FE append payloads");
+        let Some(pieces) = payloads.get(&ticket) else {
+            return reply.send(Resp::error(Status::NotFound, "append payload ticket expired"));
+        };
+        let mut response = StructWriter::new();
+        response.number_u32(pieces.len() as u32);
+        for piece in pieces {
+            response.bytes(piece);
+        }
+        reply.send(Resp::from_args(Status::Ok, vec![response.finish(Op::AppendPayloadResp)]));
+    }
+
+    fn retain_append_payload_parts(&self, first: &AppendPart, tail: &[AppendPart]) -> u64 {
+        let ticket = self.next_append_ticket.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(ticket, 0, "FE append payload ticket wrapped");
+        let payloads = std::iter::once(&first.body)
+            .chain(tail.iter().map(|part| &part.body))
+            .cloned()
+            .collect();
+        let old = self.append_payloads.lock().expect("FE append payloads").insert(ticket, payloads);
+        assert!(old.is_none(), "FE append payload ticket reused");
+        ticket
+    }
+
+    fn append_payload_metadata(
+        &self,
+        process: &Process,
+        wanting: &Wanting,
+    ) -> (u64, AppendPayloadMetadata) {
+        self.append_payload_metadata_for_parts(
+            process,
+            wanting.framing,
+            wanting.flags.seal(),
+            &AppendPart { holds: wanting.holds, crc: wanting.crc, body: wanting.body.clone() },
+            &wanting.tail,
+        )
+    }
+
+    fn append_payload_metadata_for_parts(
+        &self,
+        process: &Process,
+        framing: Framing,
+        seal_after: bool,
+        first: &AppendPart,
+        tail: &[AppendPart],
+    ) -> (u64, AppendPayloadMetadata) {
+        let ticket = self.retain_append_payload_parts(first, tail);
+        let pieces = std::iter::once((&first.holds, first.crc))
+            .chain(tail.iter().map(|part| (&part.holds, part.crc)))
+            .map(|(holds, crc)| AppendPiece { holds: *holds, crc, bytes: Vec::new() })
+            .collect();
+        (
+            ticket,
+            AppendPayloadMetadata {
+                framing: framing.storage(),
+                pieces,
+                seal_after,
+                fe: process.identity().to_owned(),
+                ticket,
+            },
+        )
+    }
+
+    fn discard_append_payload(&self, metadata: Option<&AppendPayloadMetadata>) {
+        if let Some(metadata) = metadata {
+            self.append_payloads.lock().expect("FE append payloads").remove(&metadata.ticket);
+        }
     }
 
     /// What a DN says an object is. Every coordinated operation starts here,
@@ -764,7 +955,7 @@ impl FE {
         reply: Reply,
         then: impl FnOnce(&Arc<FE>, &Arc<Process>, Located, Reply) + Send + 'static,
     ) {
-        self.resolve_flags(process, path, expect, make, AppendFlags::default(), reply, then)
+        self.resolve_flags(process, path, expect, make, AppendFlags::default(), None, reply, then)
     }
 
     fn resolve_flags(
@@ -774,10 +965,23 @@ impl FE {
         expect: Expecting,
         make: Option<Framing>,
         flags: AppendFlags,
+        initial_append: Option<AppendPayloadMetadata>,
         reply: Reply,
         then: impl FnOnce(&Arc<FE>, &Arc<Process>, Located, Reply) + Send + 'static,
     ) {
-        self.resolving(process, path, None, expect, make, flags, true, false, reply, then)
+        self.resolving(
+            process,
+            path,
+            None,
+            expect,
+            make,
+            flags,
+            true,
+            false,
+            initial_append,
+            reply,
+            then,
+        )
     }
 
     /// Look up the specific stream holding an object-local record number (`ORoff`),
@@ -802,6 +1006,7 @@ impl FE {
             AppendFlags::default(),
             false,
             include,
+            None,
             reply,
             then,
         )
@@ -829,6 +1034,7 @@ impl FE {
         flags: AppendFlags,
         again: bool,
         include: bool,
+        initial_append: Option<AppendPayloadMetadata>,
         reply: Reply,
         then: impl FnOnce(&Arc<FE>, &Arc<Process>, Located, Reply) + Send + 'static,
     ) {
@@ -838,7 +1044,10 @@ impl FE {
         // DN. Appends reported success and landed in three unrelated streams (§17.30).
         let dn = match process.owner(ServiceKind::Dn, path) {
             Ok(dn) => dn,
-            Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
+            Err(e) => {
+                self.discard_append_payload(initial_append.as_ref());
+                return reply.send(Resp::error(Status::Internal, e.to_string()));
+            }
         };
 
         let fe = Arc::clone(self);
@@ -848,36 +1057,64 @@ impl FE {
         // only tier that can see the path point somewhere new (§17.36).
         let ask = with_read_soft_deleted(object_lookup(&path, record, expect), include);
         let named = dn.to_string();
+        let ticket_for_error = initial_append.as_ref().map(|metadata| metadata.ticket);
+        let fe_for_error = Arc::clone(self);
         let asked = process.ask(&dn, &ask, move |answer| {
+            let mut initial_append = initial_append;
             // An append may make the object it is appending to, which is one more
             // hop and only on the first append.
             if let (Status::NotFound, Some(framing)) = (answer.status, make) {
                 return make_object(
-                    &fe, &onward, &named, &path, framing, flags, again, reply, then,
+                    &fe,
+                    &onward,
+                    &named,
+                    &path,
+                    framing,
+                    flags,
+                    again,
+                    initial_append.take(),
+                    reply,
+                    then,
                 );
             }
             if answer.status != Status::Ok {
+                fe.discard_append_payload(initial_append.as_ref());
                 return reply.send(answer);
             }
             let Some(located) = Located::of(answer.args()) else {
+                fe.discard_append_payload(initial_append.as_ref());
                 return reply
                     .send(Resp::error(Status::Internal, "that answer did not describe an object"));
             };
             // A create takes the name first and names the stream afterwards, so a
             // zero here is an object caught between the two.
             if located.stream.stream.is_none() {
+                fe.discard_append_payload(initial_append.as_ref());
                 return reply
                     .send(Resp::error(Status::Internal, format!("{path} has no stream yet")));
             }
             if flags.require_new() || flags.overwrite() {
                 let framing = make.unwrap_or(located.framing);
                 return make_object(
-                    &fe, &onward, &named, &path, framing, flags, false, reply, then,
+                    &fe,
+                    &onward,
+                    &named,
+                    &path,
+                    framing,
+                    flags,
+                    false,
+                    initial_append.take(),
+                    reply,
+                    then,
                 );
             }
+            fe.discard_append_payload(initial_append.as_ref());
             then(&fe, &onward, located, reply);
         });
         if let Err(e) = asked {
+            if let Some(ticket) = ticket_for_error {
+                fe_for_error.append_payloads.lock().expect("FE append payloads").remove(&ticket);
+            }
             logw!("could not reach a DN", "dn {dn},{e}");
         }
     }
@@ -895,41 +1132,94 @@ impl FE {
             };
         let AppendPart { holds, crc, body } = first;
         reply.about(format_args!("{path},bytes {},logical {}", body.len(), holds.logical));
+        let cached = if !expect.asked()
+            && !flags.require_exists()
+            && !flags.require_new()
+            && !flags.overwrite()
+        {
+            self.last_object.lock().expect("last object route").as_ref().and_then(
+                |(cached_path, route)| {
+                    (cached_path == &path && route.stream_sealed == Some(false))
+                        .then_some(route.located)
+                },
+            )
+        } else {
+            None
+        };
+        if let Some(located) = cached {
+            return self.append_to_located(
+                process, path, located, framing, flags, holds, crc, body, tail, reply,
+            );
+        }
         let named = path.clone();
+        let first_part = AppendPart { holds, crc, body: body.clone() };
+        let (_, initial_append) = self.append_payload_metadata_for_parts(
+            process,
+            framing,
+            flags.seal(),
+            &first_part,
+            &tail,
+        );
         self.resolve_flags(
             process,
             &path,
             expect,
             Some(framing),
             flags,
+            Some(initial_append),
             reply,
             move |fe, process, located, reply| {
-                // The object's own framing wins, and a writer that disagrees about it is
-                // writing records the object cannot hold.
-                if located.framing != framing {
-                    return reply.send(Resp::error(
-                        Status::BadRequest,
-                        format!(
-                            "that object is framed {} because it was made that way, not {framing}",
-                            located.framing
-                        ),
-                    ));
-                }
-                let wanting = Wanting {
-                    path: named,
-                    located,
-                    framing,
-                    flags,
-                    crc,
-                    body,
-                    holds,
-                    tail,
-                    tries: TRIES,
-                    reply,
-                };
-                fe.somewhere(process, wanting, None);
+                fe.remember_object(&named, located, None);
+                fe.append_to_located(
+                    process, named, located, framing, flags, holds, crc, body, tail, reply,
+                );
             },
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_to_located(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        path: String,
+        located: Located,
+        framing: Framing,
+        flags: AppendFlags,
+        holds: Holds,
+        crc: u64,
+        body: Vec<u8>,
+        tail: Vec<AppendPart>,
+        reply: impl Into<Respond>,
+    ) {
+        let reply = reply.into();
+        // The object's own framing wins, and a writer that disagrees about it is
+        // writing records the object cannot hold.
+        if located.framing != framing {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                format!(
+                    "that object is framed {} because it was made that way, not {framing}",
+                    located.framing
+                ),
+            ));
+        }
+        let stream_name = located.stream;
+        let wanting =
+            Wanting { path, located, framing, flags, crc, body, holds, tail, tries: TRIES, reply };
+        let created_stream =
+            self.newly_created_streams.lock().expect("newly created streams").remove(&stream_name);
+        let sealed = if created_stream {
+            None
+        } else {
+            self.streams.lock().expect("streams").get(&stream_name).and_then(|stream| {
+                if stream.extent_sealed == Some(true) { stream.last_sealed } else { None }
+            })
+        };
+        if created_stream || sealed.is_some() {
+            self.append_via_sn(process, wanting, sealed);
+        } else {
+            self.somewhere(process, wanting, None);
+        }
     }
 
     /// Find this append somewhere to go, and go there.
@@ -1010,9 +1300,25 @@ impl FE {
             let stream = streams.entry(key).or_default();
             if let Some(extent) = &extent {
                 stream.open = Some(extent.clone());
+                stream.extent_sealed = Some(false);
+            } else if answer.status == Status::Sealed {
+                stream.extent_sealed = Some(true);
             }
             stream.getting.take().unwrap_or_default()
         };
+
+        if extent.is_some() || answer.status == Status::Sealed {
+            let stream_sealed = answer.status == Status::Sealed;
+            for waiting in &waiting {
+                self.note_object_stream(&waiting.path, key, stream_sealed);
+            }
+            self.note_object_stream(&wanting.path, key, stream_sealed);
+        } else {
+            for waiting in &waiting {
+                self.forget_object_stream(&waiting.path, key);
+            }
+            self.forget_object_stream(&wanting.path, key);
+        }
 
         // Whoever was waiting wanted exactly what this answer says, so they are
         // resumed the same way — including the awkward ones, since a full stream or a
@@ -1073,11 +1379,20 @@ impl FE {
         let asked = process.ask(&identity, &ask, move |answer| {
             if answer.status == Status::Ok {
                 stage_metadata_pending.store(false, Ordering::Release);
+                fe.note_extent(located.stream, flags.seal());
+                // The EN confirms the extent seal, not the SN's stream seal. Keep
+                // the stream open in the route cache until SealStream succeeds.
+                fe.note_object_stream(&path, located.stream, false);
             }
             if answer.status == Status::Sealed {
+                fe.note_extent(located.stream, true);
+                fe.note_object_stream(&path, located.stream, false);
                 let wanting =
                     Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply };
                 return fe.after_seal(&onward, wanting, open, answer);
+            }
+            if answer.status != Status::Ok {
+                fe.forget_object_stream(&path, located.stream);
             }
             let _ = (framing, crc, tries);
             if answer.status == Status::Ok && flags.seal() {
@@ -1142,7 +1457,88 @@ impl FE {
             ));
         }
         wanting.tries -= 1;
-        self.somewhere(process, wanting, Some((open.id, came_to)));
+        if let Some(state) = self.streams.lock().expect("streams").get_mut(&wanting.located.stream)
+        {
+            if state.open.as_ref().is_some_and(|current| current.id == open.id) {
+                state.seal_open(came_to);
+            }
+        }
+        self.append_via_sn(process, wanting, Some((open.id, came_to)));
+    }
+
+    /// The extent has filled, or the caller has a newly created stream. Send only
+    /// append metadata through the SN. Its primary EN fetches the retained pieces
+    /// directly from this FE and returns the durable receipt through the SN.
+    fn append_via_sn(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        wanting: Wanting,
+        sealed: Option<(ExtentId, Filled)>,
+    ) {
+        let (ticket, metadata) = self.append_payload_metadata(process, &wanting);
+        let intent = AppendIntent {
+            stream: wanting.located.stream,
+            sealed,
+            framing: metadata.framing,
+            pieces: metadata.pieces,
+            seal_after: metadata.seal_after,
+            fe: metadata.fe,
+            ticket: metadata.ticket,
+        };
+        let identity = format!("SN{}", wanting.located.sn);
+        let fe = Arc::clone(self);
+        let onward = Arc::clone(process);
+        let named = identity.clone();
+        let failed_reply = wanting.reply.clone();
+        if let Err(error) = process.ask(&identity, &intent.request(), move |answer| {
+            fe.append_payloads.lock().expect("FE append payloads").remove(&ticket);
+            if answer.status == Status::Sealed {
+                return fe.after_stream(&onward, wanting, answer);
+            }
+            if answer.status != Status::Ok {
+                return wanting.reply.send(answer);
+            }
+            let Some(placement) = answer.args().first() else {
+                return wanting
+                    .reply
+                    .send(Resp::error(Status::Internal, "SN append returned no extent"));
+            };
+            let Some(open) =
+                Open::of(wanting.located.sn, wanting.framing, std::slice::from_ref(placement))
+            else {
+                return wanting.reply.send(Resp::error(
+                    Status::Internal,
+                    "SN append returned an invalid extent placement",
+                ));
+            };
+            let en_answer = Resp::from_args(Status::Ok, answer.args()[1..].to_vec());
+            let receipt_answer = receipt(&wanting.located, &open, en_answer.clone());
+            if receipt_answer.status != Status::Ok {
+                return wanting.reply.send(receipt_answer);
+            }
+            open.stage_metadata_pending.store(false, Ordering::Release);
+            {
+                let mut streams = fe.streams.lock().expect("streams");
+                let stream = streams.entry(wanting.located.stream).or_default();
+                stream.open = Some(open.clone());
+                stream.extent_sealed = Some(false);
+                if wanting.flags.seal()
+                    && let Ok((_, Some(filled))) = EnReceipt::read_with_seal(en_answer.args())
+                {
+                    stream.seal_open(filled);
+                    fe.note_object_stream(&wanting.path, wanting.located.stream, false);
+                }
+            }
+            if wanting.flags.seal() {
+                fe.note_extent(wanting.located.stream, true);
+            }
+            fe.note_object_stream(&wanting.path, wanting.located.stream, false);
+            wanting.reply.send(receipt_answer);
+        }) {
+            self.append_payloads.lock().expect("FE append payloads").remove(&ticket);
+            logw!("could not reach an SN", "sn {named},{error}");
+            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        }
     }
 
     /// The stream is full. The DN gives the object another, carrying on from where
@@ -1157,10 +1553,12 @@ impl FE {
                 ));
             }
         };
+        let (ticket, metadata) = self.append_payload_metadata(process, &wanting);
         let Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply } =
             wanting;
         // Nothing may hand out an extent of a stream that will take no more, and what
         // is remembered about it is no use to an append either.
+        self.note_object_stream(&path, located.stream, true);
         self.streams.lock().expect("streams").remove(&located.stream);
 
         let dn = format!("DN{}", located.dn);
@@ -1168,15 +1566,19 @@ impl FE {
         payload.text(&path);
         payload.stream_id(located.stream.stream);
         done.write(&mut payload);
+        payload.flag(true);
+        metadata.write_to(&mut payload);
         let ask = Req::new(Op::ExtendObject).structure(payload);
         let fe = Arc::clone(self);
         let onward = Arc::clone(process);
         let named = dn.to_string();
+        let failed_reply = reply.clone();
         let asked = process.ask(&dn, &ask, move |answer| {
+            fe.append_payloads.lock().expect("FE append payloads").remove(&ticket);
             if answer.status != Status::Ok {
                 return reply.send(answer);
             }
-            let Some(next) = Located::of(answer.args()) else {
+            let Some((next, rest)) = Located::of_first(answer.args()) else {
                 return reply.send(Resp::error(Status::Internal, "that extension named no stream"));
             };
             if next.stream == located.stream {
@@ -1185,22 +1587,51 @@ impl FE {
                     format!("{path} was extended and is still on stream {}", next.stream),
                 ));
             }
-            let wanting = Wanting {
-                path,
-                located: next,
-                framing,
-                flags,
-                crc,
-                body,
-                holds,
-                tail,
-                tries,
-                reply,
+            let Some(placement) = rest.first() else {
+                // Another append extended the object while this request was
+                // parked on DN's append gate. DN's wakeup describes the new
+                // stream, but only the request that opened it carries an EN
+                // receipt. Retry this payload against the now-current stream.
+                return fe.append_to_located(
+                    &onward, path, next, framing, flags, holds, crc, body, tail, reply,
+                );
             };
-            fe.somewhere(&onward, wanting, None);
+            let Some(open) = Open::of(next.sn, next.framing, std::slice::from_ref(placement))
+            else {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "the extended append returned an invalid extent placement",
+                ));
+            };
+            let en_answer = Resp::from_args(Status::Ok, rest[1..].to_vec());
+            let receipt_answer = receipt(&next, &open, en_answer.clone());
+            if receipt_answer.status != Status::Ok {
+                return reply.send(receipt_answer);
+            }
+            open.stage_metadata_pending.store(false, Ordering::Release);
+            {
+                let mut streams = fe.streams.lock().expect("streams");
+                let stream = streams.entry(next.stream).or_default();
+                stream.open = Some(open.clone());
+                stream.extent_sealed = Some(false);
+                if flags.seal()
+                    && let Ok((_, Some(filled))) = EnReceipt::read_with_seal(en_answer.args())
+                {
+                    stream.seal_open(filled);
+                }
+            }
+            if flags.seal() {
+                fe.note_extent(next.stream, true);
+            }
+            fe.remember_object(&path, next, Some(false));
+            fe.note_object_stream(&path, next.stream, false);
+            let _ = (framing, crc, body, holds, tail, tries);
+            reply.send(receipt_answer);
         });
         if let Err(e) = asked {
             logw!("could not reach a DN", "dn {named},{e}");
+            self.append_payloads.lock().expect("FE append payloads").remove(&ticket);
+            failed_reply.send(Resp::error(Status::Internal, e.to_string()));
         }
     }
 
@@ -1665,6 +2096,7 @@ fn make_object(
     framing: Framing,
     flags: AppendFlags,
     again: bool,
+    initial_append: Option<AppendPayloadMetadata>,
     reply: Reply,
     then: impl FnOnce(&Arc<FE>, &Arc<Process>, Located, Reply) + Send + 'static,
 ) {
@@ -1679,12 +2111,24 @@ fn make_object(
     payload.text("");
     payload.flag(false);
     flags.write(&mut payload);
+    // AppendFlags normally omits its zero byte. This request appends an optional
+    // payload-metadata field, so make the flag boundary explicit before it.
+    if flags.bits() == 0 {
+        payload.number_u8(0);
+    }
+    payload.flag(initial_append.is_some());
+    if let Some(metadata) = &initial_append {
+        metadata.write_to(&mut payload);
+    }
     let ask = Req::new(Op::CreateObject).structure(payload);
     let fe = Arc::clone(fe);
     let onward = Arc::clone(process);
     let named = dn.to_string();
     let path = path.to_string();
+    let ticket_for_error = initial_append.as_ref().map(|metadata| metadata.ticket);
+    let fe_for_error = Arc::clone(&fe);
     let asked = process.ask(dn, &ask, move |answer| {
+        let mut initial_append = initial_append;
         // Somebody else made it first. For a create that is the answer; for an
         // append it is only a reason to look again.
         if answer.status == Status::BadRequest && again && !flags.require_new() {
@@ -1699,22 +2143,91 @@ fn make_object(
                 flags,
                 false,
                 false,
+                initial_append.take(),
                 reply,
                 then,
             );
         }
         if answer.status != Status::Ok {
+            fe.discard_append_payload(initial_append.as_ref());
             return reply.send(answer);
         }
-        let Some(located) = Located::of(answer.args()) else {
-            return reply.send(Resp::error(Status::Internal, "that create made no object"));
+        let (located, rest) = if initial_append.is_some() {
+            match Located::of_first(answer.args()) {
+                Some(result) => result,
+                None => {
+                    fe.discard_append_payload(initial_append.as_ref());
+                    return reply.send(Resp::error(Status::Internal, "that create made no object"));
+                }
+            }
+        } else {
+            match Located::of(answer.args()) {
+                Some(located) => (located, &[][..]),
+                None => {
+                    return reply.send(Resp::error(Status::Internal, "that create made no object"));
+                }
+            }
         };
         if located.stream.stream.is_none() {
+            fe.discard_append_payload(initial_append.as_ref());
             return reply.send(Resp::error(Status::Internal, "that object has no stream"));
         }
+        if let Some(metadata) = initial_append.take() {
+            fe.discard_append_payload(Some(&metadata));
+            if metadata.payload_len() == 0 {
+                if !rest.is_empty() {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "an empty create unexpectedly returned an extent",
+                    ));
+                }
+                fe.remember_object(&path, located, Some(false));
+                fe.note_object_stream(&path, located.stream, false);
+                return reply.send(answer);
+            }
+            let Some(placement) = rest.first() else {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "the created append returned no extent placement",
+                ));
+            };
+            let Some(open) = Open::of(located.sn, framing, std::slice::from_ref(placement)) else {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "the created append returned an invalid extent placement",
+                ));
+            };
+            let en_answer = Resp::from_args(Status::Ok, rest[1..].to_vec());
+            let receipt_answer = receipt(&located, &open, en_answer.clone());
+            if receipt_answer.status != Status::Ok {
+                return reply.send(receipt_answer);
+            }
+            open.stage_metadata_pending.store(false, Ordering::Release);
+            {
+                let mut streams = fe.streams.lock().expect("streams");
+                let stream = streams.entry(located.stream).or_default();
+                stream.open = Some(open.clone());
+                stream.extent_sealed = Some(false);
+                if flags.seal()
+                    && let Ok((_, Some(filled))) = EnReceipt::read_with_seal(en_answer.args())
+                {
+                    stream.seal_open(filled);
+                }
+            }
+            if flags.seal() {
+                fe.note_extent(located.stream, true);
+            }
+            fe.remember_object(&path, located, Some(false));
+            fe.note_object_stream(&path, located.stream, false);
+            return reply.send(receipt_answer);
+        }
+        fe.newly_created_streams.lock().expect("newly created streams").insert(located.stream);
         then(&fe, &onward, located, reply);
     });
     if let Err(e) = asked {
+        if let Some(ticket) = ticket_for_error {
+            fe_for_error.append_payloads.lock().expect("FE append payloads").remove(&ticket);
+        }
         logw!("could not reach a DN", "dn {named},{e}");
     }
 }
@@ -1914,15 +2427,23 @@ struct Located {
 
 impl Located {
     fn of(args: &[Arg]) -> Option<Located> {
+        let (located, rest) = Self::of_first(args)?;
+        rest.is_empty().then_some(located)
+    }
+
+    fn of_first(args: &[Arg]) -> Option<(Located, &[Arg])> {
         let (described, rest) = Described::of_args(args).ok()?;
         let described = described?;
-        rest.is_empty().then_some(Located {
-            dn: described.dn,
-            stream: described.stream,
-            sn: described.sn,
-            framing: described.framing,
-            first_record: described.first_record,
-        })
+        Some((
+            Located {
+                dn: described.dn,
+                stream: described.stream,
+                sn: described.sn,
+                framing: described.framing,
+                first_record: described.first_record,
+            },
+            rest,
+        ))
     }
 }
 
@@ -2641,7 +3162,7 @@ mod tests {
     fn explicit_sealing_caches_only_the_last_extents_record_count() {
         for first in [100, (1 << 32) + 100] {
             let mut stream = Stream { open: Some(extent(2, first)), ..Stream::default() };
-            stream.seal_open(ERoff::new(20));
+            stream.seal_open(Filled { records: ERoff::new(20), ..Filled::default() });
             assert!(stream.open.is_none());
             assert_eq!(stream.sealed[0].records, ERoff::new(20));
             assert!(stream.holding(SRoff::new(first)).is_some());

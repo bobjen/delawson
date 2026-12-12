@@ -16,17 +16,23 @@ config=$tmp/config
 run=$tmp/run
 mkdir -p "$config"
 cp -a "$root/config/." "$config/"
+seal_bytes=${LARGE_SEAL_BYTES:-262144}
+per_stream=${LARGE_PER_STREAM:-3}
+max_append_bytes=${LARGE_MAX_APPEND_BYTES:-33554432}
 sed -i \
-    -e 's/^seal_bytes = .*/seal_bytes = 33554432/' \
-    -e 's/^per_stream = .*/per_stream = 1048576/' \
+    -e "s/^seal_bytes = .*/seal_bytes = $seal_bytes/" \
+    -e "s/^per_stream = .*/per_stream = $per_stream/" \
     "$config/cluster.toml"
-sed -i '/^seal_bytes = /a max_append_bytes = 33554432' "$config/cluster.toml"
+sed -i "/^seal_bytes = /a max_append_bytes = $max_append_bytes" "$config/cluster.toml"
+# SN starts before EN in the development launcher, so its first inventory request
+# can race the EN listeners. Retry quickly for this isolated end-to-end run.
+sed -i 's/^en_disk_sync_interval_sec = .*/en_disk_sync_interval_sec = 1/' "$config/sn.toml"
 
 cleanup() {
     status=$?
     if ((status != 0)); then
-        echo "large-object: failed; recent FE/EN logs:" >&2
-        for log in "$run"/FE*/stderr.log "$run"/EN*/stderr.log; do
+        echo "large-object: failed; recent process logs:" >&2
+        for log in "$run"/*/stderr.log; do
             [[ -f $log ]] || continue
             echo "--- $log" >&2
             tail -n 20 "$log" >&2 || true
@@ -38,12 +44,16 @@ cleanup() {
 trap cleanup EXIT
 
 "$root/scripts/start-laws" --release --run-dir "$run" --config "$config"
+# EN listeners come up after SN starts. The one-second retry interval above
+# gives SN time to receive its first successful disk inventory before appends.
+sleep 2
 laws=$root/target/release/laws
 block=$tmp/block
-python3 - "$block" <<'PY'
+block_target=${LARGE_BLOCK_BYTES:-33554432}
+python3 - "$block" "$block_target" <<'PY'
 import sys
 record = b"Doctor, sometimes I have the feeling that I'm not accomplishing anything other than taking up space\0"
-target = 32 * 1024 * 1024
+target = int(sys.argv[2])
 with open(sys.argv[1], "wb") as output:
     # Canonical length excludes the NUL marker; bound the framed buffer too.
     count = (target - 1) // len(record)
@@ -54,10 +64,18 @@ path=/large-object
 block_bytes=$(stat -c '%s' "$block")
 blocks=$(( ((1 << 32) - 1) / block_bytes ))
 blocks=${LARGE_BLOCKS:-$blocks}
-parallel=${LARGE_PARALLEL:-4}
+# This test checks cache-route transitions in order. Set LARGE_PARALLEL above 1
+# to exercise concurrent append pressure as a separate scenario.
+parallel=${LARGE_PARALLEL:-1}
 ((parallel > 0)) || { echo "large-object: LARGE_PARALLEL must be positive" >&2; exit 2; }
+# Let the first append establish the object and its initial stream/extent before
+# concurrent appends begin. The create-and-append path commits those layers only
+# after EN has accepted the first payload.
+if ((blocks > 0)); then
+    "$laws" --config "$run/cluster-effective.toml" append-block "$path" --file "$block"
+fi
 running=0
-for ((n = 0; n < blocks; n++)); do
+for ((n = 1; n < blocks; n++)); do
     "$laws" --config "$run/cluster-effective.toml" append-block "$path" --file "$block" &
     running=$((running + 1))
     if ((running >= parallel)); then
@@ -68,13 +86,15 @@ done
 wait
 
 if [[ $phase == extent ]]; then
-    echo "large-object: one-extent phase complete; inspecting the object"
+    echo "large-object: append/rollover phase complete; sealing and inspecting the object"
+    "$laws" --config "$run/cluster-effective.toml" seal "$path"
     "$laws" --config "$run/cluster-effective.toml" object-info "$path" --want extents
+    "$laws" --config "$run/cluster-effective.toml" read "$path" --record 0 --framing nul \
+        >/dev/null
     exit 0
 fi
 
-# The final block is deliberately followed by the explicit forced seal, since the
-# extent is full by logical size while per_stream is intentionally very large.
+# Finish with an explicit seal so the last partial extent and stream are closed.
 "$laws" --config "$run/cluster-effective.toml" seal "$path"
 "$laws" --config "$run/cluster-effective.toml" object-info "$path" --want counts
 

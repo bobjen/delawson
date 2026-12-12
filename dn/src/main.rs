@@ -33,7 +33,9 @@ use common::range::{Detail, Want};
 use common::routing;
 use common::server::{self, Process, Reply, Service};
 use common::time::TimeSec;
-use common::{Arg, Op, Req, Resp, Status, StructWriter, structure};
+use common::{
+    AppendIntent, AppendPayloadMetadata, Arg, Op, Req, Resp, Status, StructWriter, structure,
+};
 #[cfg(test)]
 use parking_lot::{
     MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLockReadGuard, RwLockWriteGuard,
@@ -2796,6 +2798,18 @@ impl DN {
             Ok(flags) => flags,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
+        let append = if payload.remaining() == 0 {
+            None
+        } else {
+            match payload.flag() {
+                Ok(true) => match AppendPayloadMetadata::read_from(&mut payload) {
+                    Ok(append) => Some(append),
+                    Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+                },
+                Ok(false) => None,
+                Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+            }
+        };
         if let Err(e) = payload.done() {
             return reply.send(Resp::error(Status::BadRequest, e.to_string()));
         }
@@ -2817,6 +2831,7 @@ impl DN {
                 Some(args) => Resp::from_args(Status::Ok, args).id(0),
                 None => Resp::error(Status::Internal, format!("{name} went missing")),
             }),
+            append,
             reply,
         );
     }
@@ -2862,6 +2877,7 @@ impl DN {
             wanted,
             flags,
             Box::new(|_, made| Resp::number(Status::Ok, made)),
+            None,
             reply,
         );
     }
@@ -2872,6 +2888,7 @@ impl DN {
         wanted: Vec<Wanted>,
         flags: AppendFlags,
         say: Box<dyn FnOnce(&DN, u64) -> Resp + Send>,
+        append: Option<AppendPayloadMetadata>,
         reply: Respond,
     ) {
         if wanted.is_empty() {
@@ -2908,6 +2925,24 @@ impl DN {
                 sn: sn_number,
             })
             .collect();
+        let append_target = match append {
+            None => None,
+            Some(append) if rows.len() == 1 => {
+                let row = &rows[0];
+                Some((
+                    row.sn,
+                    StreamName { range: self.mine, stream: row.stream, created: row.created },
+                    append,
+                ))
+            }
+            Some(_) => {
+                self.cancel_pending_ids(&rows);
+                return reply.send(Resp::error(
+                    Status::BadRequest,
+                    "an append payload can accompany only a single-object create",
+                ));
+            }
+        };
         let first_object = rows[0].id;
         let reserved_rows = rows.clone();
         let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags }) {
@@ -2953,6 +2988,7 @@ impl DN {
                                 0,
                                 made,
                                 say,
+                                append_target,
                                 reply,
                             );
                         }
@@ -2973,10 +3009,50 @@ impl DN {
         at: usize,
         made: u64,
         say: Box<dyn FnOnce(&DN, u64) -> Resp + Send>,
+        append: Option<(SnId, StreamName, AppendPayloadMetadata)>,
         reply: Respond,
     ) {
         let Some((sn_id, names)) = by_sn.get(at) else {
-            return reply.send(say(self, made));
+            let answer = say(self, made);
+            if answer.status != Status::Ok {
+                return reply.send(answer);
+            }
+            let Some((sn, stream, metadata)) = append else {
+                return reply.send(answer);
+            };
+            if metadata.payload_len() == 0 {
+                return reply.send(answer);
+            }
+            let Some(identity) = process
+                .cluster
+                .services
+                .iter()
+                .find(|entry| entry.kind == ServiceKind::Sn && entry.number() == sn.number())
+                .map(|entry| entry.identity.clone())
+            else {
+                return reply.send(Resp::error(Status::Internal, format!("unknown SN {sn}")));
+            };
+            let intent = AppendIntent {
+                stream,
+                sealed: None,
+                framing: metadata.framing,
+                pieces: metadata.pieces,
+                seal_after: metadata.seal_after,
+                fe: metadata.fe,
+                ticket: metadata.ticket,
+            };
+            let answer_on_error = reply.clone();
+            if let Err(error) = process.ask(&identity, &intent.request(), move |appended| {
+                if appended.status != Status::Ok {
+                    return reply.send(appended);
+                }
+                let mut args = answer.args().to_vec();
+                args.extend(appended.args().iter().cloned());
+                reply.send(Resp::from_args(Status::Ok, args).id(0));
+            }) {
+                answer_on_error.send(Resp::error(Status::Internal, error.to_string()));
+            }
+            return;
         };
         let Some(identity) = process
             .cluster
@@ -2999,7 +3075,7 @@ impl DN {
                     reply.send(answer);
                     return;
                 }
-                dn.create_streams_next(next_process, next_by_sn, at + 1, made, say, reply);
+                dn.create_streams_next(next_process, next_by_sn, at + 1, made, say, append, reply);
             });
         }) {
             retry_reply.send(Resp::error(Status::Internal, error.to_string()));
@@ -3256,7 +3332,7 @@ impl DN {
     /// so the first to arrive asks an SN and the rest park behind it — and because
     /// asking an SN is a round trip, they park rather than hold a worker.
     fn extend(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
-        let (name, sealed, done) = match extension(request) {
+        let (name, sealed, done, append) = match extension(request) {
             Ok(extension) => extension,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
@@ -3349,9 +3425,16 @@ impl DN {
         match (next, carry) {
             (Next::Wait, _) => unreachable!("pending event was handled above"),
             (Next::Say(answer), Some(reply)) => reply.send(answer),
-            (Next::Ours(object, stream_created), Some(reply)) => {
-                self.next_stream_for(process, name, object, sealed, stream_created, done, reply)
-            }
+            (Next::Ours(object, stream_created), Some(reply)) => self.next_stream_for(
+                process,
+                name,
+                object,
+                sealed,
+                stream_created,
+                done,
+                append,
+                reply,
+            ),
             (_, None) => {}
         }
     }
@@ -3365,6 +3448,7 @@ impl DN {
         sealed: StreamId,
         stream_created: TimeSec,
         done: StreamDone,
+        append: Option<AppendPayloadMetadata>,
         reply: Respond,
     ) {
         let created = TimeSec::now();
@@ -3412,50 +3496,111 @@ impl DN {
             }
             let ask = create_streams(std::slice::from_ref(&stream_name));
             let named = sn.clone();
+            let request_target = sn.clone();
+            let named_for_callback = sn.clone();
             let failed_dn = Arc::clone(&dn);
             let failed_name = name.clone();
+            let failed_name_for_error = failed_name.clone();
+            let failed_name_for_outer_error = failed_name.clone();
             let failed_reply = reply.clone();
-            let asked = onward.ask(&sn, &ask, move |answer| {
+            let request_process = Arc::clone(&onward);
+            let callback_process = Arc::clone(&onward);
+            let asked = request_process.ask(&request_target, &ask, move |answer| {
                 if answer.status != Status::Ok {
                     let why = format!("{named} would not make a stream");
                     let failed = dn.gave_up(&name, object, answer.status, why);
                     return reply.send(failed);
                 }
-                let (event, answer) = {
-                    let mut state = dn.state_write();
-                    let DNState { object_table, stream_table, .. } = &mut *state;
-                    if let Some(object) = object_table.get_mut(name.as_str()).filter(|held| {
-                        held.id == checked.object && held.created == checked.object_created
-                    }) {
-                        let event = dn.pending_events.finish(
-                            object.pending_key(),
-                            &object.localflags,
-                            APPEND_IN_PROGRESS,
-                        );
-                        let answer = match object.args(stream_table, dn.mine, dn.dn, None) {
-                            Some(args) => Resp::from_args(Status::Ok, args).id(0),
-                            None => Resp::error(Status::Internal, format!("{name} has no stream")),
-                        };
-                        (event, answer)
-                    } else {
-                        (None, Resp::error(Status::Internal, format!("{name} has no stream")))
+                if let Some(metadata) = append {
+                    let intent = AppendIntent {
+                        stream: stream_name,
+                        sealed: None,
+                        framing: metadata.framing,
+                        pieces: metadata.pieces,
+                        seal_after: metadata.seal_after,
+                        fe: metadata.fe,
+                        ticket: metadata.ticket,
+                    };
+                    let named_sn = named_for_callback.clone();
+                    let append_reply = reply.clone();
+                    let append_dn = Arc::clone(&dn);
+                    let append_name = name.clone();
+                    if let Err(error) = callback_process.ask(
+                        &named_for_callback,
+                        &intent.request(),
+                        move |result| {
+                            let (event, object_answer) =
+                                append_dn.finish_append_gate(&append_name, object);
+                            if let Some(event) = event {
+                                append_dn.wake(event, object_answer.clone());
+                            }
+                            if result.status != Status::Ok {
+                                return append_reply.send(result);
+                            }
+                            let mut args = object_answer.args().to_vec();
+                            args.extend(result.args().iter().cloned());
+                            append_reply.send(Resp::from_args(Status::Ok, args).id(0));
+                        },
+                    ) {
+                        logw!("could not reach an SN", "sn {named_sn},{error}");
+                        let (event, answer) = dn.finish_append_gate(&failed_name, object);
+                        if let Some(event) = event {
+                            dn.wake(event, answer);
+                        }
+                        reply.send(dn.gave_up(
+                            &failed_name_for_error,
+                            object,
+                            Status::Internal,
+                            error.to_string(),
+                        ));
                     }
-                };
-                if let Some(event) = event {
-                    dn.wake(event, answer.clone());
+                } else {
+                    let (event, answer) = dn.finish_append_gate(&name, object);
+                    if let Some(event) = event {
+                        dn.wake(event, answer.clone());
+                    }
+                    reply.send(answer);
                 }
-                reply.send(answer);
             });
             if let Err(e) = asked {
                 logw!("could not reach an SN", "sn {sn},{e}");
                 failed_reply.send(failed_dn.gave_up(
-                    &failed_name,
+                    &failed_name_for_outer_error,
                     object,
                     Status::Internal,
                     e.to_string(),
                 ));
             }
         });
+    }
+
+    /// Clear an in-flight rollover after its successor stream has been created and,
+    /// when one was attached, its first append has completed. Parked append requests
+    /// receive only the new object description, never the first append's receipt.
+    fn finish_append_gate(
+        &self,
+        name: &str,
+        expected: ObjectName,
+    ) -> (Option<Arc<ObjectEvent>>, Resp) {
+        let mut state = self.state_write();
+        let DNState { object_table, stream_table, .. } = &mut *state;
+        if let Some(object) = object_table
+            .get_mut(name)
+            .filter(|held| held.id == expected.object && held.created == expected.created)
+        {
+            let event = self.pending_events.finish(
+                object.pending_key(),
+                &object.localflags,
+                APPEND_IN_PROGRESS,
+            );
+            let answer = match object.args(stream_table, self.mine, self.dn, None) {
+                Some(args) => Resp::from_args(Status::Ok, args).id(0),
+                None => Resp::error(Status::Internal, format!("{name} has no stream")),
+            };
+            (event, answer)
+        } else {
+            (None, Resp::error(Status::Internal, format!("{name} has no stream")))
+        }
     }
 
     /// An extension that could not be made: stop claiming one is in flight, or
@@ -4716,7 +4861,9 @@ fn create_streams(names: &[StreamName]) -> Req {
     Req::new(Op::CreateStream).structure(payload)
 }
 
-fn extension(request: &Req) -> common::Result<(String, StreamId, StreamDone)> {
+fn extension(
+    request: &Req,
+) -> common::Result<(String, StreamId, StreamDone, Option<AppendPayloadMetadata>)> {
     let (mut payload, rest) =
         structure(&request.args(), Op::ExtendObject, "an extend-object request")?;
     if !rest.is_empty() {
@@ -4725,8 +4872,15 @@ fn extension(request: &Req) -> common::Result<(String, StreamId, StreamDone)> {
     let name = payload.text()?;
     let sealed = payload.stream_id()?;
     let done = StreamDone::read(&mut payload)?;
+    let append = if payload.remaining() == 0 {
+        None
+    } else if payload.flag()? {
+        Some(AppendPayloadMetadata::read_from(&mut payload)?)
+    } else {
+        None
+    };
     payload.done()?;
-    Ok((name, sealed, done))
+    Ok((name, sealed, done, append))
 }
 
 impl Host for DN {

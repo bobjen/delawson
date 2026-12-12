@@ -420,6 +420,12 @@ ops! {
     EnJStage = 247, "en-journal-stage";
     EnCreateStage = 248, "en-create-stage";
     SnCreateStage = 249, "sn-create-stage-action";
+    // A nonempty append can be routed through SN using metadata, while the EN
+    // primary fetches the replayable payload directly from the FE.
+    AppendIntent = 250, "append-intent";
+    AppendFromFe = 251, "append-from-fe";
+    FetchAppendPayload = 252, "fetch-append-payload";
+    AppendPayloadResp = 253, "append-payload-response";
 }
 
 impl std::fmt::Display for Op {
@@ -1427,6 +1433,146 @@ pub struct AppendPiece {
     pub bytes: Vec<u8>,
 }
 
+/// An append routed through the SN. It carries append metadata and a replayable
+/// FE payload ticket, so the EN can decide where the append goes before fetching
+/// its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendIntent {
+    pub stream: crate::info::StreamName,
+    /// The extent that just filled, if this request is rolling over from it.
+    pub sealed: Option<(ExtentId, crate::range::Filled)>,
+    pub framing: crate::framing::Framing,
+    pub pieces: Vec<AppendPiece>,
+    pub seal_after: bool,
+    pub fe: String,
+    pub ticket: u64,
+}
+
+/// Append details that can travel through DN before the stream's successor is
+/// known. The payload itself stays at FE and is fetched by the selected EN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendPayloadMetadata {
+    pub framing: crate::framing::Framing,
+    pub pieces: Vec<AppendPiece>,
+    pub seal_after: bool,
+    pub fe: String,
+    pub ticket: u64,
+}
+
+impl AppendPayloadMetadata {
+    /// Total compressed byte count across the append's pieces. This is what decides
+    /// whether a create needs an extent at all; an empty payload creates only the
+    /// object and stream metadata.
+    pub fn payload_len(&self) -> u64 {
+        self.pieces.iter().map(|piece| piece.holds.compressed.get() as u64).sum()
+    }
+
+    pub fn write_to(&self, payload: &mut StructWriter) {
+        let (kind, width) = self.framing.wire();
+        payload.number_u8(kind);
+        payload.number_u32(width);
+        payload.number_u32(self.pieces.len() as u32);
+        for piece in &self.pieces {
+            piece.holds.write(payload);
+            payload.number_u64(piece.crc);
+        }
+        payload.flag(self.seal_after);
+        payload.text(&self.fe);
+        payload.number_u64(self.ticket);
+    }
+
+    pub fn read_from(payload: &mut StructReader<'_>) -> Result<Self> {
+        let framing =
+            crate::framing::Framing::of_wire(payload.number_u8()?, payload.number_u32()?)?;
+        let count = payload.number_u32()?;
+        if count == 0 {
+            return Err(Error::new("append metadata has no pieces"));
+        }
+        let mut pieces = payload.checked_vec(count)?;
+        for _ in 0..count {
+            pieces.push(AppendPiece {
+                holds: crate::block::Holds::read(payload)?,
+                crc: payload.number_u64()?,
+                bytes: Vec::new(),
+            });
+        }
+        let seal_after = payload.flag()?;
+        let fe = payload.text()?;
+        let ticket = payload.number_u64()?;
+        if fe.is_empty() || ticket == 0 {
+            return Err(Error::new("append metadata has no valid FE payload ticket"));
+        }
+        Ok(Self { framing, pieces, seal_after, fe, ticket })
+    }
+}
+
+impl AppendIntent {
+    pub fn request(&self) -> Req {
+        let mut payload = StructWriter::new();
+        payload.range_id(self.stream.range);
+        payload.stream_id(self.stream.stream);
+        payload.time_sec(self.stream.created);
+        payload.flag(self.sealed.is_some());
+        if let Some((extent, filled)) = self.sealed {
+            payload.extent_id(extent);
+            payload.eroff(filled.records);
+            payload.eloff(filled.logical);
+            payload.ecoff(filled.compressed);
+        }
+        AppendPayloadMetadata {
+            framing: self.framing,
+            pieces: self.pieces.clone(),
+            seal_after: self.seal_after,
+            fe: self.fe.clone(),
+            ticket: self.ticket,
+        }
+        .write_to(&mut payload);
+        Req::new(Op::AppendIntent).structure(payload)
+    }
+
+    pub fn of(request: &Req) -> Result<Self> {
+        let (mut payload, rest) = structure(&request.args(), Op::AppendIntent, "an append intent")?;
+        if !rest.is_empty() {
+            return Err(Error::new("an append intent has trailing arguments"));
+        }
+        let stream = crate::info::StreamName {
+            range: payload.range_id()?,
+            stream: payload.stream_id()?,
+            created: payload.time_sec()?,
+        };
+        let sealed = if payload.flag()? {
+            Some((
+                payload.extent_id()?,
+                crate::range::Filled {
+                    records: payload.eroff()?,
+                    logical: payload.eloff()?,
+                    compressed: payload.ecoff()?,
+                },
+            ))
+        } else {
+            None
+        };
+        let metadata = AppendPayloadMetadata::read_from(&mut payload)?;
+        payload.done()?;
+        Ok(Self {
+            stream,
+            sealed,
+            framing: metadata.framing,
+            pieces: metadata.pieces,
+            seal_after: metadata.seal_after,
+            fe: metadata.fe,
+            ticket: metadata.ticket,
+        })
+    }
+}
+
+/// An EN-to-FE reference to the append bytes held until the append completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendPayloadSource {
+    pub fe: String,
+    pub ticket: u64,
+}
+
 /// The receipt a primary EN returns to FE after an append is durable. FE turns
 /// the extent-local record number into the stream- and object-local numbers
 /// visible to the writer.
@@ -1637,12 +1783,24 @@ impl Receipt {
 
 impl AppendBlock {
     pub fn request(&self, en: EnId, disk: DiskId, op: Op) -> Req {
-        self.request_with_optional_scn(en, disk, op, None, self.seal_after)
+        self.request_with_optional_scn(en, disk, op, None, self.seal_after, None)
     }
 
     /// Replicate an append with the SCN assigned by its primary EN.
     pub fn request_with_scn(&self, en: EnId, disk: DiskId, scn: Scn) -> Req {
-        self.request_with_optional_scn(en, disk, Op::WriteAppend, Some(scn), false)
+        self.request_with_optional_scn(en, disk, Op::WriteAppend, Some(scn), false, None)
+    }
+
+    /// Ask the EN primary to fetch this append's pieces from the FE before writing.
+    pub fn request_from_fe(&self, en: EnId, disk: DiskId, source: &AppendPayloadSource) -> Req {
+        self.request_with_optional_scn(
+            en,
+            disk,
+            Op::AppendFromFe,
+            None,
+            self.seal_after,
+            Some(source),
+        )
     }
 
     fn request_with_optional_scn(
@@ -1652,6 +1810,7 @@ impl AppendBlock {
         op: Op,
         scn: Option<Scn>,
         seal_after: bool,
+        source: Option<&AppendPayloadSource>,
     ) -> Req {
         let request = Req::new(op);
         let mut payload = StructWriter::new();
@@ -1697,6 +1856,11 @@ impl AppendBlock {
         payload.flag(seal_after);
         payload.flag(scn.is_some());
         payload.number_u64(scn.map_or(0, Scn::number));
+        if op == Op::AppendFromFe {
+            let source = source.expect("AppendFromFe needs a payload source");
+            payload.text(&source.fe);
+            payload.number_u64(source.ticket);
+        }
         request.structure(payload)
     }
 
@@ -1706,6 +1870,25 @@ impl AppendBlock {
     }
 
     pub fn of_with_scn(request: &Req) -> Result<(EnId, DiskId, Option<Scn>, AppendBlock)> {
+        let (en, disk, scn, append, source) = Self::read_request(request)?;
+        if source.is_some() {
+            return Err(Error::new("an ordinary append has a payload source"));
+        }
+        Ok((en, disk, scn, append))
+    }
+
+    pub fn of_from_fe(request: &Req) -> Result<(EnId, DiskId, AppendBlock, AppendPayloadSource)> {
+        if request.op() != Op::AppendFromFe {
+            return Err(Error::new("not an append-from-FE request"));
+        }
+        let (en, disk, _, append, source) = Self::read_request(request)?;
+        let source = source.ok_or_else(|| Error::new("an append-from-FE has no payload source"))?;
+        Ok((en, disk, append, source))
+    }
+
+    fn read_request(
+        request: &Req,
+    ) -> Result<(EnId, DiskId, Option<Scn>, AppendBlock, Option<AppendPayloadSource>)> {
         let (mut payload, rest) = structure(&request.args(), request.op(), "an append request")?;
         if !rest.is_empty() {
             return Err(Error::new("an append block has arguments after its payload"));
@@ -1763,6 +1946,11 @@ impl AppendBlock {
         let seal_after = payload.flag()?;
         let has_scn = payload.flag()?;
         let scn = Scn::new(payload.number_u64()?);
+        let source = if request.op() == Op::AppendFromFe {
+            Some(AppendPayloadSource { fe: payload.text()?, ticket: payload.number_u64()? })
+        } else {
+            None
+        };
         payload.done()?;
         let mut pieces_iter = pieces.iter();
         let first = pieces_iter.next().expect("piece count checked").holds;
@@ -1792,6 +1980,7 @@ impl AppendBlock {
                 pieces,
                 seal_after,
             },
+            source,
         ))
     }
 }

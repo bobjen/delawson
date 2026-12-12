@@ -3,8 +3,9 @@
 //! An extent's instances live here, and an append is what puts bytes in one. The
 //! primary instance assigns the append its logical offset in the extent — the one
 //! serialized step — and then broadcasts the same bytes at that fixed offset to
-//! the other three instances. Broadcast rather than a chain, because a quorum only
-//! buys straggler tolerance if the writes are issued at once.
+//! the other three instances. It may receive bytes from FE directly or fetch them
+//! after SN has chosen the destination extent. Broadcast rather than a chain,
+//! because a quorum only buys straggler tolerance if the writes are issued at once.
 //!
 //! **Durable means three of the four instances have written it**, the primary
 //! included, so one slow instance costs nothing.
@@ -54,6 +55,7 @@ const SERVES: &[Op] = &[
     Op::SoftDeleteExtentInstance,
     Op::DeleteExtentInstance,
     Op::AppendExtent,
+    Op::AppendFromFe,
     Op::WriteAppend,
     Op::ReadExtent,
     Op::ForceSealExtent,
@@ -4102,6 +4104,7 @@ impl Service for EN {
         matches!(
             op,
             Op::AppendExtent
+                | Op::AppendFromFe
                 | Op::WriteAppend
                 | Op::SoftDeleteExtentInstance
                 | Op::DeleteExtentInstance
@@ -4113,7 +4116,13 @@ impl Service for EN {
     fn inline(&self, op: Op) -> bool {
         matches!(
             op,
-            Op::AppendExtent | Op::WriteAppend | Op::Ping | Op::Status | Op::Shutdown | Op::Sites
+            Op::AppendExtent
+                | Op::AppendFromFe
+                | Op::WriteAppend
+                | Op::Ping
+                | Op::Status
+                | Op::Shutdown
+                | Op::Sites
         )
     }
 
@@ -4133,6 +4142,7 @@ impl Service for EN {
                 self.delete_wait(process, &request, reply)
             }
             Op::AppendExtent => self.append(process, request, reply),
+            Op::AppendFromFe => self.append_from_fe(process, request, reply),
             Op::WriteAppend => self.write_wait(process, request, reply),
             Op::WriteDurable => self.write_durable(process, request, reply),
             Op::ReadExtent => reply.send(self.read(process, &request)),
@@ -4840,6 +4850,87 @@ impl EN {
                     pending.lost();
                 }
                 Resp::ok()
+            }
+        }
+    }
+
+    fn append_from_fe(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
+        let (en, disk, mut appending, source) = match AppendBlock::of_from_fe(&request) {
+            Ok(request) => request,
+            Err(error) => {
+                return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+            }
+        };
+        let mine = EnId::new(process.entry.number());
+        if en != mine {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                format!("append aimed at EN{en} reached EN{mine}"),
+            ));
+        }
+        let fetch = Req::new(Op::FetchAppendPayload).number(source.ticket);
+        let en_node = Arc::clone(self);
+        let onward = Arc::clone(process);
+        let response = Arc::new(Mutex::new(Some(reply)));
+        let response_on_error = Arc::clone(&response);
+        if let Err(error) = process.ask(&source.fe, &fetch, move |answer| {
+            let reply = response.lock().expect("append-from-FE response").take().unwrap();
+            if answer.status != Status::Ok {
+                return reply.send(answer);
+            }
+            let (mut payload, rest) =
+                match structure(answer.args(), Op::AppendPayloadResp, "an append payload response")
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                    }
+                };
+            if !rest.is_empty() {
+                return reply.send(Resp::error(
+                    Status::BadRequest,
+                    "append payload response has trailing arguments",
+                ));
+            }
+            let count = match payload.number_u32() {
+                Ok(count) if count == appending.pieces.len() as u32 => count,
+                Ok(_) => {
+                    return reply.send(Resp::error(
+                        Status::BadRequest,
+                        "FE returned the wrong number of append pieces",
+                    ));
+                }
+                Err(error) => {
+                    return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                }
+            };
+            for piece in appending.pieces.iter_mut().take(count as usize) {
+                piece.bytes = match payload.bytes() {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                    }
+                };
+                let expected_body = piece.holds.compressed.get().checked_sub(
+                    u32::try_from(common::block::APPEND_OVERHEAD).expect("append overhead fits"),
+                );
+                if u32::try_from(piece.bytes.len()).ok() != expected_body {
+                    return reply.send(Resp::error(
+                        Status::BadRequest,
+                        "FE payload size does not match append metadata",
+                    ));
+                }
+            }
+            if let Err(error) = payload.done() {
+                return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+            }
+            appending.bytes =
+                appending.pieces.first().map_or_else(Vec::new, |piece| piece.bytes.clone());
+            let normal = appending.request(en, disk, Op::AppendExtent);
+            en_node.append(&onward, normal, reply);
+        }) {
+            if let Some(reply) = response_on_error.lock().expect("append-from-FE response").take() {
+                reply.send(Resp::error(Status::Internal, error.to_string()));
             }
         }
     }

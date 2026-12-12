@@ -6,8 +6,8 @@
 //! key it is encrypted under.
 //!
 //! **The SN names an extent and chooses its instances, and then gets out of the
-//! way.** An append goes from the FE to the primary EN and is not seen here, so
-//! this is asked once per extent rather than once per write.
+//! way.** Appends to a cached open extent go from FE to the primary EN directly;
+//! when the extent fills, SN chooses the successor and routes its metadata to EN.
 //!
 //! State is in memory. Stream and extent state share one SN-wide lock so
 //! request handling and Raft apply can synchronize.
@@ -28,7 +28,10 @@ use common::range::Filled;
 use common::scn::Scn;
 use common::server::{self, Process, Reply, Service};
 use common::time::{TimeIntSec64, TimeSec};
-use common::{Arg, Op, Req, Resp, Status, StructReader, StructWriter, structure};
+use common::{
+    AppendBlock, AppendIntent, AppendPayloadSource, Arg, EnReceipt, Op, Req, Resp, Status,
+    StructReader, StructWriter, logw, structure,
+};
 use common::{Error, Result};
 use pool::Pool;
 use raft::runtime::{Host, Settings as RaftSettings};
@@ -56,6 +59,7 @@ const SERVES: &[Op] = &[
     Op::LocateRecord,
     Op::SealExtent,
     Op::ListExtents,
+    Op::AppendIntent,
 ];
 
 const STREAM_NAME_BYTES: usize = 20;
@@ -3539,6 +3543,35 @@ fn sealed_reply(state: &SNState, stream: &Stream, status: Status) -> Resp {
     Resp::from_args(status, vec![done.arg()]).id(0)
 }
 
+fn append_placement(
+    placement: &Arg,
+) -> Result<(ExtentId, StageId, TimeSec, SRoff, Vec<(EnId, DiskId)>)> {
+    let (mut payload, rest) =
+        structure(std::slice::from_ref(placement), Op::ExtentResp, "an extent placement")?;
+    if !rest.is_empty() {
+        return Err(Error::new("an extent placement has trailing arguments"));
+    }
+    let extent = payload.extent_id()?;
+    let stage = payload.stage_id()?;
+    let created = payload.time_sec()?;
+    let first = payload.sroff()?;
+    let _records = payload.eroff()?;
+    let count = payload.number_u32()?;
+    if count != 4 {
+        return Err(Error::new("an extent placement does not have four stage members"));
+    }
+    let mut members = payload.checked_vec(count)?;
+    for _ in 0..count {
+        let member = (payload.en_id()?, payload.disk_id()?);
+        if members.contains(&member) {
+            return Err(Error::new("an extent placement repeats a stage member"));
+        }
+        members.push(member);
+    }
+    payload.done()?;
+    Ok((extent, stage, created, first, members))
+}
+
 fn open_check(state: &SNState, name: StreamName) -> OpenCheck {
     let Some(stream) = state.stream_map.get(&name) else {
         return OpenCheck::Answer(Resp::error(Status::NotFound, format!("no {name}")));
@@ -5704,6 +5737,9 @@ impl Service for SN {
                         }
                         Op::SealStream => sn.seal_stream_async(onward.worker_queue(), &local, done),
                         Op::SealExtent => sn.seal_async(&onward, &local, done),
+                        Op::AppendIntent => {
+                            sn.append_intent_async(Arc::clone(&onward), &local, done)
+                        }
                         _ => done.send(sn.answer_local(&onward, &local)),
                     }
                 }
@@ -7592,6 +7628,208 @@ impl SN {
         receive.recv().unwrap_or_else(|_| {
             Resp::error(Status::Internal, "SN stopped before answering the append")
         })
+    }
+
+    /// Resolve the next extent for an append and have its primary EN fetch the
+    /// payload from the FE. The FE only needs to learn the chosen extent after the
+    /// EN has answered, so placement and writing stay on the SN→EN path.
+    fn append_intent_async(self: &Arc<Self>, process: Arc<Process>, request: &Req, reply: Respond) {
+        let intent = match AppendIntent::of(request) {
+            Ok(intent) => intent,
+            Err(error) => return reply.send(Resp::error(Status::BadRequest, error.to_string())),
+        };
+        if let Some((extent, filled)) = intent.sealed {
+            let mut payload = StructWriter::new();
+            payload.range_id(intent.stream.range);
+            payload.stream_id(intent.stream.stream);
+            payload.time_sec(intent.stream.created);
+            payload.extent_id(extent);
+            payload.eroff(filled.records);
+            payload.eloff(filled.logical);
+            payload.ecoff(filled.compressed);
+            let seal = Req::new(Op::SealExtent).structure(payload);
+            let sn = Arc::clone(self);
+            let onward = Arc::clone(&process);
+            self.seal_async(
+                &process,
+                &seal,
+                Respond::new(move |answer| {
+                    sn.append_intent_opened(onward, intent, answer, 8, reply)
+                }),
+            );
+        } else {
+            let mut payload = StructWriter::new();
+            payload.range_id(intent.stream.range);
+            payload.stream_id(intent.stream.stream);
+            payload.time_sec(intent.stream.created);
+            let open = Req::new(Op::OpenExtent).structure(payload);
+            let sn = Arc::clone(self);
+            let onward = Arc::clone(&process);
+            self.open_to(
+                &process,
+                &open,
+                OpenWaiter::Callback {
+                    workers: process.worker_queue(),
+                    done: Respond::new(move |answer| {
+                        sn.append_intent_opened(onward, intent, answer, 8, reply)
+                    }),
+                },
+            );
+        }
+    }
+
+    fn append_intent_opened(
+        self: &Arc<Self>,
+        process: Arc<Process>,
+        intent: AppendIntent,
+        answer: Resp,
+        tries: u32,
+        reply: Respond,
+    ) {
+        if answer.status != Status::Ok {
+            return reply.send(answer);
+        }
+        let Some(placement) = answer.args().first().cloned() else {
+            return reply.send(Resp::error(Status::Internal, "SN opened no extent"));
+        };
+        let (extent, stage, created, _first_record, members) = match append_placement(&placement) {
+            Ok(placement) => placement,
+            Err(error) => {
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        };
+        let mut total = intent.pieces[0].holds;
+        for piece in &intent.pieces[1..] {
+            total = match (|| -> Result<common::block::Holds> {
+                Ok(common::block::Holds {
+                    compressed: total.compressed.plus(piece.holds.compressed)?,
+                    logical: total.logical.plus(piece.holds.logical)?,
+                    records: total.records.plus(piece.holds.records)?,
+                })
+            })() {
+                Ok(total) => total,
+                Err(error) => {
+                    return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                }
+            };
+        }
+        let append = AppendBlock {
+            sn: self.mine,
+            extent,
+            stage_id: Some(stage),
+            stage_members: Some(members.clone()),
+            created,
+            framing: intent.framing.storage(),
+            crc: intent.pieces[0].crc,
+            holds: total,
+            logical_offset: None,
+            record_offset: None,
+            bytes: Vec::new(),
+            pieces: intent.pieces.clone(),
+            seal_after: intent.seal_after,
+        };
+        let source = AppendPayloadSource { fe: intent.fe.clone(), ticket: intent.ticket };
+        let (en, disk) = members[0];
+        let identity = format!("EN{en}");
+        let request = append.request_from_fe(en, disk, &source);
+        let sn = Arc::clone(self);
+        let onward = Arc::clone(&process);
+        let named = identity.clone();
+        let failed_reply = reply.clone();
+        if let Err(error) = process.ask(&identity, &request, move |answer| {
+            if answer.status == Status::Sealed {
+                if tries == 0 {
+                    return reply
+                        .send(Resp::error(Status::Internal, "append kept finding sealed extents"));
+                }
+                let (filled, rest) = match Filled::of_args(answer.args()) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "EN sealed an extent without reporting its length",
+                        ));
+                    }
+                };
+                if !rest.is_empty() {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "EN's seal response has trailing arguments",
+                    ));
+                }
+                let mut payload = StructWriter::new();
+                payload.range_id(intent.stream.range);
+                payload.stream_id(intent.stream.stream);
+                payload.time_sec(intent.stream.created);
+                payload.extent_id(extent);
+                payload.eroff(filled.records);
+                payload.eloff(filled.logical);
+                payload.ecoff(filled.compressed);
+                let seal = Req::new(Op::SealExtent).structure(payload);
+                let next_intent = intent.clone();
+                let next_process = Arc::clone(&onward);
+                let next_sn = Arc::clone(&sn);
+                sn.seal_async(
+                    &onward,
+                    &seal,
+                    Respond::new(move |next| {
+                        next_sn.append_intent_opened(
+                            next_process,
+                            next_intent,
+                            next,
+                            tries - 1,
+                            reply,
+                        )
+                    }),
+                );
+                return;
+            }
+            if answer.status != Status::Ok {
+                return reply.send(answer);
+            }
+            let mut returned = vec![placement];
+            returned.extend(answer.args().iter().cloned());
+            let answer = Resp::from_args(Status::Ok, returned).id(0);
+            if !intent.seal_after {
+                return reply.send(answer);
+            }
+            let (receipt, sealed) = match EnReceipt::read_with_seal(&answer.args()[1..]) {
+                Ok(result) => result,
+                Err(error) => {
+                    return reply.send(Resp::error(Status::Internal, error.to_string()));
+                }
+            };
+            let Some(filled) = sealed else {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "the EN append did not return its requested seal",
+                ));
+            };
+            let mut payload = StructWriter::new();
+            payload.range_id(intent.stream.range);
+            payload.stream_id(intent.stream.stream);
+            payload.time_sec(intent.stream.created);
+            payload.extent_id(receipt.extent);
+            payload.eroff(filled.records);
+            payload.eloff(filled.logical);
+            payload.ecoff(filled.compressed);
+            let seal = Req::new(Op::SealExtent).structure(payload);
+            let args = answer.args().to_vec();
+            sn.seal_async(
+                &onward,
+                &seal,
+                Respond::new(move |seal_answer| {
+                    if seal_answer.status == Status::Ok || seal_answer.status == Status::Sealed {
+                        reply.send(Resp::from_args(Status::Ok, args).id(0));
+                    } else {
+                        reply.send(seal_answer);
+                    }
+                }),
+            );
+        }) {
+            logw!("could not reach an EN", "en {named},{error}");
+            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        }
     }
 
     fn extent_reply(&self, extent: ExtentData, first: SRoff) -> Resp {
