@@ -649,6 +649,7 @@ struct ExtentState {
 enum SyncCorrectionKind {
     Seal { logical: ELoff, compressed: ECoff, records: ERoff },
     Corrupt,
+    Delete { interval: common::time::TimeIntSec64, hard: bool, at: TimeSec },
 }
 
 #[derive(Clone, Copy)]
@@ -1484,7 +1485,32 @@ impl Extents {
         &mut self,
         sn: SnId,
         correction: SyncCorrection,
-    ) -> Result<(Option<JournalEvent>, bool)> {
+        maximum: common::time::TimeIntSec64,
+    ) -> Result<(Option<(Op, JournalEvent)>, bool)> {
+        if let SyncCorrectionKind::Delete { interval, hard, at } = correction.kind {
+            if let Some(&place) = self.at.get(&(sn, correction.id)) {
+                let extent = &self.extents[place];
+                if extent.created != correction.created {
+                    return Err(Error::new("wrong extent creation second"));
+                }
+                if extent.deletion.retired() {
+                    return Ok((None, false));
+                }
+            }
+            self.delete_instance_at(
+                sn,
+                correction.id,
+                correction.created,
+                Some(interval),
+                hard,
+                maximum,
+                at,
+            )?;
+            return self
+                .journal_state(sn, correction.id, false)
+                .map(|event| (Some((Op::EnJDelete, event)), false));
+        }
+
         let Some(&place) = self.at.get(&(sn, correction.id)) else {
             return Ok((None, false));
         };
@@ -1521,13 +1547,14 @@ impl Extents {
                     true
                 }
             }
+            SyncCorrectionKind::Delete { .. } => unreachable!("handled before lookup"),
         };
         if !changed {
             return Ok((None, false));
         }
         self.touch_extent(place, TimeSec::now())?;
         self.journal_state(sn, correction.id, false)
-            .map(|event| (Some(event), !was_sealed && self.extents[place].sealed))
+            .map(|event| (Some((Op::EnJSync, event)), !was_sealed && self.extents[place].sealed))
     }
 
     fn advance(&self, place: usize, written: bool) -> Result<Mark> {
@@ -1795,7 +1822,19 @@ impl Extents {
         hard: bool,
         maximum: common::time::TimeIntSec64,
     ) -> Result<()> {
-        let now = TimeSec::now();
+        self.delete_instance_at(sn, id, created, retention, hard, maximum, TimeSec::now())
+    }
+
+    fn delete_instance_at(
+        &mut self,
+        sn: SnId,
+        id: ExtentId,
+        created: TimeSec,
+        retention: Option<common::time::TimeIntSec64>,
+        hard: bool,
+        maximum: common::time::TimeIntSec64,
+        now: TimeSec,
+    ) -> Result<()> {
         let key = (sn, id, created);
         let place = if let Some(&place) = self.at.get(&(sn, id)) {
             if self.extents[place].created != created {
@@ -2768,6 +2807,7 @@ impl Disk {
         self: &Arc<Self>,
         sn: SnId,
         corrections: &[SyncCorrection],
+        maximum: common::time::TimeIntSec64,
     ) -> Result<()> {
         let storage = self.storage.read().expect("disk storage").clone();
         let events = {
@@ -2779,9 +2819,11 @@ impl Disk {
             };
             let mut events = Vec::new();
             for &correction in corrections {
-                let (event, sealed_transition) = held.apply_sync_correction(sn, correction)?;
-                if let Some(event) = event {
-                    events.push((event, sealed_transition));
+                let (event, sealed_transition) =
+                    held.apply_sync_correction(sn, correction, maximum)?;
+                if let Some((op, event)) = event {
+                    let deleted = matches!(correction.kind, SyncCorrectionKind::Delete { .. });
+                    events.push((op, event, sealed_transition, deleted.then_some(correction.id)));
                 }
             }
             events
@@ -2791,9 +2833,15 @@ impl Disk {
         }
         let (send, receive) = std::sync::mpsc::channel();
         let count = events.len();
-        for (event, sealed_transition) in events {
+        for (op, event, sealed_transition, deleted) in events {
             let send = send.clone();
-            self.persist_record(Op::EnJSync, Some(event), move |result| {
+            let disk = Arc::clone(self);
+            self.persist_record(op, Some(event), move |result| {
+                if result.is_ok()
+                    && let Some(extent) = deleted
+                {
+                    disk.cancel_pending_appends(sn, extent);
+                }
                 let _ = send.send((result, sealed_transition));
             });
         }
@@ -2813,6 +2861,28 @@ impl Disk {
             };
         }
         error.map_or(Ok(()), Err)
+    }
+
+    fn cancel_pending_appends(&self, sn: SnId, extent: ExtentId) {
+        let mut queued = self.pending_fixed.lock().expect("queue");
+        let keys: Vec<_> = queued
+            .keys()
+            .filter(|(candidate_sn, candidate_extent, _, _)| {
+                *candidate_sn == sn && *candidate_extent == extent
+            })
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some((_, waiting)) = queued.remove(&key) {
+                waiting.send(bad("extent was deleted"));
+            }
+        }
+        drop(queued);
+        for pending in
+            self.waiting.lock().expect("waiting").remove(&(sn, extent)).unwrap_or_default()
+        {
+            pending.lost();
+        }
     }
 
     fn delete_wait(
@@ -2847,23 +2917,7 @@ impl Disk {
         let disk = Arc::clone(self);
         self.persist_record(Op::EnJDelete, event, move |result| match result {
             Ok(()) => {
-                let mut queued = disk.pending_fixed.lock().expect("queue");
-                let keys: Vec<_> = queued
-                    .keys()
-                    .filter(|(s, e, _, _)| *s == sn && *e == extent)
-                    .copied()
-                    .collect();
-                for key in keys {
-                    if let Some((_, waiting)) = queued.remove(&key) {
-                        waiting.send(bad("extent was deleted"));
-                    }
-                }
-                drop(queued);
-                for pending in
-                    disk.waiting.lock().expect("waiting").remove(&(sn, extent)).unwrap_or_default()
-                {
-                    pending.lost();
-                }
+                disk.cancel_pending_appends(sn, extent);
                 reply.send(Resp::ok());
             }
             Err(error) => {
@@ -4148,7 +4202,7 @@ impl Service for EN {
             Op::ReadExtent => reply.send(self.read(process, &request)),
             Op::ForceSealExtent => self.seal_wait(process, &request, reply),
             Op::EnSyncDisks => self.sync_disks(process, &request, reply),
-            Op::EnSyncExtents => self.sync_extents(&request, reply),
+            Op::EnSyncExtents => self.sync_extents(process, &request, reply),
             Op::EnCreateStage => self.create_stage_request(process, &request, reply),
             _ => reply.send(server::unbuilt(process, SERVES, &request)),
         }
@@ -4291,7 +4345,7 @@ impl EN {
         reply.send(Resp::from_args(Status::Ok, rows).to(request));
     }
 
-    fn sync_extents(&self, request: &Req, reply: Reply) {
+    fn sync_extents(&self, process: &Process, request: &Req, reply: Reply) {
         let (mut payload, rest) =
             match structure(&request.args(), Op::EnSyncExtents, "an EN instance-sync request") {
                 Ok(value) => value,
@@ -4373,6 +4427,13 @@ impl EN {
                                     records: row.eroff()?,
                                 },
                                 2 => SyncCorrectionKind::Corrupt,
+                                3 => SyncCorrectionKind::Delete {
+                                    interval: common::time::TimeIntSec64::new(
+                                        row.number_u64()? as i64
+                                    ),
+                                    hard: row.flag()?,
+                                    at: row.time_sec()?,
+                                },
                                 code => {
                                     return Err(Error::new(format!(
                                         "unknown SN instance correction {code}"
@@ -4450,7 +4511,11 @@ impl EN {
             {
                 continue;
             }
-            if let Err(error) = disk.apply_sync_corrections_wait(sn, &request.updates) {
+            if let Err(error) = disk.apply_sync_corrections_wait(
+                sn,
+                &request.updates,
+                process.cluster.max_soft_delete_retention_secs,
+            ) {
                 return reply.send(Resp::error(
                     Status::Internal,
                     format!("EN could not persist SN instance corrections: {error}"),

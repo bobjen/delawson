@@ -18,9 +18,7 @@ mod checkpoint;
 use common::btree::{DiskExtentTree, ExtentTreePool};
 
 use common::config::{SNConfig, ServiceKind};
-use common::deletion::{
-    Delete, Extras, Flags, SharedExtras, Target, bad, forward, read_soft_deleted,
-};
+use common::deletion::{Delete, Extras, Flags, SharedExtras, Target, bad, read_soft_deleted};
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
 use common::info::{ExtentRow, ExtentRun, Listing, StreamDone, StreamName, Totals};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
@@ -845,8 +843,8 @@ struct EnDiskInfo {
     status: EnDiskStatus,
     warm: EnInstanceSyncCursor,
     cold: EnInstanceSyncCursor,
-    /// SN-owned corrections awaiting acknowledgement from this EN disk.
-    pending_updates: Vec<EnInstanceUpdate>,
+    /// Ordered SN-owned changes awaiting acknowledgement from this EN disk.
+    pending_updates: VecDeque<EnInstanceUpdate>,
     next_update: u64,
 }
 
@@ -872,7 +870,7 @@ impl EnDiskInfo {
             status,
             warm,
             cold,
-            pending_updates: Vec::new(),
+            pending_updates: VecDeque::new(),
             next_update: 1,
         }
     }
@@ -882,6 +880,7 @@ impl EnDiskInfo {
 enum EnInstanceUpdateKind {
     Seal { logical: ELoff, compressed: ECoff, records: ERoff },
     Corrupt,
+    Delete { interval: TimeIntSec64, hard: bool, at: TimeSec },
 }
 
 #[derive(Clone, Copy)]
@@ -1266,31 +1265,28 @@ fn plan_en_instance_sync(
     };
     let Some(kind) = kind else { return EnInstanceSyncPlan::None };
     let mut update_budget = max_updates;
-    let disks: Vec<_> = en
-        .disks
-        .iter()
-        .filter_map(|(id, info)| {
-            if info.status != EnDiskStatus::Ready {
-                return None;
-            }
-            let cursor = match kind {
-                EnSyncKind::Warm => info.warm,
-                EnSyncKind::Cold => info.cold,
-                EnSyncKind::Disks => return None,
-            };
-            if !cursor.next_sync.past(now) {
-                return None;
-            }
-            let updates = if kind == EnSyncKind::Warm {
-                let count = info.pending_updates.len().min(update_budget);
-                update_budget -= count;
-                info.pending_updates[..count].to_vec()
-            } else {
-                Vec::new()
-            };
-            Some(EnInstanceSyncDisk { disk: id, cursor, updates })
-        })
-        .collect();
+    let mut disks = Vec::new();
+    for (id, info) in en.disks.iter() {
+        if info.status != EnDiskStatus::Ready {
+            continue;
+        }
+        let cursor = match kind {
+            EnSyncKind::Warm => info.warm,
+            EnSyncKind::Cold => info.cold,
+            EnSyncKind::Disks => continue,
+        };
+        if !cursor.next_sync.past(now) {
+            continue;
+        }
+        let updates = if kind == EnSyncKind::Warm {
+            let count = info.pending_updates.len().min(update_budget);
+            update_budget -= count;
+            info.pending_updates.iter().take(count).copied().collect()
+        } else {
+            Vec::new()
+        };
+        disks.push(EnInstanceSyncDisk { disk: id, cursor, updates });
+    }
     if disks.is_empty() { EnInstanceSyncPlan::None } else { EnInstanceSyncPlan::Sync(kind, disks) }
 }
 
@@ -2007,31 +2003,10 @@ struct DeleteCmd {
     maximum: i64,
 }
 
-struct DeleteDoneCmd {
-    name: StreamName,
-    now: TimeSec,
-}
-
 #[derive(Clone, Debug)]
 struct DeleteStagesCmd {
     ids: Vec<StageId>,
     older_than: TimeSec,
-}
-
-#[derive(Clone)]
-struct DeleteTask {
-    id: ExtentId,
-    created: TimeSec,
-    disks: Vec<SnDiskId>,
-    interval: TimeIntSec64,
-    hard: bool,
-}
-
-#[derive(Clone)]
-struct PendingDelete {
-    name: StreamName,
-    hard: bool,
-    tasks: Vec<DeleteTask>,
 }
 
 #[derive(Clone)]
@@ -2396,6 +2371,12 @@ fn write_en_instance_update(writer: &mut StructWriter, update: EnInstanceUpdate)
                 writer.eroff(records);
             }
             EnInstanceUpdateKind::Corrupt => writer.number_u8(2),
+            EnInstanceUpdateKind::Delete { interval, hard, at } => {
+                writer.number_u8(3);
+                writer.number_u64(interval.get() as u64);
+                writer.flag(hard);
+                writer.time_sec(at);
+            }
         }
     });
 }
@@ -2412,6 +2393,11 @@ fn read_en_instance_update(reader: &mut StructReader<'_>) -> Result<EnInstanceUp
                 records: reader.eroff()?,
             },
             2 => EnInstanceUpdateKind::Corrupt,
+            3 => EnInstanceUpdateKind::Delete {
+                interval: TimeIntSec64::new(reader.number_u64()? as i64),
+                hard: reader.flag()?,
+                at: reader.time_sec()?,
+            },
             code => return Err(Error::new(format!("unknown SN instance correction {code}"))),
         };
         if sequence == 0 || id.is_none() {
@@ -3102,16 +3088,6 @@ sn_wire!(
 );
 
 sn_wire!(
-    DeleteDoneCmd,
-    SnDeleteDone,
-    |v: &DeleteDoneCmd, w: &mut StructWriter| {
-        write_name(w, v.name);
-        w.time_sec(v.now);
-    },
-    |r: &mut StructReader<'_>| Ok(DeleteDoneCmd { name: read_name(r)?, now: r.time_sec()? })
-);
-
-sn_wire!(
     DeleteStagesCmd,
     SnDeleteStages,
     |v: &DeleteStagesCmd, w: &mut StructWriter| {
@@ -3349,8 +3325,6 @@ struct SNState {
     retired_streams: std::collections::HashSet<StreamName>,
     stream_extras: Extras<StreamName>,
     extent_extras: SharedExtras<(ExtentId, TimeSec)>,
-    /// In-flight EN deletion work, keyed by stream name for batched Raft entries.
-    pending_deletes: HashMap<StreamName, PendingDelete>,
     /// Primary-only waiters for an extent that is being created by Raft.
     /// The global lock protects the map; each value has a lock-free waiter stack.
     pending_opens: HashMap<StreamName, PendingOpen>,
@@ -3417,7 +3391,6 @@ impl SNState {
             retired_streams: std::collections::HashSet::new(),
             stream_extras: Extras::default(),
             extent_extras: Extras::default(),
-            pending_deletes: HashMap::new(),
             pending_opens: HashMap::new(),
             seal_gates: HashMap::new(),
             extent_seal_gates: HashMap::new(),
@@ -3798,7 +3771,7 @@ fn apply_en_disk_sync(
                 pending_updates: previous
                     .as_ref()
                     .filter(|_| !was_retired)
-                    .map_or_else(Vec::new, |previous| previous.pending_updates.clone()),
+                    .map_or_else(VecDeque::new, |previous| previous.pending_updates.clone()),
                 next_update: previous.as_ref().map_or(1, |previous| previous.next_update),
             },
         );
@@ -3816,7 +3789,7 @@ fn apply_en_disk_sync(
                         status: EnDiskStatus::Deleted,
                         warm: inactive_instance_sync_cursor(command.sync_scn),
                         cold: inactive_instance_sync_cursor(command.sync_scn),
-                        pending_updates: Vec::new(),
+                        pending_updates: VecDeque::new(),
                         next_update: 1,
                     },
                 );
@@ -3866,6 +3839,67 @@ fn remove_extent_instance(
     Ok(())
 }
 
+fn finalize_hard_deleted_extent_if_empty(
+    state: &mut SNState,
+    id: ExtentId,
+    now: TimeSec,
+) -> Result<()> {
+    if !state.extent_table.is_live(id) {
+        return Ok(());
+    }
+    let extent = &state.extent_table[id.get() as usize];
+    if !extent.deletion.deleted() || extent.instance_count != 0 {
+        return Ok(());
+    }
+    if extent.deletion.retired() && !extent.deletion.extra() {
+        // A previous sync already retired this tombstone and released its Stage.
+        return Ok(());
+    }
+    let key = (extent.id, extent.created);
+    let stage_id = extent.stage;
+    let extent = &mut state.extent_table[id.get() as usize];
+    if extent.deletion.extra() && !state.extent_extras.reclaim(&key, &mut extent.deletion, now) {
+        return Err(Error::new("hard-deleted extent retention has not expired"));
+    }
+    extent.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
+    extent.instance_flags = [0; INLINE_EXTENT_INSTANCES];
+    extent.instance_count = 0;
+    extent.stage = StageId::NONE;
+    extent.localflags.store(0, Ordering::Release);
+    if !stage_id.is_none() {
+        state.stage_table.release_extent_reference(stage_id, now)?;
+    }
+    Ok(())
+}
+
+fn acknowledge_hard_instance_delete(
+    state: &mut SNState,
+    en: EnId,
+    disk: DiskId,
+    sn_disk: SnDiskId,
+    id: ExtentId,
+    created: TimeSec,
+    now: TimeSec,
+) -> Result<()> {
+    let indexed = state.disk_extent_indexes.contains((en, disk), id);
+    let instance = if state.extent_table.is_live(id) {
+        let extent = &state.extent_table[id.get() as usize];
+        if extent.created != created {
+            return Ok(()); // A stale queue item must not touch a reused slot.
+        }
+        state.extent_instances(extent)?.any(|(candidate, _)| candidate == sn_disk)
+    } else {
+        false
+    };
+    if indexed != instance {
+        return Err(Error::new("SN disk index disagrees with extent instance during delete ack"));
+    }
+    if indexed {
+        remove_extent_instance(state, en, disk, sn_disk, id)?;
+    }
+    finalize_hard_deleted_extent_if_empty(state, id, now)
+}
+
 fn queue_en_instance_update(
     state: &mut SNState,
     en: EnId,
@@ -3893,42 +3927,28 @@ fn queue_en_instance_update_in_ens(
         .disks
         .get_mut(disk)
         .ok_or_else(|| Error::new("SN correction names an unknown EN disk"))?;
-    let same = |old: EnInstanceUpdateKind, new: EnInstanceUpdateKind| match (old, new) {
-        (
-            EnInstanceUpdateKind::Seal { logical: a, compressed: b, records: c },
-            EnInstanceUpdateKind::Seal { logical: x, compressed: y, records: z },
-        ) => a == x && b == y && c == z,
-        (EnInstanceUpdateKind::Corrupt, EnInstanceUpdateKind::Corrupt) => true,
-        _ => false,
-    };
-    if info
-        .pending_updates
-        .iter()
-        .any(|update| update.id == id && update.created == created && same(update.kind, kind))
-    {
-        info.warm.next_sync = info.warm.next_sync.min(now);
-        recompute_en_sync_due_times(en_info);
-        return Ok(());
-    }
-    info.pending_updates.retain(|update| update.id != id || update.created != created);
     let sequence = info.next_update;
     info.next_update =
         sequence.checked_add(1).ok_or_else(|| Error::new("SN EN correction sequence exhausted"))?;
-    info.pending_updates.push(EnInstanceUpdate { sequence, id, created, kind });
+    info.pending_updates.push_back(EnInstanceUpdate { sequence, id, created, kind });
     info.warm.next_sync = info.warm.next_sync.min(now);
     recompute_en_sync_due_times(en_info);
     Ok(())
 }
 
-fn ack_en_instance_updates(state: &mut SNState, command: &EnInstanceSyncCmd) -> Result<()> {
-    let en = state
-        .ens
-        .get_mut(&command.en)
-        .ok_or_else(|| Error::new("instance-sync update acknowledgment names unknown EN"))?;
+fn ack_en_instance_updates(
+    state: &mut SNState,
+    command: &EnInstanceSyncCmd,
+    disk_roster: &[(EnId, DiskId)],
+) -> Result<()> {
+    let mut acknowledged = Vec::new();
     for status in &command.statuses {
-        let disk = en
+        let disk = state
+            .ens
+            .get(&command.en)
+            .ok_or_else(|| Error::new("instance-sync update acknowledgment names unknown EN"))?
             .disks
-            .get_mut(status.disk)
+            .get(status.disk)
             .ok_or_else(|| Error::new("instance-sync update acknowledgment names unknown disk"))?;
         if status.update_ack == 0 {
             continue;
@@ -3942,8 +3962,52 @@ fn ack_en_instance_updates(state: &mut SNState, command: &EnInstanceSyncCmd) -> 
         if status.update_ack > sent_through {
             return Err(Error::new("EN acknowledged an unsent SN correction"));
         }
-        disk.pending_updates.retain(|update| update.sequence > status.update_ack);
+        acknowledged.extend(
+            disk.pending_updates
+                .iter()
+                .take_while(|update| update.sequence <= status.update_ack)
+                .copied()
+                .map(|update| (status.disk, update)),
+        );
     }
+
+    for (disk, update) in acknowledged {
+        if let EnInstanceUpdateKind::Delete { hard: true, .. } = update.kind {
+            let sn_disk = sn_disk_index(disk_roster, command.en, disk)?;
+            acknowledge_hard_instance_delete(
+                state,
+                command.en,
+                disk,
+                sn_disk,
+                update.id,
+                update.created,
+                command.sync_time,
+            )?;
+        }
+    }
+
+    {
+        let en = state
+            .ens
+            .get_mut(&command.en)
+            .ok_or_else(|| Error::new("instance-sync update acknowledgment names unknown EN"))?;
+        for status in &command.statuses {
+            let disk = en.disks.get_mut(status.disk).ok_or_else(|| {
+                Error::new("instance-sync update acknowledgment names unknown disk")
+            })?;
+            while disk
+                .pending_updates
+                .front()
+                .is_some_and(|update| update.sequence <= status.update_ack)
+            {
+                disk.pending_updates.pop_front();
+            }
+        }
+    }
+    let en = state
+        .ens
+        .get_mut(&command.en)
+        .ok_or_else(|| Error::new("instance-sync update acknowledgment names unknown EN"))?;
     recompute_en_sync_due_times(en);
     Ok(())
 }
@@ -4040,6 +4104,47 @@ fn reconcile_reported_instance(
     };
     if created != row.created {
         return Err(Error::new("synced EN instance creation second changed"));
+    }
+
+    if row.deletion.retired() && deletion.deleted() {
+        acknowledge_hard_instance_delete(
+            state,
+            command.en,
+            row.disk,
+            sn_disk,
+            row.id,
+            row.created,
+            command.sync_time,
+        )?;
+        return Ok(());
+    }
+
+    let needs_delete = deletion.retired() && !row.deletion.retired()
+        || deletion.deleted() && !row.deletion.deleted()
+        || deletion.soft_deleted() && !row.deletion.soft_deleted();
+    if needs_delete {
+        let interval = if deletion.retired() {
+            TimeIntSec64::MIN
+        } else {
+            state.extent_extras.remaining(&(row.id, row.created), command.sync_time)?
+        };
+        let (en, disk) = *disk_roster
+            .get(sn_disk.get() as usize)
+            .ok_or_else(|| Error::new("SN extent references an unknown disk"))?;
+        queue_en_instance_update(
+            state,
+            en,
+            disk,
+            row.id,
+            row.created,
+            EnInstanceUpdateKind::Delete {
+                interval,
+                hard: deletion.deleted(),
+                at: command.sync_time,
+            },
+            command.sync_time,
+        )?;
+        return Ok(());
     }
 
     let lengths_match =
@@ -4428,6 +4533,7 @@ fn reconcile_cold_instance_sync(
     for (disk, sn_disk, id) in removals {
         remove_extent_instance(state, command.en, disk, sn_disk, id)
             .expect("cold-sync stale instance was validated before mutation");
+        finalize_hard_deleted_extent_if_empty(state, id, command.sync_time)?;
     }
     Ok(())
 }
@@ -4634,6 +4740,7 @@ fn reconcile_warm_instance_sync(
     for (disk, sn_disk, id) in removals {
         remove_extent_instance(state, command.en, disk, sn_disk, id)
             .expect("warm-sync retired instance was validated before mutation");
+        finalize_hard_deleted_extent_if_empty(state, id, command.sync_time)?;
     }
     for row in &command.extents {
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)
@@ -4778,7 +4885,7 @@ fn apply_en_instance_sync(
     } else {
         reconcile_warm_instance_sync(state, &command, disk_roster)?;
     }
-    ack_en_instance_updates(state, &command)?;
+    ack_en_instance_updates(state, &command, disk_roster)?;
 
     let en = state
         .ens
@@ -5504,27 +5611,14 @@ fn apply_sn_slot_with_changes(
             let cmd: DeleteCmd = raft::codec::decode(&action.fields)?;
             let now = cmd.now;
             let maximum = TimeIntSec64::new(cmd.maximum);
-            let SNState {
-                stream_map,
-                extent_table,
-                retired_streams,
-                stream_extras,
-                extent_extras,
-                pending_deletes,
-                ..
-            } = state;
-            let Some(stream) = stream_map.get_mut(&cmd.name) else {
-                if retired_streams.contains(&cmd.name) {
-                    pending_deletes.insert(
-                        cmd.name,
-                        PendingDelete { name: cmd.name, hard: cmd.hard, tasks: Vec::new() },
-                    );
+            let Some(stream) = state.stream_map.get_mut(&cmd.name) else {
+                if state.retired_streams.contains(&cmd.name) {
                     return Ok(());
                 }
                 return Err(Error::new("delete action names no stream"));
             };
             let first_hard = cmd.hard && !stream.deletion.deleted();
-            let first = stream_extras.transition(
+            let first = state.stream_extras.transition(
                 cmd.name,
                 &mut stream.deletion,
                 now,
@@ -5532,13 +5626,13 @@ fn apply_sn_slot_with_changes(
                 cmd.hard,
                 maximum,
             )?;
-            let interval = stream_extras.remaining(&cmd.name, now)?;
+            let interval = state.stream_extras.remaining(&cmd.name, now)?;
             let ids: Vec<_> = stream.sealed.iter().copied().chain(stream.open).collect();
             for id in &ids {
-                let extent = &mut extent_table[id.get() as usize];
+                let extent = &mut state.extent_table[id.get() as usize];
                 let key = (extent.id, extent.created);
                 if first {
-                    extent_extras.release_soft(
+                    state.extent_extras.release_soft(
                         key,
                         &mut extent.deletion,
                         now,
@@ -5547,7 +5641,7 @@ fn apply_sn_slot_with_changes(
                     )?;
                 }
                 if let Some(retention) = cmd.retention {
-                    extent_extras.observe_retention(
+                    state.extent_extras.observe_retention(
                         key,
                         &mut extent.deletion,
                         TimeIntSec64::new(retention),
@@ -5555,109 +5649,71 @@ fn apply_sn_slot_with_changes(
                     )?;
                 }
                 if first_hard {
-                    extent_extras.release_hard(&key, &mut extent.deletion)?;
+                    state.extent_extras.release_hard(&key, &mut extent.deletion)?;
                 }
             }
-            let mut seen = std::collections::HashSet::new();
-            let mut tasks = Vec::new();
+            let mut seen = HashSet::new();
+            let mut work = Vec::new();
             for id in ids {
                 if !seen.insert(id) {
                     continue;
                 }
-                let extent = &mut extent_table[id.get() as usize];
+                let extent = &mut state.extent_table[id.get() as usize];
                 if !extent.deletion.soft_deleted() || extent.deletion.retired() {
                     continue;
                 }
                 let key = (extent.id, extent.created);
                 let hard = cmd.hard && extent.deletion.deleted();
                 if hard {
-                    extent_extras.delete(&key, &mut extent.deletion, now)?;
+                    state.extent_extras.delete(&key, &mut extent.deletion, now)?;
                 }
-                let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]);
-                let disks = extent.instances(overflow)?.map(|(disk, _)| disk).collect();
-                tasks.push(DeleteTask {
+                let overflow = state.extent_extras.auxiliary(&key).unwrap_or(&[]);
+                let targets: Vec<SnDiskId> =
+                    extent.instances(overflow)?.map(|(disk, _)| disk).collect();
+                work.push((
                     id,
-                    created: extent.created,
-                    disks,
-                    interval: extent_extras.remaining(&key, now)?,
+                    extent.created,
+                    state.extent_extras.remaining(&key, now)?,
                     hard,
-                });
+                    targets,
+                ));
             }
-            pending_deletes
-                .insert(cmd.name, PendingDelete { name: cmd.name, hard: cmd.hard, tasks });
-            Ok(())
-        }
-        Op::SnDeleteDone => {
-            let cmd: DeleteDoneCmd = raft::codec::decode(&action.fields)?;
-            let SNState {
-                stream_map,
-                extent_table,
-                stage_table,
-                disk_extent_indexes,
-                ens,
-                retired_streams,
-                stream_extras,
-                extent_extras,
-                pending_deletes,
-                streams,
-                extents,
-                sealed_streams,
-                ..
-            } = state;
-            let pending = pending_deletes
-                .remove(&cmd.name)
-                .ok_or_else(|| Error::new("delete completion has no pending work"))?;
-            if pending.hard {
-                for task in pending.tasks.iter().filter(|task| task.hard) {
-                    let extent = &mut extent_table[task.id.get() as usize];
-                    let stage_id = extent.stage;
-                    let overflow =
-                        extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
-                    let instance_disks: Vec<_> =
-                        extent.instances(overflow)?.map(|(disk, _)| disk).collect();
-                    let disk_names = extent_disk_names(&instance_disks, disks)?;
-                    assert!(extent_extras.reclaim(
-                        &(task.id, task.created),
-                        &mut extent.deletion,
-                        cmd.now
-                    ));
-                    disk_extent_indexes
-                        .remove_extent(task.id, &instance_disks, disks)
-                        .expect("remove the extent from each EN index before reclaim");
-                    extent.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
-                    extent.instance_flags = [0; INLINE_EXTENT_INSTANCES];
-                    extent.instance_count = 0;
-                    extent.stage = StageId::NONE;
-                    if !stage_id.is_none() {
-                        stage_table
-                            .release_extent_reference(stage_id, now)
-                            .expect("hard-deleted extent has a valid Stage reference");
-                    }
-                    *extents -= 1;
-                    for (en_id, disk_id) in disk_names {
-                        if !disk_extent_indexes.has_instances((en_id, disk_id))
-                            && let Some(en) = ens.get_mut(&en_id)
-                            && en
-                                .disks
-                                .get(disk_id)
-                                .is_some_and(|info| info.status == EnDiskStatus::Deleted)
-                        {
-                            en.disks.remove(disk_id);
-                            en.disks.retire(disk_id);
-                        }
-                    }
+
+            for (id, created, interval, hard, targets) in work {
+                for target in targets {
+                    let (en, disk) = *disks
+                        .get(target.get() as usize)
+                        .ok_or_else(|| Error::new("SN extent references an unknown disk"))?;
+                    queue_en_instance_update(
+                        state,
+                        en,
+                        disk,
+                        id,
+                        created,
+                        EnInstanceUpdateKind::Delete { interval, hard, at: now },
+                        now,
+                    )?;
                 }
-                let map = stream_map;
-                let stream = map
-                    .get_mut(&pending.name)
-                    .ok_or_else(|| Error::new("hard delete completion has no stream"))?;
-                assert!(stream_extras.reclaim(&pending.name, &mut stream.deletion, cmd.now));
-                if stream.sealed_stream {
-                    *sealed_streams -= 1;
+                if hard {
+                    finalize_hard_deleted_extent_if_empty(state, id, now)?;
                 }
-                map.remove(&pending.name);
-                retired_streams.insert(pending.name);
-                *streams -= 1;
+            }
+
+            if cmd.hard {
+                let stream = state
+                    .stream_map
+                    .get_mut(&cmd.name)
+                    .ok_or_else(|| Error::new("hard delete lost its stream during apply"))?;
+                let was_sealed = stream.sealed_stream;
+                if !state.stream_extras.reclaim(&cmd.name, &mut stream.deletion, now) {
+                    return Err(Error::new("hard-deleted stream retention has not expired"));
+                }
+                state.stream_map.remove(&cmd.name);
+                state.retired_streams.insert(cmd.name);
+                state.streams -= 1;
+                if was_sealed {
+                    state.sealed_streams -= 1;
+                }
             }
             Ok(())
         }
@@ -5695,7 +5751,6 @@ impl raft::execution::Application for SNState {
         self.retired_streams.clear();
         self.stream_extras = Extras::default();
         self.extent_extras = Extras::default();
-        self.pending_deletes.clear();
         self.seal_gates.clear();
         self.extent_seal_gates.clear();
         // pending_opens is process-local and must survive replay until SnOpen applies.
@@ -6707,25 +6762,6 @@ impl SN {
 
     fn run_delete(self: &Arc<Self>, name: StreamName, waiter: DeleteWaiter) {
         let DeleteWaiter { process, deletion, done } = waiter;
-        let pending = self.global_lock.read().pending_deletes.get(&name).cloned();
-        if let Some(pending) = pending {
-            let sn = Arc::clone(self);
-            let next = DeleteWaiter { process: Arc::clone(&process), deletion, done: done.clone() };
-            self.finish_delete_async(
-                process,
-                name,
-                pending,
-                Respond::new(move |answer| {
-                    if answer.status == Status::Ok {
-                        sn.run_delete(name, next);
-                    } else {
-                        sn.finish_delete_job(name, done, answer);
-                    }
-                }),
-            );
-            return;
-        }
-
         let now = TimeSec::now();
         {
             let state = self.global_lock.read();
@@ -6774,21 +6810,7 @@ impl SN {
                     Resp::error(Status::Internal, error.to_string()),
                 );
             }
-            let pending = sn.global_lock.read().pending_deletes.get(&name).cloned();
-            let Some(pending) = pending else {
-                return sn.finish_delete_job(
-                    name,
-                    done,
-                    Resp::error(Status::Internal, "Raft applied deletion without an outbox"),
-                );
-            };
-            let completed_sn = Arc::clone(&sn);
-            sn.finish_delete_async(
-                process,
-                name,
-                pending,
-                Respond::new(move |answer| completed_sn.finish_delete_job(name, done, answer)),
-            );
+            sn.finish_delete_job(name, done, Resp::ok());
         });
     }
 
@@ -6810,80 +6832,6 @@ impl SN {
         }
     }
 
-    fn finish_delete_async(
-        self: &Arc<Self>,
-        process: Arc<Process>,
-        name: StreamName,
-        pending: PendingDelete,
-        done: Respond,
-    ) {
-        let mut requests = Vec::new();
-        for task in pending.tasks {
-            for disk in task.disks {
-                let (en, disk) = self.disk_at(disk);
-                let target = Target::Instance {
-                    en,
-                    disk,
-                    sn: self.mine,
-                    extent: task.id,
-                    created: task.created,
-                };
-                let soft =
-                    Delete { target: target.clone(), retention: Some(task.interval), hard: false };
-                match soft.request() {
-                    Ok(request) => requests.push((format!("EN{en}"), request)),
-                    Err(error) => return done.send(bad(error)),
-                }
-                if task.hard {
-                    match (Delete { target, retention: None, hard: true }).request() {
-                        Ok(request) => requests.push((format!("EN{en}"), request)),
-                        Err(error) => return done.send(bad(error)),
-                    }
-                }
-            }
-        }
-        self.delete_request_next(process, name, requests, 0, done);
-    }
-
-    fn delete_request_next(
-        self: &Arc<Self>,
-        process: Arc<Process>,
-        name: StreamName,
-        requests: Vec<(String, Req)>,
-        at: usize,
-        done: Respond,
-    ) {
-        let Some((identity, request)) = requests.get(at).cloned() else {
-            let action =
-                match sn_action(Op::SnDeleteDone, &DeleteDoneCmd { name, now: TimeSec::now() }) {
-                    Ok(action) => action,
-                    Err(error) => {
-                        return done.send(Resp::error(Status::Internal, error.to_string()));
-                    }
-                };
-            let workers = process.worker_queue();
-            self.submit_action(workers, action, move |result| match result {
-                Ok(()) => done.send(Resp::ok()),
-                Err(error) => done.send(Resp::error(Status::Internal, error.to_string())),
-            });
-            return;
-        };
-        let sn = Arc::clone(self);
-        let next_process = Arc::clone(&process);
-        let failed = done.clone();
-        if let Err(error) = process.ask(&identity, &request, move |answer| {
-            let continuation_process = Arc::clone(&next_process);
-            continuation_process.run(move || {
-                if answer.status != Status::Ok {
-                    return done.send(answer);
-                }
-                sn.delete_request_next(next_process, name, requests, at + 1, done);
-            });
-        }) {
-            failed.send(Resp::error(Status::Internal, error.to_string()));
-        }
-    }
-
     fn delete_stream(&self, process: &Process, request: &Req) -> Resp {
         let deletion =
             Delete::of_with_limit(request, process.cluster.max_soft_delete_retention_secs)
@@ -6896,19 +6844,6 @@ impl SN {
             return bad("expected a stream");
         };
         let _serial = self.deleting.lock().expect("deletion");
-        // A previous request may have committed its intent and then lost contact with an
-        // EN. Finish that durable outbox before creating a fresh intent.
-        loop {
-            let pending = {
-                let state = self.global_lock.read();
-                state.pending_deletes.get(&name).cloned()
-            };
-            let Some(pending) = pending else { break };
-            if let Err(error) = self.finish_delete(process, name, pending) {
-                return error;
-            }
-        }
-
         let now = TimeSec::now();
         {
             let state = self.global_lock.read();
@@ -6941,51 +6876,7 @@ impl SN {
             Ok(_) => {}
             Err(error) => return Resp::error(Status::Internal, error.to_string()),
         }
-        let pending = self.global_lock.read().pending_deletes.get(&name).cloned();
-        let Some(pending) = pending else {
-            return Resp::error(Status::Internal, "Raft applied deletion without an outbox");
-        };
-        if let Err(error) = self.finish_delete(process, name, pending) {
-            return error;
-        }
         Resp::ok()
-    }
-
-    fn finish_delete(
-        &self,
-        process: &Process,
-        name: StreamName,
-        pending: PendingDelete,
-    ) -> std::result::Result<(), Resp> {
-        for task in &pending.tasks {
-            for &disk in &task.disks {
-                let (en, disk) = self.disk_at(disk);
-                let target = Target::Instance {
-                    en,
-                    disk,
-                    sn: self.mine,
-                    extent: task.id,
-                    created: task.created,
-                };
-                forward(
-                    process,
-                    &format!("EN{en}"),
-                    Delete { target: target.clone(), retention: Some(task.interval), hard: false },
-                )?;
-                if task.hard {
-                    forward(
-                        process,
-                        &format!("EN{en}"),
-                        Delete { target, retention: None, hard: true },
-                    )?;
-                }
-            }
-        }
-        let action = sn_action(Op::SnDeleteDone, &DeleteDoneCmd { name, now: TimeSec::now() })
-            .map_err(|error| Resp::error(Status::Internal, error.to_string()))?;
-        self.commit_action(action)
-            .map(|_| ())
-            .map_err(|error| Resp::error(Status::Internal, error.to_string()))
     }
 
     fn disk_at(&self, id: SnDiskId) -> (EnId, DiskId) {
@@ -9319,7 +9210,7 @@ impl Host for SN {
                     .copied()
                     .collect()
             }
-            Op::SnCreateStage | Op::SnOpen | Op::SnSeal | Op::SnSealStream | Op::SnDeleteDone => {
+            Op::SnCreateStage | Op::SnOpen | Op::SnSeal | Op::SnSealStream => {
                 self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?.clone()
             }
             _ => Vec::new(),
@@ -10611,32 +10502,61 @@ mod tests {
                             update_ack = update.sequence;
                             continue;
                         }
-                        let at = held
-                            .extents
-                            .iter()
-                            .position(|row| {
-                                row.sync.id == update.id && row.sync.created == update.created
-                            })
-                            .ok_or_else(|| {
-                                Error::new("SN correction names no modeled EN instance")
-                            })?;
-                        held.highwater += 1;
-                        let frame = held.highwater;
-                        let extent = &mut held.extents[at].sync;
-                        match update.kind {
-                            EnInstanceUpdateKind::Seal { logical, compressed, records } => {
-                                extent.sealed = true;
-                                extent.logical = logical;
-                                extent.compressed = compressed;
-                                extent.records = records;
-                                extent.instance_flags |= common::instance::SEALED;
+                        let at = held.extents.iter().position(|row| {
+                            row.sync.id == update.id && row.sync.created == update.created
+                        });
+                        let Some(at) = at else {
+                            held.last_update = update.sequence;
+                            update_ack = update.sequence;
+                            continue;
+                        };
+                        let changed = {
+                            let extent = &mut held.extents[at].sync;
+                            match update.kind {
+                                EnInstanceUpdateKind::Seal { logical, compressed, records } => {
+                                    if extent.instance_flags & common::instance::CORRUPT != 0 {
+                                        false
+                                    } else if extent.logical != logical
+                                        || extent.compressed != compressed
+                                        || extent.records != records
+                                    {
+                                        extent.instance_flags |= common::instance::CORRUPT;
+                                        true
+                                    } else if extent.sealed {
+                                        false
+                                    } else {
+                                        extent.sealed = true;
+                                        extent.instance_flags |= common::instance::SEALED;
+                                        true
+                                    }
+                                }
+                                EnInstanceUpdateKind::Corrupt => {
+                                    if extent.instance_flags & common::instance::CORRUPT != 0 {
+                                        false
+                                    } else {
+                                        extent.instance_flags |= common::instance::CORRUPT;
+                                        true
+                                    }
+                                }
+                                EnInstanceUpdateKind::Delete { hard, .. } => {
+                                    let bits = if hard { 0x0c } else { 0x0b };
+                                    let deletion = Flags::from_bits(bits)?;
+                                    if extent.deletion == deletion {
+                                        false
+                                    } else {
+                                        extent.deletion = deletion;
+                                        true
+                                    }
+                                }
                             }
-                            EnInstanceUpdateKind::Corrupt => {
-                                extent.instance_flags |= common::instance::CORRUPT;
-                            }
+                        };
+                        if changed {
+                            held.highwater += 1;
+                            let frame = held.highwater;
+                            let extent = &mut held.extents[at].sync;
+                            extent.frame = frame;
+                            extent.updated = sync_time;
                         }
-                        extent.frame = frame;
-                        extent.updated = sync_time;
                         held.last_update = update.sequence;
                         update_ack = update.sequence;
                     }
@@ -10649,6 +10569,7 @@ mod tests {
                     .extents
                     .iter()
                     .map(|extent| extent.sync)
+                    .filter(|extent| !extent.deletion.retired())
                     .filter(|extent| match kind {
                         EnSyncKind::Cold => extent.id >= request.cursor.start_extent,
                         EnSyncKind::Warm => {

@@ -1,8 +1,8 @@
 //! SN application checkpoint codec.
 use super::{
-    DeleteTask, DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
-    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, PendingDelete, SNState, STAGE_INSTANCES,
-    Stage, StageTable, Stream,
+    DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
+    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, SNState, STAGE_INSTANCES, Stage, StageTable,
+    Stream,
 };
 use common::btree::DiskExtentTree;
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
@@ -57,7 +57,6 @@ struct Footer {
     stream_rows: Range,
     stream_chunks: Vec<raft::checkpoint::ChunkPos>,
     retired: Range,
-    pending: Range,
 }
 impl codec::Wire for Footer {
     fn write(&self, writer: &mut common::StructWriter) {
@@ -86,7 +85,6 @@ impl codec::Wire for Footer {
             self.stream_rows.write(writer);
             self.stream_chunks.write(writer);
             self.retired.write(writer);
-            self.pending.write(writer);
         });
     }
 
@@ -117,7 +115,6 @@ impl codec::Wire for Footer {
                 stream_rows: codec::Wire::read(reader)?,
                 stream_chunks: codec::Wire::read(reader)?,
                 retired: codec::Wire::read(reader)?,
-                pending: codec::Wire::read(reader)?,
             })
         })
     }
@@ -193,6 +190,9 @@ struct EnUpdateRow {
     logical: u32,
     compressed: u32,
     records: u32,
+    interval: u64,
+    hard: bool,
+    at: u64,
 }
 
 impl codec::Wire for EnUpdateRow {
@@ -206,6 +206,10 @@ impl codec::Wire for EnUpdateRow {
                 writer.number_u32(self.logical);
                 writer.number_u32(self.compressed);
                 writer.number_u32(self.records);
+            } else if self.kind == 3 {
+                writer.number_u64(self.interval);
+                writer.flag(self.hard);
+                writer.number_u64(self.at);
             }
         });
     }
@@ -216,17 +220,30 @@ impl codec::Wire for EnUpdateRow {
             let id = reader.number_u32()?;
             let created = reader.number_u64()?;
             let kind = reader.number_u8()?;
-            let (logical, compressed, records) = if kind == 1 {
-                (reader.number_u32()?, reader.number_u32()?, reader.number_u32()?)
+            let (logical, compressed, records, interval, hard, at) = if kind == 1 {
+                (reader.number_u32()?, reader.number_u32()?, reader.number_u32()?, 0, false, 0)
             } else if kind == 2 {
-                (0, 0, 0)
+                (0, 0, 0, 0, false, 0)
+            } else if kind == 3 {
+                (0, 0, 0, reader.number_u64()?, reader.flag()?, reader.number_u64()?)
             } else {
                 return Err(Error::new("unknown checkpointed EN correction"));
             };
             if sequence == 0 || id == u32::MAX {
                 return Err(Error::new("checkpointed EN correction has an invalid identity"));
             }
-            Ok(Self { sequence, id, created, kind, logical, compressed, records })
+            Ok(Self {
+                sequence,
+                id,
+                created,
+                kind,
+                logical,
+                compressed,
+                records,
+                interval,
+                hard,
+                at,
+            })
         })
     }
 }
@@ -585,22 +602,6 @@ struct NameRow {
 }
 raft::wire_struct!(NameRow, SnCkRetired, {range,stream,created});
 
-struct PendingHead {
-    name: NameRow,
-    hard: bool,
-    task_count: u64,
-}
-raft::wire_struct!(PendingHead, SnCkPending, {name,hard,task_count});
-
-struct TaskRow {
-    id: u64,
-    created: u64,
-    disks: Vec<DiskIndex>,
-    interval: u64,
-    hard: bool,
-}
-raft::wire_struct!(TaskRow, SnCkTask, {id,created,disks,interval,hard});
-
 fn encode_piece<T: codec::Wire>(value: &T) -> Result<Vec<u8>> {
     let mut writer = common::StructWriter::new();
     value.write(&mut writer);
@@ -806,11 +807,16 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
                     .pending_updates
                     .iter()
                     .map(|update| {
-                        let (kind, logical, compressed, records) = match update.kind {
+                        let (kind, logical, compressed, records, interval, hard, at) = match update
+                            .kind
+                        {
                             super::EnInstanceUpdateKind::Seal { logical, compressed, records } => {
-                                (1, logical.get(), compressed.get(), records.get())
+                                (1, logical.get(), compressed.get(), records.get(), 0, false, 0)
                             }
-                            super::EnInstanceUpdateKind::Corrupt => (2, 0, 0, 0),
+                            super::EnInstanceUpdateKind::Corrupt => (2, 0, 0, 0, 0, false, 0),
+                            super::EnInstanceUpdateKind::Delete { interval, hard, at } => {
+                                (3, 0, 0, 0, interval.get() as u64, hard, at.number())
+                            }
                         };
                         EnUpdateRow {
                             sequence: update.sequence,
@@ -820,6 +826,9 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
                             logical,
                             compressed,
                             records,
+                            interval,
+                            hard,
+                            at,
                         }
                     })
                     .collect(),
@@ -1283,37 +1292,6 @@ fn write_retired(file: &mut (impl Write + Seek), state: &SNState) -> Result<Rang
     range(file, start)
 }
 
-fn write_pending(
-    file: &mut (impl Write + Seek),
-    state: &SNState,
-    disks: &[(EnId, DiskId)],
-) -> Result<Range> {
-    let start = section_start(file, Op::SnCkPending, state.pending_deletes.len() as u64)?;
-    for pending in state.pending_deletes.values() {
-        write_piece(
-            file,
-            &PendingHead {
-                name: name_row(pending.name),
-                hard: pending.hard,
-                task_count: pending.tasks.len() as u64,
-            },
-        )?;
-        for task in &pending.tasks {
-            write_piece(
-                file,
-                &TaskRow {
-                    id: u64::from(task.id.get()),
-                    created: task.created.number(),
-                    disks: disk_indices(&task.disks, disks)?,
-                    interval: task.interval.get() as u64,
-                    hard: task.hard,
-                },
-            )?;
-        }
-    }
-    range(file, start)
-}
-
 /// Write the application state at `snapshot` to an empty checkpoint file.
 pub(super) fn write(
     file: &mut File,
@@ -1337,7 +1315,6 @@ pub(super) fn write(
     let (stream_rows, stream_chunks) = write_streams(file, state, workers)?;
     let stream_buckets = state.stream_map.bucket_count();
     let retired = write_retired(file, state)?;
-    let pending = write_pending(file, state, disks)?;
     let footer = encode_piece(&Footer {
         raft: raft_status.clone(),
         sequence,
@@ -1363,7 +1340,6 @@ pub(super) fn write(
         stream_rows,
         stream_chunks,
         retired,
-        pending,
     })?;
     raft::checkpoint::write_footer(file, Op::SnCkFooter, &footer)?;
     Ok(())
@@ -1426,7 +1402,6 @@ fn read_public(file: &mut (impl Read + Seek)) -> Result<(Footer, u64)> {
         footer.extent_rows,
         footer.stream_rows,
         footer.retired,
-        footer.pending,
     ];
     let mut end = 0;
     for part in ranges {
@@ -1609,6 +1584,11 @@ fn read_en_states(
                                 records: ERoff::new(update.records),
                             },
                             2 => super::EnInstanceUpdateKind::Corrupt,
+                            3 => super::EnInstanceUpdateKind::Delete {
+                                interval: TimeIntSec64::new(update.interval as i64),
+                                hard: update.hard,
+                                at: TimeSec::new(update.at),
+                            },
                             _ => unreachable!("checkpoint update kind validated"),
                         },
                     })
@@ -2408,43 +2388,6 @@ fn read_retired(file: &mut File, range: Range, state: &mut SNState) -> Result<()
     Ok(())
 }
 
-fn read_pending(
-    file: &mut File,
-    range: Range,
-    state: &mut SNState,
-    old_to_new: &[SnDiskId],
-) -> Result<()> {
-    let mut section = read_section(file, range, Op::SnCkPending)?;
-    for _ in 0..section.count {
-        let row: PendingHead = read_piece(file, &mut section.left)?;
-        let name = of_name(row.name)?;
-        let count = usize::try_from(row.task_count)
-            .map_err(|_| Error::new("SN checkpoint pending task count overflow"))?;
-        let mut tasks = Vec::new();
-        tasks
-            .try_reserve_exact(count)
-            .map_err(|_| Error::new("SN checkpoint pending task allocation failed"))?;
-        for _ in 0..count {
-            let task: TaskRow = read_piece(file, &mut section.left)?;
-            tasks.push(DeleteTask {
-                id: ExtentId::of_number(task.id)?,
-                created: TimeSec::new(task.created),
-                disks: remap_disks(task.disks, old_to_new)?,
-                interval: TimeIntSec64::new(task.interval as i64),
-                hard: task.hard,
-            });
-        }
-        let pending = PendingDelete { name, hard: row.hard, tasks };
-        if state.pending_deletes.insert(name, pending).is_some() {
-            return Err(Error::new("duplicate SN checkpoint pending delete"));
-        }
-    }
-    if section.left != 0 {
-        return Err(Error::new("trailing SN checkpoint pending-delete data"));
-    }
-    Ok(())
-}
-
 pub(super) struct Restored {
     pub state: SNState,
     pub disks: Vec<(EnId, DiskId)>,
@@ -2575,7 +2518,6 @@ pub(super) fn read_state_with_workers(
         return Err(Error::new("SN checkpoint stream table length mismatch"));
     }
     read_retired(&mut file, footer.retired, &mut state)?;
-    read_pending(&mut file, footer.pending, &mut state, &old_to_new)?;
     state.sealed = u64::try_from(
         state
             .extent_table
