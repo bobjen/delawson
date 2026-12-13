@@ -48,7 +48,7 @@ use common::{
     AppendBlock, AppendIntent, AppendPayloadMetadata, AppendPiece, Arg, EnReceipt, Op, Receipt,
     Req, Resp, Status, StructWriter, structure,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -223,15 +223,12 @@ struct Stream {
     /// learned about a current extent yet; an open extent is never guessed from a
     /// stale route.
     extent_sealed: Option<bool>,
-    /// The last seal FE learned, including the totals SN needs to roll it over.
+    /// The most recent seal FE learned, including its placement and the totals SN
+    /// needs when the next append opens an extent.
     last_sealed: Option<(ExtentId, Filled)>,
-    /// Extents that have sealed, so a read knows where a record lives without asking
-    /// the SN. Learned two ways: by being the one to report a seal, and from a read
-    /// the SN answered — since an SN naming a sealed extent says how much it holds.
-    sealed: Vec<Open>,
-    /// **Set means a request for the next extent is in flight**, and the appends in
-    /// it are waiting for that one answer rather than each asking for themselves.
-    getting: Option<Vec<Wanting>>,
+    /// The most recent sealed extent FE can use for a read without asking SN.
+    /// Older extents are looked up at SN rather than retained in an unbounded list.
+    sealed: Option<Open>,
 }
 
 /// What an append should do about finding somewhere to put itself.
@@ -239,10 +236,8 @@ struct Stream {
 enum Plan {
     /// Use the extent that is open.
     Use,
-    /// Ask the SN for the next one; nobody else is asking.
+    /// Ask the SN for the next one.
     Ask,
-    /// Somebody is already asking, so join them.
-    Join,
 }
 
 impl Stream {
@@ -250,8 +245,8 @@ impl Stream {
     fn seal_open(&mut self, filled: Filled) {
         if let Some(mut old) = self.open.take() {
             old.records = filled.records;
+            self.remember(old.clone());
             self.last_sealed = Some((old.id, filled));
-            self.remember(old);
         }
         self.extent_sealed = Some(true);
     }
@@ -261,48 +256,37 @@ impl Stream {
     /// `sealed` is `(extent, records)` when the caller has just been told that extent
     /// filled up. Remembering it here rather than forgetting it is what lets a read of
     /// those records skip the SN afterwards.
-    fn plan(&mut self, sealed: Option<(ExtentId, ERoff)>) -> Plan {
+    fn plan(&mut self, sealed: Option<(ExtentId, Filled)>) -> Plan {
         let stale = sealed.map(|(id, _)| id);
         if self.extent_sealed == Some(true) && sealed.is_none() {
-            return match &self.getting {
-                Some(_) => Plan::Join,
-                None => {
-                    self.getting = Some(Vec::new());
-                    Plan::Ask
-                }
-            };
+            return Plan::Ask;
         }
         if self.open.is_some() && self.open.as_ref().map(|open| open.id) != stale {
             // Either nothing has filled, or somebody has already replaced what did.
             self.extent_sealed = Some(false);
             return Plan::Use;
         }
-        if let Some((id, records)) = sealed
+        if let Some((id, filled)) = sealed
             && let Some(mut open) = self.open.take().filter(|open| open.id == id)
         {
-            open.records = records;
-            self.remember(open);
+            open.records = filled.records;
+            self.remember(open.clone());
+            self.last_sealed = Some((open.id, filled));
             self.extent_sealed = Some(true);
         }
-        match &self.getting {
-            Some(_) => Plan::Join,
-            None => {
-                self.getting = Some(Vec::new());
-                Plan::Ask
-            }
-        }
+        Plan::Ask
     }
 
     /// The sealed extent holding a stream-local record, if this FE knows of it.
     fn holding(&self, record: SRoff) -> Option<Open> {
-        self.sealed.iter().find(|extent| extent.holds(record)).cloned()
+        self.sealed.as_ref().filter(|extent| extent.holds(record)).cloned()
     }
 
-    /// Keep a sealed extent, unless it is already kept. Two appends and any number of
-    /// reads can each learn the same one.
+    /// Remember one sealed extent learned from SN. Older extents can be looked up at
+    /// SN, so they do not accumulate in FE memory.
     fn remember(&mut self, extent: Open) {
-        if extent.records > ERoff::ZERO && !self.sealed.iter().any(|kept| kept.id == extent.id) {
-            self.sealed.push(extent);
+        if extent.records > ERoff::ZERO {
+            self.sealed = Some(extent);
         }
     }
 }
@@ -315,20 +299,15 @@ struct FE {
     /// Payloads remain available for an EN retry until the append response returns.
     append_payloads: Mutex<HashMap<u64, Vec<Vec<u8>>>>,
     next_append_ticket: AtomicU64,
-    /// The first nonempty append after FE creates an object is sent through SN,
-    /// allowing the selected EN to fetch its payload before the next FE request.
-    newly_created_streams: Mutex<HashSet<StreamName>>,
-    /// Per `(RangeId, StreamId)`.
-    /// Keyed by the stream's whole name (#109), which is also what the SN keys by — so a
-    /// recycled id in a later second cannot find a cached open extent belonging to the old
-    /// stream (`A-NAME-IS-NEVER-REMINTED-IN-ITS-OWN-SECOND`).
-    streams: Mutex<HashMap<StreamName, Stream>>,
 }
 
-#[derive(Clone, Copy)]
 struct ObjectRoute {
     located: Located,
     stream_sealed: Option<bool>,
+    /// State for this route's one cached stream and its most recent extent.
+    stream: Stream,
+    /// A new stream's first append must ask SN to create its first extent.
+    new_stream_pending: bool,
 }
 
 impl Service for FE {
@@ -377,23 +356,64 @@ impl Service for FE {
     }
 
     fn status(&self, _process: &Process) -> Vec<String> {
-        let streams = self.streams.lock().expect("streams");
-        let sealed: usize = streams.values().map(|stream| stream.sealed.len()).sum();
-        let waiting: usize =
-            streams.values().filter_map(|stream| stream.getting.as_ref().map(Vec::len)).sum();
+        let last = self.last_object.lock().expect("last object route");
+        let stream = last.as_ref().map(|(_, route)| &route.stream);
         vec![
             format!("stateless {}", self.config.stateless),
-            format!("open_extents {}", streams.len()),
-            format!("known_sealed_extents {sealed}"),
-            format!("appends_waiting_for_an_extent {waiting}"),
+            format!("cached_object {}", usize::from(last.is_some())),
+            format!("cached_open_extent {}", usize::from(stream.is_some_and(|s| s.open.is_some()))),
+            format!(
+                "cached_sealed_extent {}",
+                usize::from(stream.is_some_and(|s| s.sealed.is_some()))
+            ),
         ]
     }
 }
 
 impl FE {
     fn remember_object(&self, path: &str, located: Located, stream_sealed: Option<bool>) {
-        *self.last_object.lock().expect("last object route") =
-            Some((path.to_owned(), ObjectRoute { located, stream_sealed }));
+        let mut last = self.last_object.lock().expect("last object route");
+        if let Some((cached_path, route)) = last.as_mut()
+            && cached_path == path
+            && route.located.stream == located.stream
+        {
+            route.located = located;
+            if stream_sealed.is_some() {
+                route.stream_sealed = stream_sealed;
+            }
+            return;
+        }
+        *last = Some((
+            path.to_owned(),
+            ObjectRoute {
+                located,
+                stream_sealed,
+                stream: Stream::default(),
+                new_stream_pending: false,
+            },
+        ));
+    }
+
+    fn mark_new_stream(&self, path: &str, located: Located) {
+        let mut last = self.last_object.lock().expect("last object route");
+        if let Some((cached_path, route)) = last.as_mut()
+            && cached_path == path
+            && route.located.stream == located.stream
+        {
+            route.located = located;
+            route.stream_sealed = None;
+            route.new_stream_pending = true;
+            return;
+        }
+        *last = Some((
+            path.to_owned(),
+            ObjectRoute {
+                located,
+                stream_sealed: None,
+                stream: Stream::default(),
+                new_stream_pending: true,
+            },
+        ));
     }
 
     fn note_object_stream(&self, path: &str, stream: StreamName, sealed: bool) {
@@ -407,8 +427,35 @@ impl FE {
     }
 
     fn note_extent(&self, stream: StreamName, sealed: bool) {
-        if let Some(cached) = self.streams.lock().expect("streams").get_mut(&stream) {
-            cached.extent_sealed = Some(sealed);
+        let mut last = self.last_object.lock().expect("last object route");
+        if let Some((_, route)) = last.as_mut()
+            && route.located.stream == stream
+        {
+            route.stream.extent_sealed = Some(sealed);
+        }
+    }
+
+    fn update_cached_stream(
+        &self,
+        path: &str,
+        stream: StreamName,
+        update: impl FnOnce(&mut Stream),
+    ) {
+        let mut last = self.last_object.lock().expect("last object route");
+        if let Some((cached_path, route)) = last.as_mut()
+            && cached_path == path
+            && route.located.stream == stream
+        {
+            update(&mut route.stream);
+        }
+    }
+
+    fn update_cached_stream_by_name(&self, stream: StreamName, update: impl FnOnce(&mut Stream)) {
+        let mut last = self.last_object.lock().expect("last object route");
+        if let Some((_, route)) = last.as_mut()
+            && route.located.stream == stream
+        {
+            update(&mut route.stream);
         }
     }
 
@@ -543,11 +590,14 @@ impl FE {
                 ));
             };
             let cached = fe
-                .streams
+                .last_object
                 .lock()
-                .expect("streams")
-                .get(&located.stream)
-                .and_then(|stream| stream.open.clone());
+                .expect("last object route")
+                .as_ref()
+                .and_then(|(_, route)| {
+                    (route.located.stream == located.stream).then(|| route.stream.open.clone())
+                })
+                .flatten();
             if let Some(open) = cached {
                 fe.begin_stream_seal(&callback_process, path, located, open, reply);
                 return;
@@ -691,7 +741,9 @@ impl FE {
         let reply_on_error = reply.clone();
         if let Err(error) = process.ask(&dn, &ask, move |answer| {
             if answer.status == Status::Ok {
-                fe.note_object_stream(&path_for_callback, located.stream, true);
+                if after.is_none() {
+                    fe.note_object_stream(&path_for_callback, located.stream, true);
+                }
                 reply.send(after.unwrap_or(answer));
             } else {
                 fe.abort_dn_gate(&process_for_callback, located, &path_for_callback);
@@ -830,10 +882,10 @@ impl FE {
                     ));
                 }
             };
-            if let Some(state) = fe.streams.lock().expect("streams").get_mut(&stream) {
-                state.seal_open(filled);
+            if after.is_none() {
+                fe.update_cached_stream(&path, stream, |state| state.seal_open(filled));
+                fe.note_object_stream(&path, stream, true);
             }
-            fe.note_object_stream(&path, stream, true);
             fe.finish_dn_seal(&callback_process, path, located, done, reply, after);
         }) {
             logw!("could not reach an SN", "sn {sn},{error}");
@@ -844,14 +896,47 @@ impl FE {
             reply_on_sn_error.send(Resp::error(Status::Internal, error.to_string()));
         }
     }
+
+    /// Complete a self-sealing append at the object level. The EN's seal-after
+    /// response only seals the extent; the SN and DN still need to record the
+    /// stream and object seals before this append succeeds.
+    fn finish_self_sealing_append(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        path: String,
+        located: Located,
+        en_answer: &Resp,
+        receipt_answer: Resp,
+        reply: Respond,
+    ) {
+        let (receipt, sealed) = match EnReceipt::read_with_seal(en_answer.args()) {
+            Ok(result) => result,
+            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+        };
+        let Some(filled) = sealed else {
+            return reply.send(Resp::error(
+                Status::Internal,
+                "the EN append did not return the requested seal",
+            ));
+        };
+        self.finish_extent_seal(
+            process,
+            path,
+            located,
+            receipt.extent,
+            filled,
+            reply,
+            Some(receipt_answer),
+            false,
+        );
+    }
+
     fn new(config: FEConfig) -> FE {
         FE {
             config,
             last_object: Mutex::new(None),
             append_payloads: Mutex::new(HashMap::new()),
             next_append_ticket: AtomicU64::new(1),
-            newly_created_streams: Mutex::new(HashSet::new()),
-            streams: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1203,17 +1288,26 @@ impl FE {
                 ),
             ));
         }
+        self.remember_object(&path, located, None);
         let stream_name = located.stream;
         let wanting =
             Wanting { path, located, framing, flags, crc, body, holds, tail, tries: TRIES, reply };
-        let created_stream =
-            self.newly_created_streams.lock().expect("newly created streams").remove(&stream_name);
-        let sealed = if created_stream {
-            None
-        } else {
-            self.streams.lock().expect("streams").get(&stream_name).and_then(|stream| {
-                if stream.extent_sealed == Some(true) { stream.last_sealed } else { None }
-            })
+        let (created_stream, sealed) = {
+            let mut last = self.last_object.lock().expect("last object route");
+            if let Some((cached_path, route)) = last.as_mut()
+                && cached_path == &wanting.path
+                && route.located.stream == stream_name
+            {
+                let created = std::mem::take(&mut route.new_stream_pending);
+                let sealed = if !created && route.stream.extent_sealed == Some(true) {
+                    route.stream.last_sealed.as_ref().copied()
+                } else {
+                    None
+                };
+                (created, sealed)
+            } else {
+                (false, None)
+            }
         };
         if created_stream || sealed.is_some() {
             self.append_via_sn(process, wanting, sealed);
@@ -1223,12 +1317,6 @@ impl FE {
     }
 
     /// Find this append somewhere to go, and go there.
-    ///
-    /// **One request per stream asks the SN; the rest wait for its answer.** Every
-    /// append in flight when an extent fills is told the extent is sealed, and each of
-    /// them wants the same next extent — so without this they each ask, and the SN's
-    /// request rate climbs towards the append rate while the number of extents it
-    /// creates stays the same.
     ///
     /// `sealed` is set by whoever saw the extent fill: it carries what that extent came
     /// to, which the SN needs and which is also what makes the extent rememberable for
@@ -1240,26 +1328,20 @@ impl FE {
         sealed: Option<(ExtentId, Filled)>,
     ) {
         let key = wanting.located.stream;
-        // ⚠️ Deciding and waiting under one lock. With the lock released in between,
-        // the answer can arrive in the gap and wake nobody.
-        let mut carry = Some(wanting);
         let (plan, open) = {
-            let mut streams = self.streams.lock().expect("streams");
-            let stream = streams.entry(key).or_default();
-            let plan = stream.plan(sealed.map(|(id, came_to)| (id, came_to.records)));
-            if plan == Plan::Join {
-                stream
-                    .getting
-                    .as_mut()
-                    .expect("a request in flight")
-                    .push(carry.take().expect("an append"));
+            let mut last = self.last_object.lock().expect("last object route");
+            if let Some((cached_path, route)) = last.as_mut()
+                && cached_path == &wanting.path
+                && route.located.stream == key
+            {
+                let plan = route.stream.plan(sealed);
+                (plan, route.stream.open.clone())
+            } else {
+                (Plan::Ask, None)
             }
-            (plan, stream.open.clone())
         };
 
-        let Some(wanting) = carry else { return };
         match (plan, open) {
-            (Plan::Join, _) => {}
             (Plan::Use, Some(open)) => self.to_primary(process, wanting, open),
             // Nothing to use after all, which only a race can produce; asking is
             // always safe.
@@ -1269,21 +1351,20 @@ impl FE {
                 let fe = Arc::clone(self);
                 let onward = Arc::clone(process);
                 let named = identity.clone();
+                let failed_reply = wanting.reply.clone();
                 let asked = process.ask(&identity, &ask, move |answer| {
                     fe.arrived(&onward, key, wanting, answer);
                 });
                 if let Err(e) = asked {
                     logw!("could not reach an SN", "sn {named},{e}");
-                    // Nothing is in flight any more, and whoever is waiting has to
-                    // be told rather than left holding a reply.
-                    self.give_up(key, Status::Internal, "could not reach an SN");
+                    failed_reply.send(Resp::error(Status::Internal, "could not reach an SN"));
                 }
             }
         }
     }
 
-    /// The SN answered about the next extent. Whoever asked, and everyone who queued
-    /// behind them, get the same answer.
+    /// The SN answered about the next extent. Update the single route cache if it still
+    /// describes this request, then resume it.
     fn arrived(
         self: &Arc<Self>,
         process: &Arc<Process>,
@@ -1295,36 +1376,16 @@ impl FE {
             Status::Ok => Open::of(wanting.located.sn, wanting.located.framing, answer.args()),
             _ => None,
         };
-        let waiting = {
-            let mut streams = self.streams.lock().expect("streams");
-            let stream = streams.entry(key).or_default();
+        self.update_cached_stream(&wanting.path, key, |stream| {
             if let Some(extent) = &extent {
                 stream.open = Some(extent.clone());
                 stream.extent_sealed = Some(false);
-            } else if answer.status == Status::Sealed {
-                stream.extent_sealed = Some(true);
             }
-            stream.getting.take().unwrap_or_default()
-        };
-
-        if extent.is_some() || answer.status == Status::Sealed {
-            let stream_sealed = answer.status == Status::Sealed;
-            for waiting in &waiting {
-                self.note_object_stream(&waiting.path, key, stream_sealed);
-            }
-            self.note_object_stream(&wanting.path, key, stream_sealed);
-        } else {
-            for waiting in &waiting {
-                self.forget_object_stream(&waiting.path, key);
-            }
+        });
+        if answer.status == Status::Sealed {
+            self.note_object_stream(&wanting.path, key, true);
+        } else if answer.status != Status::Ok {
             self.forget_object_stream(&wanting.path, key);
-        }
-
-        // Whoever was waiting wanted exactly what this answer says, so they are
-        // resumed the same way — including the awkward ones, since a full stream or a
-        // refusal is the same news for all of them.
-        for waiting in waiting {
-            self.resume(process, waiting, &answer, extent.clone());
         }
         self.resume(process, wanting, &answer, extent);
     }
@@ -1344,17 +1405,6 @@ impl FE {
             // The stream is full: the object needs another, which is the DN's to give.
             (Status::Sealed, _) => self.after_stream(process, wanting, answer.clone()),
             _ => wanting.reply.send(answer.clone()),
-        }
-    }
-
-    /// Nothing is in flight, and nothing may be left waiting for it.
-    fn give_up(&self, key: StreamName, status: Status, why: &str) {
-        let waiting = {
-            let mut streams = self.streams.lock().expect("streams");
-            streams.get_mut(&key).and_then(|stream| stream.getting.take())
-        };
-        for wanting in waiting.unwrap_or_default() {
-            wanting.reply.send(Resp::error(status, why));
         }
     }
 
@@ -1379,45 +1429,33 @@ impl FE {
         let asked = process.ask(&identity, &ask, move |answer| {
             if answer.status == Status::Ok {
                 stage_metadata_pending.store(false, Ordering::Release);
-                fe.note_extent(located.stream, flags.seal());
-                // The EN confirms the extent seal, not the SN's stream seal. Keep
-                // the stream open in the route cache until SealStream succeeds.
-                fe.note_object_stream(&path, located.stream, false);
+                if !flags.seal() {
+                    fe.note_extent(located.stream, false);
+                    // The EN confirms the extent seal, not the SN's stream seal.
+                    fe.note_object_stream(&path, located.stream, false);
+                }
             }
             if answer.status == Status::Sealed {
-                fe.note_extent(located.stream, true);
-                fe.note_object_stream(&path, located.stream, false);
+                if !flags.seal() {
+                    fe.note_extent(located.stream, true);
+                    fe.note_object_stream(&path, located.stream, false);
+                }
                 let wanting =
                     Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply };
                 return fe.after_seal(&onward, wanting, open, answer);
             }
-            if answer.status != Status::Ok {
+            if answer.status != Status::Ok && !flags.seal() {
                 fe.forget_object_stream(&path, located.stream);
             }
             let _ = (framing, crc, tries);
             if answer.status == Status::Ok && flags.seal() {
-                let (en_receipt, sealed) = match EnReceipt::read_with_seal(answer.args()) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return reply.send(Resp::error(Status::Internal, error.to_string()));
-                    }
-                };
-                let Some(filled) = sealed else {
-                    return reply.send(Resp::error(
-                        Status::Internal,
-                        "the EN append did not return the requested seal",
-                    ));
-                };
-                let ack = receipt_from_en(&located, &open, en_receipt);
-                return fe.finish_extent_seal(
+                return fe.finish_self_sealing_append(
                     &onward,
                     path,
                     located,
-                    open.id,
-                    filled,
-                    Respond::new(move |answer| reply.send(answer)),
-                    Some(ack),
-                    false,
+                    &answer,
+                    receipt(&located, &open, answer.clone()),
+                    reply,
                 );
             }
             let _ = (path, onward, fe);
@@ -1457,12 +1495,11 @@ impl FE {
             ));
         }
         wanting.tries -= 1;
-        if let Some(state) = self.streams.lock().expect("streams").get_mut(&wanting.located.stream)
-        {
+        self.update_cached_stream(&wanting.path, wanting.located.stream, |state| {
             if state.open.as_ref().is_some_and(|current| current.id == open.id) {
                 state.seal_open(came_to);
             }
-        }
+        });
         self.append_via_sn(process, wanting, Some((open.id, came_to)));
     }
 
@@ -1518,21 +1555,20 @@ impl FE {
                 return wanting.reply.send(receipt_answer);
             }
             open.stage_metadata_pending.store(false, Ordering::Release);
-            {
-                let mut streams = fe.streams.lock().expect("streams");
-                let stream = streams.entry(wanting.located.stream).or_default();
+            if wanting.flags.seal() {
+                return fe.finish_self_sealing_append(
+                    &onward,
+                    wanting.path,
+                    wanting.located,
+                    &en_answer,
+                    receipt_answer,
+                    wanting.reply,
+                );
+            }
+            fe.update_cached_stream(&wanting.path, wanting.located.stream, |stream| {
                 stream.open = Some(open.clone());
                 stream.extent_sealed = Some(false);
-                if wanting.flags.seal()
-                    && let Ok((_, Some(filled))) = EnReceipt::read_with_seal(en_answer.args())
-                {
-                    stream.seal_open(filled);
-                    fe.note_object_stream(&wanting.path, wanting.located.stream, false);
-                }
-            }
-            if wanting.flags.seal() {
-                fe.note_extent(wanting.located.stream, true);
-            }
+            });
             fe.note_object_stream(&wanting.path, wanting.located.stream, false);
             wanting.reply.send(receipt_answer);
         }) {
@@ -1557,10 +1593,12 @@ impl FE {
         let (ticket, metadata) = self.append_payload_metadata(process, &wanting);
         let Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply } =
             wanting;
-        // Nothing may hand out an extent of a stream that will take no more, and what
-        // is remembered about it is no use to an append either.
-        self.note_object_stream(&path, located.stream, true);
-        self.streams.lock().expect("streams").remove(&located.stream);
+        // A stream that will take no more must not be routed again. A self-sealing
+        // append can leave the one-entry cache alone; its next useful route will
+        // replace it.
+        if !flags.seal() {
+            self.forget_object_stream(&path, located.stream);
+        }
 
         let dn = format!("DN{}", located.dn);
         let mut payload = StructWriter::new();
@@ -1610,21 +1648,21 @@ impl FE {
                 return reply.send(receipt_answer);
             }
             open.stage_metadata_pending.store(false, Ordering::Release);
-            {
-                let mut streams = fe.streams.lock().expect("streams");
-                let stream = streams.entry(next.stream).or_default();
-                stream.open = Some(open.clone());
-                stream.extent_sealed = Some(false);
-                if flags.seal()
-                    && let Ok((_, Some(filled))) = EnReceipt::read_with_seal(en_answer.args())
-                {
-                    stream.seal_open(filled);
-                }
-            }
             if flags.seal() {
-                fe.note_extent(next.stream, true);
+                return fe.finish_self_sealing_append(
+                    &onward,
+                    path,
+                    next,
+                    &en_answer,
+                    receipt_answer,
+                    reply,
+                );
             }
             fe.remember_object(&path, next, Some(false));
+            fe.update_cached_stream(&path, next.stream, |stream| {
+                stream.open = Some(open.clone());
+                stream.extent_sealed = Some(false);
+            });
             fe.note_object_stream(&path, next.stream, false);
             let _ = (framing, crc, body, holds, tail, tries);
             reply.send(receipt_answer);
@@ -1744,12 +1782,12 @@ impl FE {
         include: bool,
         reply: Reply,
     ) {
-        let known = self
-            .streams
-            .lock()
-            .expect("streams")
-            .get(&located.stream)
-            .and_then(|stream| stream.holding(record));
+        let known =
+            self.last_object.lock().expect("last object route").as_ref().and_then(|(_, route)| {
+                (route.located.stream == located.stream)
+                    .then(|| route.stream.holding(record))
+                    .flatten()
+            });
         if let Some(open) = known {
             return from_instance(process, &located, &open, record, budget, include, reply);
         }
@@ -1771,15 +1809,9 @@ impl FE {
             let Some(open) = Open::of(located.sn, located.framing, answer.args()) else {
                 return reply.send(Resp::error(Status::Internal, "that answer named no extent"));
             };
-            // A sealed extent the SN just named is one to remember: its record range
-            // is fixed, so no read of it need ask again — including on an FE that
-            // never wrote to it.
-            fe.streams
-                .lock()
-                .expect("streams")
-                .entry(located.stream)
-                .or_default()
-                .remember(open.clone());
+            // Update only the one cached route. A cache miss remains a cache miss;
+            // it is not an excuse to build another per-stream table.
+            fe.update_cached_stream_by_name(located.stream, |stream| stream.remember(open.clone()));
             from_instance(&onward, &located, &open, record, budget, include, reply);
         });
         if let Err(e) = asked {
@@ -2182,6 +2214,20 @@ fn make_object(
                         "an empty create unexpectedly returned an extent",
                     ));
                 }
+                if flags.seal() {
+                    return fe.begin_object_seal(
+                        &onward,
+                        path,
+                        located,
+                        Respond::new(move |sealed| {
+                            if sealed.status == Status::Ok {
+                                reply.send(answer);
+                            } else {
+                                reply.send(sealed);
+                            }
+                        }),
+                    );
+                }
                 fe.remember_object(&path, located, Some(false));
                 fe.note_object_stream(&path, located.stream, false);
                 return reply.send(answer);
@@ -2204,25 +2250,27 @@ fn make_object(
                 return reply.send(receipt_answer);
             }
             open.stage_metadata_pending.store(false, Ordering::Release);
-            {
-                let mut streams = fe.streams.lock().expect("streams");
-                let stream = streams.entry(located.stream).or_default();
-                stream.open = Some(open.clone());
-                stream.extent_sealed = Some(false);
-                if flags.seal()
-                    && let Ok((_, Some(filled))) = EnReceipt::read_with_seal(en_answer.args())
-                {
-                    stream.seal_open(filled);
-                }
-            }
             if flags.seal() {
-                fe.note_extent(located.stream, true);
+                return fe.finish_self_sealing_append(
+                    &onward,
+                    path,
+                    located,
+                    &en_answer,
+                    receipt_answer,
+                    Respond::new(move |answer| reply.send(answer)),
+                );
             }
             fe.remember_object(&path, located, Some(false));
+            fe.update_cached_stream(&path, located.stream, |stream| {
+                stream.open = Some(open.clone());
+                stream.extent_sealed = Some(false);
+            });
             fe.note_object_stream(&path, located.stream, false);
             return reply.send(receipt_answer);
         }
-        fe.newly_created_streams.lock().expect("newly created streams").insert(located.stream);
+        if !flags.seal() {
+            fe.mark_new_stream(&path, located);
+        }
         then(&fe, &onward, located, reply);
     });
     if let Err(e) = asked {
@@ -3165,7 +3213,7 @@ mod tests {
             let mut stream = Stream { open: Some(extent(2, first)), ..Stream::default() };
             stream.seal_open(Filled { records: ERoff::new(20), ..Filled::default() });
             assert!(stream.open.is_none());
-            assert_eq!(stream.sealed[0].records, ERoff::new(20));
+            assert_eq!(stream.sealed.as_ref().unwrap().records, ERoff::new(20));
             assert!(stream.holding(SRoff::new(first)).is_some());
             assert!(stream.holding(SRoff::new(first + 19)).is_some());
             assert!(stream.holding(SRoff::new(first + 20)).is_none());
@@ -3820,42 +3868,37 @@ mod tests {
         }
     }
 
-    /// One append asks the SN and the rest join it. Without this, every append in
-    /// flight when an extent fills asks for the same next extent.
+    /// A route cache miss asks the SN; after the answer is cached, later appends can
+    /// use the open extent directly.
     #[test]
-    fn one_append_asks_for_the_next_extent_and_the_rest_join() {
+    fn an_open_extent_is_used_after_the_cache_miss() {
         let mut stream = Stream::default();
-        // Nothing known yet: somebody has to ask.
         assert_eq!(stream.plan(None), Plan::Ask);
-        // Everyone arriving while that is in flight joins it.
-        assert_eq!(stream.plan(None), Plan::Join);
-        assert_eq!(stream.plan(None), Plan::Join);
-
-        // The answer arrives.
         stream.open = Some(extent(1, 0));
-        stream.getting = None;
         assert_eq!(stream.plan(None), Plan::Use);
     }
 
-    /// The extent filled: the first append to say so does the asking, and the ones
-    /// that saw the same extent fill join rather than asking again.
+    /// A newly sealed extent is remembered so the next append can tell SN its totals.
     #[test]
-    fn appends_that_all_saw_the_same_extent_fill_ask_once() {
+    fn a_sealed_extent_is_kept_for_the_next_append() {
         let mut stream = Stream { open: Some(extent(1, 0)), ..Stream::default() };
         assert_eq!(
-            stream.plan(Some((ExtentId::new(1), ERoff::new(90)))),
+            stream.plan(Some((
+                ExtentId::new(1),
+                Filled { records: ERoff::new(90), ..Filled::default() }
+            ))),
             Plan::Ask,
-            "the first to notice"
         );
         assert_eq!(
-            stream.plan(Some((ExtentId::new(1), ERoff::new(90)))),
-            Plan::Join,
-            "the rest of them"
+            stream.plan(Some((
+                ExtentId::new(1),
+                Filled { records: ERoff::new(90), ..Filled::default() }
+            ))),
+            Plan::Ask,
+            "another request can independently ask SN"
         );
-        assert_eq!(stream.plan(Some((ExtentId::new(1), ERoff::new(90)))), Plan::Join);
-        // And it was remembered on the way past, which is what a read wants.
-        assert_eq!(stream.sealed.len(), 1);
-        assert_eq!(stream.sealed[0].records, ERoff::new(90));
+        assert_eq!(stream.sealed.as_ref().unwrap().records, ERoff::new(90));
+        assert_eq!(stream.last_sealed.as_ref().unwrap().1.records, ERoff::new(90));
     }
 
     /// An append that hears about an extent already replaced uses the replacement
@@ -3863,25 +3906,37 @@ mod tests {
     #[test]
     fn an_append_late_to_a_seal_uses_what_replaced_it() {
         let mut stream = Stream { open: Some(extent(2, 90)), ..Stream::default() };
-        assert_eq!(stream.plan(Some((ExtentId::new(1), ERoff::new(90)))), Plan::Use);
-        assert!(stream.sealed.is_empty(), "extent 1 was not this FE's to remember");
+        assert_eq!(
+            stream.plan(Some((
+                ExtentId::new(1),
+                Filled { records: ERoff::new(90), ..Filled::default() }
+            ))),
+            Plan::Use
+        );
+        assert!(stream.sealed.is_none(), "extent 1 was not this FE's to remember");
     }
 
-    /// A sealed extent's record range never changes, so a read of it never has to ask
-    /// the SN again. The extent still open is not rememberable — it reaches further
-    /// with every append.
+    /// Only the most recently sealed extent is cached for reads. Older extents and
+    /// the extent still open are resolved through SN.
     #[test]
-    fn a_read_finds_a_record_in_a_remembered_extent() {
+    fn a_read_finds_a_record_in_the_most_recently_sealed_extent() {
         let mut stream = Stream { open: Some(extent(1, 0)), ..Stream::default() };
-        stream.plan(Some((ExtentId::new(1), ERoff::new(90))));
+        stream.plan(Some((
+            ExtentId::new(1),
+            Filled { records: ERoff::new(90), ..Filled::default() },
+        )));
         stream.open = Some(extent(2, 90));
-        stream.plan(Some((ExtentId::new(2), ERoff::new(80))));
+        stream.extent_sealed = Some(false);
+        stream.plan(Some((
+            ExtentId::new(2),
+            Filled { records: ERoff::new(80), ..Filled::default() },
+        )));
         stream.open = Some(extent(3, 170));
 
-        assert_eq!(stream.holding(SRoff::new(0)).unwrap().id, ExtentId::new(1));
-        assert_eq!(stream.holding(SRoff::new(89)).unwrap().id, ExtentId::new(1));
         assert_eq!(stream.holding(SRoff::new(90)).unwrap().id, ExtentId::new(2));
         assert_eq!(stream.holding(SRoff::new(169)).unwrap().id, ExtentId::new(2));
+        assert!(stream.holding(SRoff::new(0)).is_none());
+        assert!(stream.holding(SRoff::new(89)).is_none());
         // In the extent still open, so the SN has to be asked.
         assert!(stream.holding(SRoff::new(170)).is_none());
         assert!(stream.holding(SRoff::new(5000)).is_none());
@@ -3905,11 +3960,11 @@ mod tests {
 
         // Learning it twice keeps one copy, since appends and reads both teach it.
         stream.remember(stream.holding(SRoff::new(5)).unwrap());
-        assert_eq!(stream.sealed.len(), 1);
+        assert_eq!(stream.sealed.as_ref().unwrap().id, ExtentId::new(1));
 
         // And the extent still open says zero records, which is not rememberable.
         stream.remember(extent(2, 90));
-        assert_eq!(stream.sealed.len(), 1, "an open extent is not a fact to keep");
+        assert_eq!(stream.sealed.as_ref().unwrap().id, ExtentId::new(1));
     }
 
     /// Both are answered by somebody else, so neither may be answered on the read

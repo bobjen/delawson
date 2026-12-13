@@ -8136,6 +8136,13 @@ impl SN {
                     return reply.send(failed);
                 }
                 command.sealed = sealed;
+                // A self-sealing create has one extent and closes its stream in
+                // this same Raft action. Otherwise FE's follow-up SealStream
+                // would name an extent that SnOpen has already removed from
+                // `stream.open`.
+                if intent.seal_after {
+                    command.per_stream = 1;
+                }
                 let name = command.name;
                 let action = match sn_action(Op::SnOpen, &command) {
                     Ok(action) => action,
@@ -8195,10 +8202,10 @@ impl SN {
             payload.eroff(filled.records);
             payload.eloff(filled.logical);
             payload.ecoff(filled.compressed);
-            let seal = Req::new(Op::SealExtent).structure(payload);
+            let seal = Req::new(Op::SealStream).structure(payload);
             let args = answer.args().to_vec();
-            sn.seal_before_append_async(
-                &onward,
+            sn.seal_stream_async(
+                onward.worker_queue(),
                 &seal,
                 Respond::new(move |seal_answer| {
                     if seal_answer.status == Status::Ok || seal_answer.status == Status::Sealed {
