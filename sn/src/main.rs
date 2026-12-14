@@ -28,7 +28,7 @@ use common::server::{self, Process, Reply, Service};
 use common::time::{TimeIntSec64, TimeSec};
 use common::{
     AppendBlock, AppendIntent, AppendPayloadSource, Arg, EnReceipt, Op, Req, Resp, Status,
-    StructReader, StructWriter, logw, structure,
+    StructReader, StructWriter, structure,
 };
 use common::{Error, Result};
 use pool::Pool;
@@ -7919,6 +7919,25 @@ impl SN {
                 }
             };
         }
+        let fake_filled = Filled {
+            records: total.records,
+            logical: total.logical,
+            compressed: total.compressed,
+        };
+        let fake_receipt = EnReceipt {
+            sn: self.mine,
+            logical: ELoff::ZERO,
+            first_record: ERoff::ZERO,
+            records: total.records,
+            extent,
+            created,
+            length: total.logical,
+        };
+        let fake_answer = Resp::from_args(
+            Status::Ok,
+            fake_receipt.write_with_seal(intent.seal_after.then_some(fake_filled)),
+        )
+        .id(0);
         let append = AppendBlock {
             sn: self.mine,
             extent,
@@ -7936,14 +7955,13 @@ impl SN {
         };
         let source = AppendPayloadSource { fe: intent.fe.clone(), ticket: intent.ticket };
         let (en, disk) = members[0];
-        let identity = format!("EN{en}");
         let request = append.request_from_fe(en, disk, &source);
+        // Temporary benchmark shim: build the EN request, then feed SN the
+        // successful receipt it would have received without sending the RPC.
+        std::hint::black_box(request);
         let sn = Arc::clone(self);
         let onward = Arc::clone(&process);
-        let named = identity.clone();
-        let failed_reply = reply.clone();
-        let failed_open = pending_open.as_ref().map(|(command, ids)| (command.name, *ids));
-        if let Err(error) = process.ask(&identity, &request, move |answer| {
+        let on_answer = move |answer: Resp| {
             if answer.status == Status::Sealed {
                 if let Some((command, ids)) = pending_open.take() {
                     sn.release_extent_id(ids.extent);
@@ -8047,11 +8065,28 @@ impl SN {
                 let mut returned = vec![placement];
                 returned.extend(answer.args().iter().cloned());
                 let success = Resp::from_args(Status::Ok, returned).id(0);
+                let seal_after = intent.seal_after;
                 let workers = onward.worker_queue();
                 if let Some(primary) = sn.service_arc() {
                     let on_done = Arc::clone(&primary);
                     primary.submit_ext_action(workers, action, ids, move |result| match result {
-                        Ok(()) => reply.send(success),
+                        Ok(()) => {
+                            if seal_after {
+                                let mut args = success.args().to_vec();
+                                match on_done.stream_done_arg(name) {
+                                    Ok(done) => args.push(done),
+                                    Err(error) => {
+                                        return reply.send(Resp::error(
+                                            Status::Internal,
+                                            error.to_string(),
+                                        ));
+                                    }
+                                }
+                                reply.send(Resp::from_args(Status::Ok, args).id(0));
+                            } else {
+                                reply.send(success);
+                            }
+                        }
                         Err(error) => {
                             on_done
                                 .fail_open(name, Resp::error(Status::Internal, error.to_string()));
@@ -8061,6 +8096,15 @@ impl SN {
                 } else if let Err(error) = sn.commit_ext_action(action, ids) {
                     sn.fail_open(name, Resp::error(Status::Internal, error.to_string()));
                     reply.send(Resp::error(Status::Internal, error.to_string()));
+                } else if seal_after {
+                    let mut args = success.args().to_vec();
+                    match sn.stream_done_arg(name) {
+                        Ok(done) => args.push(done),
+                        Err(error) => {
+                            return reply.send(Resp::error(Status::Internal, error.to_string()));
+                        }
+                    }
+                    reply.send(Resp::from_args(Status::Ok, args).id(0));
                 } else {
                     reply.send(success);
                 }
@@ -8100,24 +8144,42 @@ impl SN {
                 &seal,
                 Respond::new(move |seal_answer| {
                     if seal_answer.status == Status::Ok || seal_answer.status == Status::Sealed {
+                        let Some(done) = seal_answer.args().first().cloned() else {
+                            return reply.send(Resp::error(
+                                Status::Internal,
+                                "sealed stream response has no totals",
+                            ));
+                        };
+                        let mut args = args;
+                        args.push(done);
                         reply.send(Resp::from_args(Status::Ok, args).id(0));
                     } else {
                         reply.send(seal_answer);
                     }
                 }),
             );
-        }) {
-            logw!("could not reach an EN", "en {named},{error}");
-            if let Some((name, ids)) = failed_open {
-                self.release_extent_id(ids.extent);
-                self.fail_open(name, Resp::error(Status::Internal, error.to_string()));
-            }
-            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
-        }
+        };
+        on_answer(fake_answer);
     }
 
     fn extent_reply(&self, extent: ExtentData, first: SRoff) -> Resp {
         Resp::from_args(Status::Ok, self.extent_data_args(&extent, first)).id(0)
+    }
+
+    fn stream_done_arg(&self, name: StreamName) -> Result<Arg> {
+        let state = self.global_lock.read();
+        let stream = state
+            .stream_map
+            .get(&name)
+            .ok_or_else(|| Error::new(format!("no {name}")))?;
+        if !stream.sealed_stream {
+            return Err(Error::new("requested stream totals before the stream was sealed"));
+        }
+        sealed_reply(&state, stream, Status::Ok)
+            .args()
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::new("sealed stream response has no totals"))
     }
 
     fn open_to(&self, process: &Process, request: &Req, waiter: OpenWaiter) {

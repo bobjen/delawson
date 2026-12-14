@@ -897,15 +897,17 @@ impl FE {
         }
     }
 
-    /// Complete a self-sealing append at the object level. The EN's seal-after
-    /// response only seals the extent; the SN and DN still need to record the
-    /// stream and object seals before this append succeeds.
+    /// Complete an append that seals its object. If SN handled the append, its
+    /// response includes the sealed stream totals, so FE can finish at DN without
+    /// sending a redundant SealStream request. A direct-to-EN append still asks SN
+    /// to seal the stream and provide those totals.
     fn finish_self_sealing_append(
         self: &Arc<Self>,
         process: &Arc<Process>,
         path: String,
         located: Located,
         en_answer: &Resp,
+        stream_done: Option<StreamDone>,
         receipt_answer: Resp,
         reply: Respond,
     ) {
@@ -919,16 +921,20 @@ impl FE {
                 "the EN append did not return the requested seal",
             ));
         };
-        self.finish_extent_seal(
-            process,
-            path,
-            located,
-            receipt.extent,
-            filled,
-            reply,
-            Some(receipt_answer),
-            false,
-        );
+        if let Some(done) = stream_done {
+            self.finish_dn_seal(process, path, located, done, reply, Some(receipt_answer));
+        } else {
+            self.finish_extent_seal(
+                process,
+                path,
+                located,
+                receipt.extent,
+                filled,
+                reply,
+                Some(receipt_answer),
+                false,
+            );
+        }
     }
 
     fn new(config: FEConfig) -> FE {
@@ -1454,6 +1460,7 @@ impl FE {
                     path,
                     located,
                     &answer,
+                    None,
                     receipt(&located, &open, answer.clone()),
                     reply,
                 );
@@ -1549,7 +1556,20 @@ impl FE {
                     "SN append returned an invalid extent placement",
                 ));
             };
-            let en_answer = Resp::from_args(Status::Ok, answer.args()[1..].to_vec());
+            let mut en_args = answer.args()[1..].to_vec();
+            let stream_done = if wanting.flags.seal() {
+                match take_stream_done(&mut en_args) {
+                    Ok(done) => Some(done),
+                    Err(error) => {
+                        return wanting
+                            .reply
+                            .send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                }
+            } else {
+                None
+            };
+            let en_answer = Resp::from_args(Status::Ok, en_args);
             let receipt_answer = receipt(&wanting.located, &open, en_answer.clone());
             if receipt_answer.status != Status::Ok {
                 return wanting.reply.send(receipt_answer);
@@ -1561,6 +1581,7 @@ impl FE {
                     wanting.path,
                     wanting.located,
                     &en_answer,
+                    stream_done,
                     receipt_answer,
                     wanting.reply,
                 );
@@ -1642,7 +1663,18 @@ impl FE {
                     "the extended append returned an invalid extent placement",
                 ));
             };
-            let en_answer = Resp::from_args(Status::Ok, rest[1..].to_vec());
+            let mut en_args = rest[1..].to_vec();
+            let stream_done = if flags.seal() {
+                match take_stream_done(&mut en_args) {
+                    Ok(done) => Some(done),
+                    Err(error) => {
+                        return reply.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                }
+            } else {
+                None
+            };
+            let en_answer = Resp::from_args(Status::Ok, en_args);
             let receipt_answer = receipt(&next, &open, en_answer.clone());
             if receipt_answer.status != Status::Ok {
                 return reply.send(receipt_answer);
@@ -1654,6 +1686,7 @@ impl FE {
                     path,
                     next,
                     &en_answer,
+                    stream_done,
                     receipt_answer,
                     reply,
                 );
@@ -2244,7 +2277,18 @@ fn make_object(
                     "the created append returned an invalid extent placement",
                 ));
             };
-            let en_answer = Resp::from_args(Status::Ok, rest[1..].to_vec());
+            let mut en_args = rest[1..].to_vec();
+            let stream_done = if flags.seal() {
+                match take_stream_done(&mut en_args) {
+                    Ok(done) => Some(done),
+                    Err(error) => {
+                        return reply.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                }
+            } else {
+                None
+            };
+            let en_answer = Resp::from_args(Status::Ok, en_args);
             let receipt_answer = receipt(&located, &open, en_answer.clone());
             if receipt_answer.status != Status::Ok {
                 return reply.send(receipt_answer);
@@ -2256,6 +2300,7 @@ fn make_object(
                     path,
                     located,
                     &en_answer,
+                    stream_done,
                     receipt_answer,
                     Respond::new(move |answer| reply.send(answer)),
                 );
@@ -2434,6 +2479,17 @@ fn receipt(located: &Located, open: &Open, answer: Resp) -> Resp {
         Err(_) => return Resp::error(Status::Internal, "that append answered with no receipt"),
     };
     receipt_from_en(located, open, receipt)
+}
+
+fn take_stream_done(args: &mut Vec<Arg>) -> Result<StreamDone> {
+    let done = args
+        .pop()
+        .ok_or_else(|| common::Error::new("sealed append response has no stream totals"))?;
+    let (done, rest) = StreamDone::of_args(std::slice::from_ref(&done))?;
+    if !rest.is_empty() {
+        return Err(common::Error::new("sealed append response has trailing stream totals"));
+    }
+    Ok(done)
 }
 
 fn receipt_from_en(located: &Located, open: &Open, receipt: EnReceipt) -> Resp {
