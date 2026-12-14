@@ -1884,6 +1884,8 @@ fn initial_instance_flags(disks: &[SnDiskId]) -> Vec<u8> {
 struct CreateCmd {
     names: Vec<StreamName>,
     creator: SnId,
+    /// Known totals for an empty stream sealed as part of its creation.
+    done: Option<StreamDone>,
 }
 
 struct ConcatCmd {
@@ -2913,10 +2915,17 @@ sn_wire!(
             write_name(w, *name);
         }
         w.sn_id(v.creator);
+        w.flag(v.done.is_some());
+        if let Some(done) = v.done {
+            done.write(w);
+        }
     },
     |r: &mut StructReader<'_>| {
         let count = r.number_u64()?;
-        Ok(CreateCmd { names: read_names(r, count)?, creator: r.sn_id()? })
+        let names = read_names(r, count)?;
+        let creator = r.sn_id()?;
+        let done = if r.flag()? { Some(StreamDone::read(r)?) } else { None };
+        Ok(CreateCmd { names, creator, done })
     }
 );
 
@@ -5167,8 +5176,12 @@ fn apply_sn_slot_with_changes(
         }
         Op::SnCreate => {
             let cmd: CreateCmd = raft::codec::decode(&action.fields)?;
-            let SNState { stream_map, retired_streams, streams, .. } = state;
+            let SNState { stream_map, retired_streams, streams, sealed_streams, .. } = state;
+            if cmd.done.is_some_and(|done| done != StreamDone::empty()) {
+                return Err(Error::new("stream create can only seal an empty stream"));
+            }
             let mut added = Vec::new();
+            let mut newly_sealed = 0;
             for name in cmd.names {
                 if retired_streams.contains(&name) {
                     for name in added.iter().rev() {
@@ -5188,6 +5201,11 @@ fn apply_sn_slot_with_changes(
                     }
                 };
                 if inserted {
+                    if cmd.done.is_some() {
+                        stream.sealed_stream = true;
+                        stream.sealed_records = cmd.done.expect("checked empty seal").records;
+                        newly_sealed += 1;
+                    }
                     if added.len() == added.capacity() {
                         if let Err(error) = added.try_reserve(1) {
                             assert!(stream_map.remove(&name), "rollback lost new stream");
@@ -5203,9 +5221,22 @@ fn apply_sn_slot_with_changes(
                         assert!(stream_map.remove(name), "rollback lost inserted stream");
                     }
                     return Err(Error::new("stream is deleted"));
+                } else if let Some(done) = cmd.done
+                    && (!stream.sealed_stream
+                        || stream.open.is_some()
+                        || !stream.sealed.is_empty()
+                        || stream.sealed_records != done.records)
+                {
+                    for name in added.iter().rev() {
+                        assert!(stream_map.remove(name), "rollback lost inserted stream");
+                    }
+                    return Err(Error::new(
+                        "existing stream does not match the requested empty seal",
+                    ));
                 }
             }
             *streams += added.len() as u64;
+            *sealed_streams += newly_sealed;
             Ok(())
         }
         Op::SnConcat => {
@@ -7279,8 +7310,23 @@ impl SN {
             Ok(names) => names,
             Err(e) => return Resp::error(Status::BadRequest, e.to_string()),
         };
+        let done = if payload.remaining() == 0 {
+            None
+        } else {
+            match payload.flag() {
+                Ok(true) => match StreamDone::read(&mut payload) {
+                    Ok(done) => Some(done),
+                    Err(e) => return Resp::error(Status::BadRequest, e.to_string()),
+                },
+                Ok(false) => None,
+                Err(e) => return Resp::error(Status::BadRequest, e.to_string()),
+            }
+        };
         if let Err(e) = payload.done() {
             return Resp::error(Status::BadRequest, e.to_string());
+        }
+        if done.is_some_and(|done| done != StreamDone::empty()) {
+            return bad("stream creation can only seal an empty stream");
         }
         if names.is_empty() {
             return Resp::ok();
@@ -7303,10 +7349,23 @@ impl SN {
                 }
             }
             if !missing {
+                if let Some(done) = done {
+                    for name in &names {
+                        let stream = state.stream_map.get(name).expect("checked stream exists");
+                        if !stream.sealed_stream
+                            || stream.open.is_some()
+                            || !stream.sealed.is_empty()
+                            || stream.sealed_records != done.records
+                        {
+                            return bad("existing stream does not match the requested empty seal");
+                        }
+                    }
+                    return Resp::from_args(Status::Ok, vec![done.arg()]).id(0);
+                }
                 return Resp::ok();
             }
         }
-        let action = match sn_action(Op::SnCreate, &CreateCmd { names, creator: self.mine }) {
+        let action = match sn_action(Op::SnCreate, &CreateCmd { names, creator: self.mine, done }) {
             Ok(action) => action,
             Err(error) => return Resp::error(Status::Internal, error.to_string()),
         };
@@ -7326,7 +7385,8 @@ impl SN {
             }
         };
         match self.wait_applied(index) {
-            Ok(_) => Resp::ok(),
+            Ok(_) => done
+                .map_or_else(Resp::ok, |done| Resp::from_args(Status::Ok, vec![done.arg()]).id(0)),
             Err(error) => {
                 common::logn!("SN create did not apply", "index {},error {}", index, error);
                 Resp::error(Status::Internal, error.to_string())
@@ -7356,8 +7416,23 @@ impl SN {
             Ok(names) => names,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
+        let done = if payload.remaining() == 0 {
+            None
+        } else {
+            match payload.flag() {
+                Ok(true) => match StreamDone::read(&mut payload) {
+                    Ok(done) => Some(done),
+                    Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+                },
+                Ok(false) => None,
+                Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+            }
+        };
         if let Err(e) = payload.done() {
             return reply.send(Resp::error(Status::BadRequest, e.to_string()));
+        }
+        if done.is_some_and(|done| done != StreamDone::empty()) {
+            return reply.send(bad("stream creation can only seal an empty stream"));
         }
         if names.is_empty() {
             return reply.send(Resp::ok());
@@ -7380,10 +7455,25 @@ impl SN {
                 }
             }
             if !missing {
+                if let Some(done) = done {
+                    for name in &names {
+                        let stream = state.stream_map.get(name).expect("checked stream exists");
+                        if !stream.sealed_stream
+                            || stream.open.is_some()
+                            || !stream.sealed.is_empty()
+                            || stream.sealed_records != done.records
+                        {
+                            return reply.send(bad(
+                                "existing stream does not match the requested empty seal",
+                            ));
+                        }
+                    }
+                    return reply.send(Resp::from_args(Status::Ok, vec![done.arg()]).id(0));
+                }
                 return reply.send(Resp::ok());
             }
         }
-        let action = match sn_action(Op::SnCreate, &CreateCmd { names, creator: self.mine }) {
+        let action = match sn_action(Op::SnCreate, &CreateCmd { names, creator: self.mine, done }) {
             Ok(action) => action,
             Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
         };
@@ -7391,7 +7481,9 @@ impl SN {
         self.common.queue_client_async(action, move |proposal| match proposal {
             Ok(index) => sn.common.when_applied(index, move |applied| {
                 workers.run(move || match applied {
-                    Ok(()) => reply.send(Resp::ok()),
+                    Ok(()) => reply.send(done.map_or_else(Resp::ok, |done| {
+                        Resp::from_args(Status::Ok, vec![done.arg()]).id(0)
+                    })),
                     Err(error) => {
                         common::logn!("SN create did not apply", "index {},error {}", index, error);
                         reply.send(Resp::error(Status::Internal, error.to_string()));
@@ -10889,8 +10981,10 @@ mod tests {
     }
 
     fn apply_create(state: &mut SNState, names: &[StreamName]) -> Result<()> {
-        let action =
-            sn_action(Op::SnCreate, &CreateCmd { names: names.to_vec(), creator: SnId::FIRST })?;
+        let action = sn_action(
+            Op::SnCreate,
+            &CreateCmd { names: names.to_vec(), creator: SnId::FIRST, done: None },
+        )?;
         let mut local_used = false;
         apply_sn_slot(state, 0, TimeSec::EPOCH, &action, &[], None, None, &mut local_used)
     }

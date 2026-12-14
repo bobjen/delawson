@@ -271,8 +271,8 @@ struct Object {
     /// Where one record ends and the next begins, declared here and never
     /// changed: everything that reads or writes this object's records needs it.
     framing: Framing,
-    /// The streams this object is made of, in order. The first stream definition
-    /// is committed with the object; SN creation follows outside the DN Raft action.
+    /// The streams this object is made of, in order. SN commits the first stream
+    /// before the DN action publishes the object that refers to it.
     ///
     /// A stream fills, so an object grows more of them; the last is the one appends
     /// go to and the record ranges say which holds what.
@@ -2850,6 +2850,12 @@ impl DN {
         metadata: AppendPayloadMetadata,
         reply: Respond,
     ) {
+        if flags.seal() != metadata.seal_after {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "create seal flag disagrees with append metadata",
+            ));
+        }
         let sn = match process.pick(ServiceKind::Sn) {
             Ok(sn) => sn.to_string(),
             Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
@@ -2899,7 +2905,28 @@ impl DN {
                 dn.cancel_pending_ids(&reserved);
                 return reply.send(appended);
             }
-            let action = match dn_action(&DnCreateCmd { rows: reserved.clone(), flags }) {
+            let done = if flags.seal() {
+                let Some(last) = appended.args().last() else {
+                    dn.cancel_pending_ids(&reserved);
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "self-sealing append returned no stream totals",
+                    ));
+                };
+                match StreamDone::of_args(std::slice::from_ref(last)) {
+                    Ok((done, [])) => Some(done),
+                    _ => {
+                        dn.cancel_pending_ids(&reserved);
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "self-sealing append returned invalid stream totals",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let action = match dn_action(&DnCreateCmd { rows: reserved.clone(), flags, done }) {
                 Ok(action) => action,
                 Err(error) => {
                     dn.cancel_pending_ids(&reserved);
@@ -3061,161 +3088,104 @@ impl DN {
                 sn: sn_number,
             })
             .collect();
-        let append_target = match append {
-            None => None,
-            Some(append) if rows.len() == 1 => {
-                let row = &rows[0];
-                Some((
-                    row.sn,
-                    StreamName { range: self.mine, stream: row.stream, created: row.created },
-                    append,
-                ))
-            }
-            Some(_) => {
-                self.cancel_pending_ids(&rows);
-                return reply.send(Resp::error(
-                    Status::BadRequest,
-                    "an append payload can accompany only a single-object create",
-                ));
-            }
-        };
+        if append.as_ref().is_some_and(|metadata| metadata.payload_len() != 0) {
+            self.cancel_pending_ids(&rows);
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "nonempty object creates must append before DN creation",
+            ));
+        }
+        if append.as_ref().is_some_and(|metadata| metadata.seal_after != flags.seal()) {
+            self.cancel_pending_ids(&rows);
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "create seal flag disagrees with append metadata",
+            ));
+        }
+        let done = flags.seal().then_some(StreamDone::empty());
+        let stream_names: Vec<_> = rows
+            .iter()
+            .map(|row| StreamName { range: self.mine, stream: row.stream, created: row.created })
+            .collect();
+        let stream_create = create_streams_with_done(&stream_names, done);
         let first_object = rows[0].id;
         let reserved_rows = rows.clone();
-        let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags }) {
-            Ok(action) => action,
-            Err(error) => {
-                self.cancel_pending_ids(&reserved_rows);
-                return reply.send(Resp::error(Status::Internal, error.to_string()));
-            }
-        };
         let dn = Arc::clone(self);
         let process = Arc::clone(process);
         let workers = process.worker_queue();
-        self.queue_client_async(action, move |proposal| match proposal {
-            Ok(index) => {
-                let applied_dn = Arc::clone(&dn);
-                dn.when_applied(index, move |applied| {
-                    workers.run(move || match applied {
-                        Err(error) => {
-                            applied_dn.cancel_pending_ids(&reserved_rows);
-                            logw!("DN create action did not finish", "error {error}");
-                            reply.send(Resp::error(Status::Internal, error.to_string()));
-                        }
-                        Ok(()) => {
-                            if let Some(answer) = applied_dn
-                                .create_rejects
-                                .lock()
-                                .expect("create rejects")
-                                .take(first_object)
-                            {
-                                applied_dn.cancel_pending_ids(&reserved_rows);
-                                return reply.send(answer);
-                            }
-                            let (by_sn, made) = match applied_dn.create_targets(&wanted, &rows) {
-                                Ok(targets) => targets,
-                                Err(error) => {
-                                    return reply
-                                        .send(Resp::error(Status::Internal, error.to_string()));
-                                }
-                            };
-                            applied_dn.create_streams_next(
-                                process,
-                                by_sn.into_iter().collect(),
-                                0,
-                                made,
-                                say,
-                                append_target,
-                                reply,
-                            );
-                        }
-                    });
-                });
-            }
-            Err(error) => {
+        let failed_reply = reply.clone();
+        let sn_identity = sn.clone();
+        let reserved_on_error = reserved_rows.clone();
+        if let Err(error) = process.ask(&sn_identity, &stream_create, move |created_streams| {
+            if created_streams.status != Status::Ok {
                 dn.cancel_pending_ids(&reserved_rows);
-                workers.run(move || reply.send(Resp::error(Status::Internal, error.to_string())))
+                return reply.send(created_streams);
             }
-        });
-    }
-
-    fn create_streams_next(
-        self: &Arc<Self>,
-        process: Arc<Process>,
-        by_sn: Vec<(SnId, Vec<StreamName>)>,
-        at: usize,
-        made: u64,
-        say: Box<dyn FnOnce(&DN, u64) -> Resp + Send>,
-        append: Option<(SnId, StreamName, AppendPayloadMetadata)>,
-        reply: Respond,
-    ) {
-        let Some((sn_id, names)) = by_sn.get(at) else {
-            let answer = say(self, made);
-            if answer.status != Status::Ok {
-                return reply.send(answer);
-            }
-            let Some((sn, stream, metadata)) = append else {
-                return reply.send(answer);
-            };
-            if metadata.payload_len() == 0 {
-                return reply.send(answer);
-            }
-            let Some(identity) = process
-                .cluster
-                .services
-                .iter()
-                .find(|entry| entry.kind == ServiceKind::Sn && entry.number() == sn.number())
-                .map(|entry| entry.identity.clone())
-            else {
-                return reply.send(Resp::error(Status::Internal, format!("unknown SN {sn}")));
-            };
-            let intent = AppendIntent {
-                stream,
-                new_stream: false,
-                sealed: None,
-                framing: metadata.framing,
-                pieces: metadata.pieces,
-                seal_after: metadata.seal_after,
-                fe: metadata.fe,
-                ticket: metadata.ticket,
-            };
-            let answer_on_error = reply.clone();
-            if let Err(error) = process.ask(&identity, &intent.request(), move |appended| {
-                if appended.status != Status::Ok {
-                    return reply.send(appended);
+            if let Some(done) = done {
+                match StreamDone::of_args(created_streams.args()) {
+                    Ok((created_done, [])) if created_done == done => {}
+                    _ => {
+                        dn.cancel_pending_ids(&reserved_rows);
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "SN did not confirm the empty stream seal",
+                        ));
+                    }
                 }
-                let mut args = answer.args().to_vec();
-                args.extend(appended.args().iter().cloned());
-                reply.send(Resp::from_args(Status::Ok, args).id(0));
-            }) {
-                answer_on_error.send(Resp::error(Status::Internal, error.to_string()));
             }
-            return;
-        };
-        let Some(identity) = process
-            .cluster
-            .services
-            .iter()
-            .find(|entry| entry.kind == ServiceKind::Sn && entry.number() == sn_id.number())
-            .map(|entry| entry.identity.clone())
-        else {
-            return reply.send(Resp::error(Status::Internal, format!("unknown SN {sn_id}")));
-        };
-        let request = create_streams(names);
-        let dn = Arc::clone(self);
-        let next_process = Arc::clone(&process);
-        let next_by_sn = by_sn;
-        let retry_reply = reply.clone();
-        if let Err(error) = process.ask(&identity, &request, move |answer| {
-            let continuation_process = Arc::clone(&next_process);
-            continuation_process.run(move || {
-                if answer.status != Status::Ok {
-                    reply.send(answer);
-                    return;
+            let action = match dn_action(&DnCreateCmd { rows: reserved_rows.clone(), flags, done })
+            {
+                Ok(action) => action,
+                Err(error) => {
+                    dn.cancel_pending_ids(&reserved_rows);
+                    return reply.send(Resp::error(Status::Internal, error.to_string()));
                 }
-                dn.create_streams_next(next_process, next_by_sn, at + 1, made, say, append, reply);
+            };
+            let queued_dn = Arc::clone(&dn);
+            let proposal_dn = Arc::clone(&queued_dn);
+            queued_dn.queue_client_async(action, move |proposal| match proposal {
+                Ok(index) => {
+                    let applied_dn = Arc::clone(&proposal_dn);
+                    dn.when_applied(index, move |applied| {
+                        workers.run(move || match applied {
+                            Err(error) => {
+                                applied_dn.cancel_pending_ids(&reserved_rows);
+                                logw!("DN create action did not finish", "error {error}");
+                                reply.send(Resp::error(Status::Internal, error.to_string()));
+                            }
+                            Ok(()) => {
+                                if let Some(answer) = applied_dn
+                                    .create_rejects
+                                    .lock()
+                                    .expect("create rejects")
+                                    .take(first_object)
+                                {
+                                    applied_dn.cancel_pending_ids(&reserved_rows);
+                                    return reply.send(answer);
+                                }
+                                let (_, made) = match applied_dn.create_targets(&wanted, &rows) {
+                                    Ok(targets) => targets,
+                                    Err(error) => {
+                                        return reply.send(Resp::error(
+                                            Status::Internal,
+                                            error.to_string(),
+                                        ));
+                                    }
+                                };
+                                reply.send(say(&applied_dn, made));
+                            }
+                        });
+                    });
+                }
+                Err(error) => {
+                    dn.cancel_pending_ids(&reserved_rows);
+                    workers
+                        .run(move || reply.send(Resp::error(Status::Internal, error.to_string())))
+                }
             });
         }) {
-            retry_reply.send(Resp::error(Status::Internal, error.to_string()));
+            self.cancel_pending_ids(&reserved_on_error);
+            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
         }
     }
 
@@ -3321,9 +3291,9 @@ impl DN {
         self.record(process, wanted, flags, |_, made| Resp::number(Status::Ok, made))
     }
 
-    /// Commit DN's object and stream declarations, then create the SN streams.
-    /// The SN call is outside the global lock; if it fails, the DN declaration
-    /// remains and reads that also consult SN can report the mismatch as pending.
+    /// Create the SN streams before committing the DN object that refers to them.
+    /// The SN call is outside the global lock; a failed DN action may leave an
+    /// unreferenced SN stream for later cleanup.
     fn record(
         &self,
         process: &Process,
@@ -3365,8 +3335,31 @@ impl DN {
                 sn: sn_number,
             })
             .collect();
+        let done = flags.seal().then_some(StreamDone::empty());
+        let stream_names: Vec<_> = rows
+            .iter()
+            .map(|row| StreamName { range: self.mine, stream: row.stream, created: row.created })
+            .collect();
+        let stream_answer = match process.call(&sn, &create_streams_with_done(&stream_names, done))
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.cancel_pending_ids(&rows);
+                return Resp::error(Status::Internal, error.to_string());
+            }
+        };
+        if stream_answer.status != Status::Ok {
+            self.cancel_pending_ids(&rows);
+            return stream_answer;
+        }
+        if let Some(done) = done
+            && !matches!(StreamDone::of_args(stream_answer.args()), Ok((received, [])) if received == done)
+        {
+            self.cancel_pending_ids(&rows);
+            return Resp::error(Status::Internal, "SN did not confirm the empty stream seal");
+        }
         let first_object = rows[0].id;
-        let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags }) {
+        let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags, done }) {
             Ok(action) => action,
             Err(error) => {
                 self.cancel_pending_ids(&rows);
@@ -3400,28 +3393,10 @@ impl DN {
 
         // Read the rows actually applied: accepted collisions reuse the existing
         // object's streams, while new names use the rows from this command.
-        let (by_sn, made) = match self.create_targets(&wanted, &rows) {
+        let (_, made) = match self.create_targets(&wanted, &rows) {
             Ok(targets) => targets,
             Err(error) => return Resp::error(Status::Internal, error.to_string()),
         };
-        for (sn_id, names) in by_sn {
-            let Some(sn) = process
-                .cluster
-                .services
-                .iter()
-                .find(|entry| entry.kind == ServiceKind::Sn && entry.number() == sn_id.number())
-                .map(|entry| entry.identity.as_str())
-            else {
-                return Resp::error(Status::Internal, format!("unknown SN {sn_id}"));
-            };
-            let answer = match process.call(sn, &create_streams(&names)) {
-                Ok(answer) => answer,
-                Err(error) => return Resp::error(Status::Internal, error.to_string()),
-            };
-            if answer.status != Status::Ok {
-                return answer;
-            }
-        }
         say(self, made)
     }
 
@@ -4486,6 +4461,12 @@ impl DN {
         if cmd.rows.is_empty() {
             return Err(common::Error::new("empty DN create action"));
         }
+        if cmd.flags.seal() != cmd.done.is_some() {
+            return Err(common::Error::new("DN create seal flag and stream totals disagree"));
+        }
+        if cmd.rows.len() > 1 && cmd.done.is_some_and(|done| done != StreamDone::empty()) {
+            return Err(common::Error::new("a batch DN create can only seal empty streams"));
+        }
 
         let mut names = std::collections::HashSet::new();
         let mut choices = Vec::with_capacity(cmd.rows.len());
@@ -4581,6 +4562,7 @@ impl DN {
 
         let mut added = 0u64;
         let table = &mut *stream_table;
+        let done = cmd.done;
         for (row, choice) in cmd.rows.into_iter().zip(choices) {
             if matches!(choice, Choice::Keep) {
                 object_ids.cancel_pending(row.id.get());
@@ -4588,6 +4570,11 @@ impl DN {
                 continue;
             }
             if !matches!(choice, Choice::New) {
+                if matches!(choice, Choice::Same)
+                    && let Some(done) = done
+                {
+                    table[row.stream.get() as usize].set_done(done)?;
+                }
                 continue;
             }
             let slot = row.stream.get() as usize;
@@ -4601,7 +4588,12 @@ impl DN {
                 stream_ids.claim_for_apply(row.stream.get())?;
                 let mut stream = Stream::new(row.stream, row.sn, row.created);
                 stream.deletion = Flags::live();
+                if let Some(done) = done {
+                    stream.set_done(done)?;
+                }
                 table.install(stream).expect("prechecked DN stream slot");
+            } else if let Some(done) = done {
+                table[slot].set_done(done)?;
             }
             if let Some(retired) = object_table
                 .insert_value(
@@ -5015,6 +5007,8 @@ struct DnCreateRow {
 struct DnCreateCmd {
     rows: Vec<DnCreateRow>,
     flags: AppendFlags,
+    /// Final stream totals when the object is sealed as part of its creation.
+    done: Option<StreamDone>,
 }
 
 /// Seal a stream and, on rollover, declare its successor in the same action.
@@ -5089,6 +5083,10 @@ impl Wire for DnCreateCmd {
                     w.sn_id(row.sn);
                 });
             }
+            w.flag(self.done.is_some());
+            if let Some(done) = self.done {
+                done.write(w);
+            }
             self.flags.write(w);
         });
     }
@@ -5110,8 +5108,9 @@ impl Wire for DnCreateCmd {
                     })
                 })?);
             }
+            let done = if r.flag()? { Some(StreamDone::read(r)?) } else { None };
             let flags = AppendFlags::read(r)?;
-            Ok(DnCreateCmd { rows, flags })
+            Ok(DnCreateCmd { rows, flags, done })
         })
     }
 }
@@ -5122,12 +5121,20 @@ fn dn_action(cmd: &DnCreateCmd) -> common::Result<raft::Action> {
 
 /// Decode the rollover request using the same ID and record widths as its writer.
 fn create_streams(names: &[StreamName]) -> Req {
+    create_streams_with_done(names, None)
+}
+
+fn create_streams_with_done(names: &[StreamName], done: Option<StreamDone>) -> Req {
     let mut payload = StructWriter::new();
     payload.number_u64(names.len() as u64);
     for name in names {
         payload.range_id(name.range);
         payload.stream_id(name.stream);
         payload.time_sec(name.created);
+    }
+    if let Some(done) = done {
+        payload.flag(true);
+        done.write(&mut payload);
     }
     Req::new(Op::CreateStream).structure(payload)
 }
@@ -5355,6 +5362,7 @@ mod tests {
                 },
             ],
             flags: AppendFlags::PURGE_ONLY,
+            done: None,
         };
         let action = dn_action(&cmd).unwrap();
         assert_eq!(action.op, Op::DnCreate);
@@ -5393,7 +5401,8 @@ mod tests {
             stream: StreamId::new(0),
             sn: SnId::new(1),
         };
-        let initial = DnCreateCmd { rows: vec![existing.clone()], flags: AppendFlags::default() };
+        let initial =
+            DnCreateCmd { rows: vec![existing.clone()], flags: AppendFlags::default(), done: None };
         assert!(dn.apply_create(initial).unwrap().is_none());
 
         let require_new = DnCreateCmd {
@@ -5410,6 +5419,7 @@ mod tests {
                 },
             ],
             flags: AppendFlags::REQUIRE_NEW,
+            done: None,
         };
         let reject = dn.apply_create(require_new).unwrap().unwrap();
         assert_eq!(reject.status, Status::BadRequest);
@@ -5431,6 +5441,7 @@ mod tests {
                 },
             ],
             flags: AppendFlags::REQUIRE_EXISTS,
+            done: None,
         };
         let reject = dn.apply_create(require_exists).unwrap().unwrap();
         assert_eq!(reject.status, Status::NotFound);
@@ -5454,7 +5465,8 @@ mod tests {
         assert!(
             dn.apply_create(DnCreateCmd {
                 rows: vec![existing.clone()],
-                flags: AppendFlags::default()
+                flags: AppendFlags::default(),
+                done: None,
             })
             .unwrap()
             .is_none()
@@ -5463,6 +5475,7 @@ mod tests {
         let cmd = DnCreateCmd {
             rows: vec![DnCreateRow { id: ObjectId::new(1), stream: StreamId::new(1), ..existing }],
             flags: AppendFlags::REQUIRE_NEW,
+            done: None,
         };
         let id = cmd.rows[0].id;
         let action = dn_action(&cmd).unwrap();
@@ -5525,6 +5538,7 @@ mod tests {
                 },
             ],
             flags: AppendFlags::default(),
+            done: None,
         })
         .unwrap();
         let index = dn.queue_client(action).unwrap().wait().unwrap();
@@ -5868,7 +5882,8 @@ mod tests {
             stream: StreamId::new(7),
             sn: SnId::new(1),
         };
-        dn.apply_create(DnCreateCmd { rows: vec![row], flags: AppendFlags::default() }).unwrap();
+        dn.apply_create(DnCreateCmd { rows: vec![row], flags: AppendFlags::default(), done: None })
+            .unwrap();
         let cmd = DnSealCmd {
             name: "/x".into(),
             object: ObjectId::new(4),
@@ -6180,6 +6195,7 @@ mod tests {
             dn.apply_create(DnCreateCmd {
                 rows: vec![original.clone()],
                 flags: AppendFlags::default(),
+                done: None,
             })
             .unwrap()
             .is_none()
@@ -6195,6 +6211,7 @@ mod tests {
             dn.apply_create(DnCreateCmd {
                 rows: vec![candidate.clone()],
                 flags: AppendFlags::default(),
+                done: None,
             })
             .unwrap()
             .is_none()

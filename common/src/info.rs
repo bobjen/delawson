@@ -517,6 +517,18 @@ pub struct StreamDone {
 }
 
 impl StreamDone {
+    /// The known totals for a stream sealed before its first append.
+    pub const fn empty() -> Self {
+        Self {
+            records: SRoff::ZERO,
+            totals: Totals {
+                extents: ExtentId::FIRST,
+                logical: SLoff::ZERO,
+                compressed: SCoff::ZERO,
+            },
+        }
+    }
+
     pub fn write(self, payload: &mut StructWriter) {
         payload.sroff(self.records);
         payload.extent_id(self.totals.extents);

@@ -2248,18 +2248,9 @@ fn make_object(
                     ));
                 }
                 if flags.seal() {
-                    return fe.begin_object_seal(
-                        &onward,
-                        path,
-                        located,
-                        Respond::new(move |sealed| {
-                            if sealed.status == Status::Ok {
-                                reply.send(answer);
-                            } else {
-                                reply.send(sealed);
-                            }
-                        }),
-                    );
+                    // DN and SN stored the empty sealed stream in their create actions.
+                    // No follow-up seal round trips are needed.
+                    return reply.send(answer);
                 }
                 fe.remember_object(&path, located, Some(false));
                 fe.note_object_stream(&path, located.stream, false);
@@ -2295,15 +2286,17 @@ fn make_object(
             }
             open.stage_metadata_pending.store(false, Ordering::Release);
             if flags.seal() {
-                return fe.finish_self_sealing_append(
-                    &onward,
-                    path,
-                    located,
-                    &en_answer,
-                    stream_done,
-                    receipt_answer,
-                    Respond::new(move |answer| reply.send(answer)),
-                );
+                if stream_done.is_none()
+                    || !matches!(EnReceipt::read_with_seal(en_answer.args()), Ok((_, Some(_))))
+                {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "self-sealing create did not return sealed totals",
+                    ));
+                }
+                // The SN sealed the stream before replying, and DN included those
+                // totals in the object create action before replying to FE.
+                return reply.send(receipt_answer);
             }
             fe.remember_object(&path, located, Some(false));
             fe.update_cached_stream(&path, located.stream, |stream| {
