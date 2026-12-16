@@ -68,10 +68,10 @@ Stable indexes are possible, referencing
 - Members of multiple Raft rings on each metadata machine (avoid stranding RAM or CPU)
 - Small objects supported by directory and object metadata on disk rather than in RAM
 - 4 replicas of data (or greater strength erasure coding)
-- Big clusters, up to 2^64 machines. The key is bounded fanout between layers, with each SN (metadata)
+- Big clusters, up to 2^64 machines. Bounded fanout between layers, with each SN (metadata)
   talking to only some ENs (data).
 - Metadata in big growable arrays: block pool of 64KB chunks mapped to reserved virtual memory
-- Linear hashing to index into those arrays without needing locks to rewrite table
+- Linear hashing to index into those arrays without needing long locks to rewrite table
 - Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
   key, any client can send it the unlock key and it can recognize it is correct from the auth code
 - Raft modified to accept data loss if majority of members know they have lost data
