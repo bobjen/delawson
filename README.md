@@ -22,9 +22,9 @@ A single DeLawson object holds up to 2^64 records. A cluster can have up to 2^64
 Record numbers are stable. An object is decomposed through four levels:
 
 ```
-object  ──▶ metadata + list of streams      (cumulative record count per stream)
-stream  ──▶ list of extents                 (cumulative record count per extent)
-extent  ──▶ list of instances               (replicas; erasure-coded once sealed)
+object  ──▶ metadata + list of streams
+stream  ──▶ list of extents
+extent  ──▶ list of instances
 instance ─▶ contiguous block of data on disk
 ```
 
@@ -45,7 +45,7 @@ The DN tier will be self-hosted: directory and object metadata live in DeLawson
 keyed objects, reached through a small bootstrap root that is the only state
 stored outside the object hierarchy. (Currently it's just another Raft ring.)
 
-### Two object flavors
+There will be two flavors of object:
 
 - **Sequential** — variable-length records, appended only at the end,
   addressed by 64-bit record number.
@@ -56,6 +56,40 @@ Since it is open source, a storage cluster can run inside a compute cluster, sha
 Stable indexes are possible, referencing 
 (object, record number) for sequential objects and (object, key) for keyed objects.
 
+## Useful bits (not all implemented)
+
+- Tracks record numbers. Appends, extents, streams can be rewritten, but record numbers are stable.
+- AEGIS-256x2 encryption and authentication, LZ4 compression
+- Billing is proportional to costs: for example billing by physical storage not logical
+- Throughput not latency: everything is asynchronous and batched.
+- Big objects, up to 2^64 records. I've tested a yottabyte object (it had a lot of internal redundancy).
+- Nested failure domains. Power, software deployments, physical layout should be nested not orthogonal.
+- 7-member Raft rings for in-RAM metadata, with only 3 or 4 members holding metadata in RAM
+- Members of multiple Raft rings on each metadata machine (avoid stranding RAM or CPU)
+- Small objects supported by directory and object metadata on disk rather than in RAM
+- 4 replicas of data (or greater strength erasure coding)
+- Big clusters, up to 2^64 machines. The key is bounded fanout between layers, with each SN (metadata)
+  talking to only some ENs (data).
+- Metadata in big growable arrays: block pool of 64KB chunks mapped to reserved virtual memory
+- Linear hashing to index into those arrays without needing locks to rewrite table
+- Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
+  key, any client can send it the unlock key and it can recognize it is correct from the auth code
+- Raft modified to accept data loss if majority of members know they have lost data
+- Long-lived staging areas on SSD for ingress, interleaves appends from many extents from same SN
+- Duplicated RS code, 2(8+2), for ingress
+- Final extents are contiguous
+- Erasure Coding groups final extents: 2(12+2) if availability wants 2-instances extents, otherwise LRC or Turbo
+- A useful measure of an EC codex is what probability of machine loss makes it lose as much data as 3-instance
+- EC is much cheaper if you repair a whole group at once
+- EC is also cheaper if you do cheap repairs before the safest expensive repairs
+- Placement tracks disks, not just machines
+- Placement does binary search on a table of freespaces to choose a disk proportional to freespace
+- Staging areas (for initial ingress) are also placed by a table, but proportional to IO capacity
+- Logs are compressed and can be read by a tool remotely
+- Logs automatically produce histograms, which can be rolled up. Histograms are useful for finding both rare
+  events and for finding which events are most common
+- SCNs (system change numbers) for all changes (maybe consistent reads or transactions in the future)
+  
 ## Details
 
 Implementation in progress. See [DESIGN.md](DESIGN.md) for the architecture. Github issues are
