@@ -84,7 +84,7 @@ Stable indexes are possible, referencing
   key, any client can send it the unlock key and it can recognize it is correct from the auth code.
 - Raft modified to accept data loss if majority of members know they have lost data.
 - Long-lived staging areas on SSD for ingress, interleaves appends from many extents from same SN.
-- Duplicated RS code, 2(8+2), for ingress.
+- Duplicated RS code, 2(4+2), for ingress.
 - Final extents are contiguous.
 - Erasure Coding groups final extents: 2(12+2) if availability wants 2-instances extents, otherwise LRC or Turbo.
 - A useful measure of an EC codex is what probability of machine loss makes it lose as much data as 3-instance.
