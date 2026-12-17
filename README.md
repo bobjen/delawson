@@ -64,8 +64,9 @@ Stable indexes are possible, referencing
 - Throughput not latency: everything is asynchronous and batched.
 - Big objects through concatenation of small objects. A'=A+A 40 times grows by a factor of a trillion.
 - Big objects, up to 2^64 records. I've tested a yottabyte object (it had a lot of internal redundancy).
-- Binary tree of objects->stream and stream->extent for fast record lookup.
-- Binary tree of sorted extents for disk->extent mapping.
+- B-Tree on objects->stream and stream->extent for fast record lookup.
+- That B-Tree can cache summaries of info that is modified at only the tail, like total record count
+- B-Tree of sorted extents for disk->extent mapping.
 - Virtual directories (arbitrary prefix) allows bounded-fanout representation of user directory tree.
 - Keyed objects can be built from fixed-record objects plus some records serving as indexes.
 - Nested failure domains. Power, software deployments, physical layout should be nested not orthogonal.
