@@ -58,6 +58,8 @@ Stable indexes are possible, referencing
 
 ## Useful bits (not all implemented yet)
 
+Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo of how to do things.
+
 - Tracks record numbers. Appends, extents, streams can be rewritten, but record numbers are stable.
 - AEGIS-256x2 encryption and authentication, LZ4 compression.
 - Billing is proportional to costs: for example billing by physical storage not logical.
