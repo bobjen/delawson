@@ -58,12 +58,15 @@ Stable indexes are possible, referencing
 
 ## Useful bits (not all implemented yet)
 
-Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo of how to do things.
+Will DeLawson get used? I don't know. But even if it doesn't, it serves as a demo of how to do a distributed store.
 
-- Tracks record numbers. Appends, extents, streams can be rewritten, but record numbers are stable.
-- AEGIS-256x2 encryption and authentication, LZ4 compression.
 - Billing is proportional to costs: for example billing by physical storage not logical.
 - Throughput not latency: everything is asynchronous and batched.
+- Tracks record numbers. Appends, extents, streams can be internally rewritten, but record numbers are stable.
+- Automatic compression and encryption of data and messages. LZ4 compression, AEGIS-256x2 encryption and authentication.
+- User appends can calculate CRC on uncompressed unencrypted buffer, then do user validation on buffer, then send
+  CRC and buffer. So buffer corruption after CRC is computed is detected. CRC checked before returning data.
+- Fast 64-bit CRC and per-thread RNG, but AESIG auth codes make CRC not needed for encrypted data.
 - Big objects through concatenation of small objects. A'=A+A 40 times grows by a factor of a trillion.
 - Big objects, up to 2^64 records. I've tested a yottabyte object (it had a lot of internal redundancy).
 - B-Tree on objects->stream and stream->extent for fast record lookup.
@@ -71,6 +74,8 @@ Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo
 - B-Tree of sorted extents for disk->extent mapping.
 - Virtual directories (arbitrary prefix) allows bounded-fanout representation of user directory tree.
 - Keyed objects can be built from fixed-record objects plus some records serving as indexes.
+- Documentation appends chapters and subsections, it does not renumber, so chapter references are stable. Which
+  is the same protocol as keyed objects built on top of stable records. Updatable records, same thing.
 - Nested failure domains. Power, software deployments, network, rack should be nested not orthogonal.
 - Placement obeys several independent rules, each choosing the coarsest failure domain with enough slack.
 - Placement tracks disks, not just machines.
@@ -93,9 +98,13 @@ Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo
 - Big objects guarantee their metadata (and binary search trees) stay in RAM.
 - 4 replicas of data (or cheaper but greater strength erasure coding).
 - Big clusters, up to 2^64 machines. Bounded fanout between layers, with each SN (metadata)
-  talking to only some ENs (data), random except spread out uniformly across failure domains.
-- Metadata in big growable arrays: block pool of 64KB chunks mapped to reserved virtual memory.
-- Linear hashing to index into those arrays without needing long locks to rewrite table.
+  talking to only some ENs (data), random sets except spread uniformly across failure domains.
+- Metadata in big growable arrays: block pool of 64KB chunks mapped to reserved virtual array memory.
+- Linear hashing to index into those arrays without needing long locks to rewrite table (hash table also
+  in such growable virtual arrays).
+- Virtual array indexes can serve as public IDs for extents and streams and objects, but to allow shrinking,
+  keep IDs above some point in a hash table and really map them to lower holes. IDs below the threshold map
+  to actual virtual array slots.
 - Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
   key, any client can send it the unlock key and it can recognize it is correct from the auth code.
 - Raft modified to accept data loss if majority of members know they have lost data.
@@ -108,19 +117,15 @@ Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo
 - FE caches object/stream/extent/primary metadata so future appends can go straight to EN, or can tell DN/SN that
   previous stream/extent is already sealed.
 - Backwards compatibility by serialized representations having a leading OP enum, a new OP allows a new parser.
-- Fast 64-bit CRC and per-thread RNG.
 - Compressing message batches usually improves network enough to pay for the compression.
 - Soft-deleted on all layers followed by hard delete. Each layer preserves soft delete for n days independently,
   but having them all start their timers at once allows the eventual hard delete to clean up everything immediately.
 - Different typed integers for compressed, logical etc to catch callers passing in wrong arguments
 - Multiple record formats: null-terminated, length-prefixed, newline-terminated
 - Binary uploads use no-marker record format, which is internally length-prefixed but invisible to upload/download
-- Do not move data: EN, SN have data age out rather than rebalancing, instead new data is sent elsewhere
-- Documentation appends chapters and subsections, it does not renumber, so chapter references are stable. Which
-  is the same protocol as keyed objects built on top of stable records. Updateable records, same thing.
+- Do not move data: EN, SN have data age out rather than rebalancing, instead new data is sent elsewhere. DN metadata
+  does get rebalanced.
 - One path to every object is official, but shared directories are allowed (mapping to official paths).
-- Virtual array indexes can serve as public IDs, but to allow shrinking, keep IDs above some point in a hash table
-  and really map them to lower holes. IDs below the threshold map to actual virtual array slots.
 - Nullius in verba: take nobody's word for it, test and derive everything
   
 ## Details
