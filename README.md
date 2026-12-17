@@ -93,7 +93,7 @@ Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo
 - Big objects guarantee their metadata (and binary search trees) stay in RAM.
 - 4 replicas of data (or cheaper but greater strength erasure coding).
 - Big clusters, up to 2^64 machines. Bounded fanout between layers, with each SN (metadata)
-  talking to only some ENs (data).
+  talking to only some ENs (data), random except spread out uniformly across failure domains.
 - Metadata in big growable arrays: block pool of 64KB chunks mapped to reserved virtual memory.
 - Linear hashing to index into those arrays without needing long locks to rewrite table.
 - Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
