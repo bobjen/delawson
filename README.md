@@ -83,16 +83,18 @@ Stable indexes are possible, referencing
 - Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
   key, any client can send it the unlock key and it can recognize it is correct from the auth code.
 - Raft modified to accept data loss if majority of members know they have lost data.
+- Placement tracks disks, not just machines.
+- Placement does binary search on a table of freespaces to choose a disk proportional to freespace.
 - Long-lived staging areas on SSD for ingress, interleaves appends from many extents from same SN.
+- Staging areas are also placed by a table, but proportional to IO capacity.
+- Each SN has at most one staging area per disk and sends new appends to them round robin
+- If SN cannot keep all its staging areas busy it uses fewer staging areas to keep all used ones busy enough
 - Duplicated RS code, 2(4+2), for ingress.
 - Final extents are contiguous.
 - Erasure Coding groups final extents: 2(12+2) if availability wants 2-instances extents, otherwise LRC or Turbo.
 - A useful measure of an EC codex is what probability of machine loss makes it lose as much data as 3-instance.
 - EC is much cheaper if you repair a whole group at once.
 - EC is also cheaper if you do cheap repairs before the safest expensive repairs.
-- Placement tracks disks, not just machines.
-- Placement does binary search on a table of freespaces to choose a disk proportional to freespace.
-- Staging areas (for initial ingress) are also placed by a table, but proportional to IO capacity.
 - Logs are compressed and can be read by a tool remotely.
 - Logs automatically produce histograms, which can be rolled up. Histograms are useful for finding both rare
   events and for finding which events are most common.
