@@ -71,7 +71,20 @@ Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo
 - B-Tree of sorted extents for disk->extent mapping.
 - Virtual directories (arbitrary prefix) allows bounded-fanout representation of user directory tree.
 - Keyed objects can be built from fixed-record objects plus some records serving as indexes.
-- Nested failure domains. Power, software deployments, physical layout should be nested not orthogonal.
+- Nested failure domains. Power, software deployments, network, rack should be nested not orthogonal.
+- Placement obeys several independent rules, each choosing the coarsest failure domain with enough slack.
+- Placement tracks disks, not just machines.
+- Placement does binary search on a table of freespaces to choose a disk proportional to freespace.
+- Long-lived staging areas on SSD for ingress, interleaves appends from many extents from same SN.
+- Staging areas are also placed by a table, but proportional to IO capacity.
+- Each SN has at most one staging area per disk and sends new appends to them round robin
+- If SN cannot keep all its staging areas busy it uses fewer staging areas to keep all used ones busy enough
+- Duplicated RS code, 2(4+2), for ingress staging areas.
+- Final extent instances are contiguous.
+- Erasure Coding groups final extents: 2(12+2) if availability wants 2-instances extents, otherwise LRC or Turbo.
+- A useful measure of an EC codex is what probability of machine loss makes it lose as much data as 3-instance.
+- EC is much cheaper if you repair a whole group at once.
+- EC is also cheaper if you do cheap repairs before the safest expensive repairs.
 - 7-member Raft rings for in-RAM metadata, with only 3 or 4 members holding metadata in RAM.
 - Members of multiple Raft rings on each metadata machine (avoid stranding RAM or CPU).
 - Small objects combine their data in common streams and extents.
@@ -86,18 +99,6 @@ Will DeLawson get used? I don't know. But even if it doesn't it serves as a demo
 - Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
   key, any client can send it the unlock key and it can recognize it is correct from the auth code.
 - Raft modified to accept data loss if majority of members know they have lost data.
-- Placement tracks disks, not just machines.
-- Placement does binary search on a table of freespaces to choose a disk proportional to freespace.
-- Long-lived staging areas on SSD for ingress, interleaves appends from many extents from same SN.
-- Staging areas are also placed by a table, but proportional to IO capacity.
-- Each SN has at most one staging area per disk and sends new appends to them round robin
-- If SN cannot keep all its staging areas busy it uses fewer staging areas to keep all used ones busy enough
-- Duplicated RS code, 2(4+2), for ingress.
-- Final extents are contiguous.
-- Erasure Coding groups final extents: 2(12+2) if availability wants 2-instances extents, otherwise LRC or Turbo.
-- A useful measure of an EC codex is what probability of machine loss makes it lose as much data as 3-instance.
-- EC is much cheaper if you repair a whole group at once.
-- EC is also cheaper if you do cheap repairs before the safest expensive repairs.
 - Logs are compressed and can be read by a tool remotely.
 - Logs automatically produce histograms, which can be rolled up. Histograms are useful for finding both rare
   events and for finding which events are most common.
