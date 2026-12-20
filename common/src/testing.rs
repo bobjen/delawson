@@ -161,13 +161,7 @@ pub fn en_config() -> ENConfig {
 }
 
 pub fn fe_config() -> FEConfig {
-    FEConfig {
-        knobs: knobs(),
-        stateless: true,
-        info_entries: 10_000,
-        retain_append_payloads: true,
-        prepare_append_payloads: true,
-    }
+    FEConfig { knobs: knobs(), stateless: true, info_entries: 10_000 }
 }
 
 pub fn dn_config() -> DNConfig {

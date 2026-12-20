@@ -184,6 +184,8 @@ struct Wanting {
     flags: AppendFlags,
     crc: u64,
     body: Vec<u8>,
+    payloads_prepared: bool,
+    request: Arc<Req>,
     /// What the writer said the block holds: compressed size, logical size, records.
     /// Carried, never invented and never recomputed.
     holds: Holds,
@@ -307,7 +309,7 @@ struct FE {
     /// A known open stream can skip DN; sealed or unknown routes cannot.
     last_object: Mutex<Option<(String, ObjectRoute)>>,
     /// Payloads remain available for an EN retry until the append response returns.
-    append_payloads: Mutex<HashMap<u64, Vec<Vec<u8>>>>,
+    append_payloads: Mutex<HashMap<u64, Arc<Req>>>,
     next_append_ticket: AtomicU64,
 }
 
@@ -349,7 +351,7 @@ impl Service for FE {
             Op::SoftDeleteObject | Op::DeleteObject => {
                 return self.delete_after_seal(process, &request, reply);
             }
-            Op::AppendRecord => return self.append(process, &request, reply),
+            Op::AppendRecord => return self.append(process, request, reply),
             Op::ReadRecord => return self.read(process, &request, reply),
             Op::SealObject => return self.seal_object(process, &request, reply),
             _ => {}
@@ -976,30 +978,26 @@ impl FE {
                 "an append payload fetch has trailing arguments",
             ));
         }
-        let payloads = self.append_payloads.lock().expect("FE append payloads");
-        let Some(pieces) = payloads.get(&ticket) else {
+        let retained =
+            self.append_payloads.lock().expect("FE append payloads").get(&ticket).cloned();
+        let Some(retained) = retained else {
             return reply.send(Resp::error(Status::NotFound, "append payload ticket expired"));
         };
         let mut response = StructWriter::new();
-        response.number_u32(pieces.len() as u32);
-        for piece in pieces {
-            response.bytes(piece);
+        if let Err(error) = write_append_payloads(&retained, &mut response) {
+            return reply.send(Resp::error(
+                Status::Internal,
+                format!("could not read retained append request: {error}"),
+            ));
         }
         reply.send(Resp::from_args(Status::Ok, vec![response.finish(Op::AppendPayloadResp)]));
     }
 
-    fn retain_append_payload_parts(&self, first: &AppendPart, tail: &[AppendPart]) -> u64 {
+    fn retain_append_request(&self, request: Arc<Req>) -> u64 {
         let ticket = self.next_append_ticket.fetch_add(1, Ordering::Relaxed);
         assert_ne!(ticket, 0, "FE append payload ticket wrapped");
-        if self.config.retain_append_payloads && self.config.prepare_append_payloads {
-            let payloads = std::iter::once(&first.body)
-                .chain(tail.iter().map(|part| &part.body))
-                .cloned()
-                .collect();
-            let old =
-                self.append_payloads.lock().expect("FE append payloads").insert(ticket, payloads);
-            assert!(old.is_none(), "FE append payload ticket reused");
-        }
+        let old = self.append_payloads.lock().expect("FE append payloads").insert(ticket, request);
+        assert!(old.is_none(), "FE append payload ticket reused");
         ticket
     }
 
@@ -1013,8 +1011,9 @@ impl FE {
             wanting.framing,
             wanting.flags.seal(),
             wanting.flags.return_metadata(),
-            &AppendPart { holds: wanting.holds, crc: wanting.crc, body: wanting.body.clone() },
+            &AppendPart { holds: wanting.holds, crc: wanting.crc, body: Vec::new() },
             &wanting.tail,
+            Arc::clone(&wanting.request),
         )
     }
 
@@ -1026,8 +1025,9 @@ impl FE {
         return_metadata: bool,
         first: &AppendPart,
         tail: &[AppendPart],
+        request: Arc<Req>,
     ) -> (u64, AppendPayloadMetadata) {
-        let ticket = self.retain_append_payload_parts(first, tail);
+        let ticket = self.retain_append_request(request);
         let pieces = std::iter::once((&first.holds, first.crc))
             .chain(tail.iter().map(|part| (&part.holds, part.crc)))
             .map(|(holds, crc)| AppendPiece { holds: *holds, crc, bytes: Vec::new() })
@@ -1046,10 +1046,7 @@ impl FE {
     }
 
     fn discard_append_payload(&self, metadata: Option<&AppendPayloadMetadata>) {
-        if self.config.retain_append_payloads
-            && self.config.prepare_append_payloads
-            && let Some(metadata) = metadata
-        {
+        if let Some(metadata) = metadata {
             self.append_payloads.lock().expect("FE append payloads").remove(&metadata.ticket);
         }
     }
@@ -1233,18 +1230,17 @@ impl FE {
 
     /// An append: resolve the name — making the object if it is not there — find the
     /// extent, and hand the bytes to its primary.
-    fn append(self: &Arc<Self>, process: &Arc<Process>, request: &Req, mut reply: Reply) {
-        let prepare_payloads = self.config.prepare_append_payloads;
+    fn append(self: &Arc<Self>, process: &Arc<Process>, request: Req, mut reply: Reply) {
+        let request = Arc::new(request);
         let ParsedAppend { path, expect, framing, flags, first, tail } =
-            match ParsedAppend::of_with_payloads(request, prepare_payloads).and_then(|append| {
+            match ParsedAppend::of_with_payloads(&request, false).and_then(|append| {
                 append.validate_bytes(process.cluster.extents.max_append_bytes)?;
                 Ok(append)
             }) {
                 Ok(append) => append,
                 Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
             };
-        let AppendPart { holds, crc, body } = first;
-        reply.about(format_args!("{path},bytes {},logical {}", body.len(), holds.logical));
+        reply.about(format_args!("{path},logical {}", first.holds.logical));
         let cached = if !expect.asked()
             && !flags.require_exists()
             && !flags.require_new()
@@ -1260,25 +1256,50 @@ impl FE {
             None
         };
         if let Some(located) = cached {
+            let AppendPart { holds, crc, body } = first;
             return self.append_to_located(
-                process, path, located, framing, flags, holds, crc, body, tail, reply,
+                process,
+                path,
+                located,
+                framing,
+                flags,
+                holds,
+                crc,
+                body,
+                tail,
+                false,
+                Arc::clone(&request),
+                reply,
             );
         }
         let named = path.clone();
-        let first_part = AppendPart { holds, crc, body: body.clone() };
         let (_, initial_append) = self.append_payload_metadata_for_parts(
             process,
             framing,
             flags.seal(),
             flags.return_metadata(),
-            &first_part,
+            &first,
             &tail,
+            Arc::clone(&request),
         );
+        let (holds, crc) = (first.holds, first.crc);
+        let request_for_continuation = Arc::clone(&request);
         let continuation =
             move |fe: &Arc<FE>, process: &Arc<Process>, located: Located, reply: Reply| {
                 fe.remember_object(&named, located, None);
                 fe.append_to_located(
-                    process, named, located, framing, flags, holds, crc, body, tail, reply,
+                    process,
+                    named,
+                    located,
+                    framing,
+                    flags,
+                    holds,
+                    crc,
+                    Vec::new(),
+                    tail,
+                    false,
+                    Arc::clone(&request_for_continuation),
+                    reply,
                 );
             };
         // An uncached append is also the request that resolves the path. DN
@@ -1318,6 +1339,8 @@ impl FE {
         crc: u64,
         body: Vec<u8>,
         tail: Vec<AppendPart>,
+        payloads_prepared: bool,
+        request: Arc<Req>,
         reply: impl Into<Respond>,
     ) {
         let reply = reply.into();
@@ -1334,8 +1357,20 @@ impl FE {
         }
         self.remember_object(&path, located, None);
         let stream_name = located.stream;
-        let wanting =
-            Wanting { path, located, framing, flags, crc, body, holds, tail, tries: TRIES, reply };
+        let wanting = Wanting {
+            path,
+            located,
+            framing,
+            flags,
+            crc,
+            body,
+            payloads_prepared,
+            request,
+            holds,
+            tail,
+            tries: TRIES,
+            reply,
+        };
         let (created_stream, sealed) = {
             let mut last = self.last_object.lock().expect("last object route");
             if let Some((cached_path, route)) = last.as_mut()
@@ -1395,9 +1430,35 @@ impl FE {
 
     /// The bytes go to the primary instance. SN has already associated the extent
     /// with its stage at the EN, so FE needs only the primary route.
-    fn to_primary(self: &Arc<Self>, process: &Arc<Process>, wanting: Wanting, open: Open) {
-        let Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply } =
-            wanting;
+    fn to_primary(self: &Arc<Self>, process: &Arc<Process>, mut wanting: Wanting, open: Open) {
+        // Ticketed appends retain their original request for EN fetches. Only
+        // materialize body vectors when a cached route sends the append directly.
+        if !wanting.payloads_prepared {
+            match ParsedAppend::of_with_payloads(&wanting.request, true) {
+                Ok(append) => {
+                    wanting.body = append.first.body;
+                    wanting.tail = append.tail;
+                    wanting.payloads_prepared = true;
+                }
+                Err(error) => {
+                    return wanting.reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                }
+            }
+        }
+        let Wanting {
+            path,
+            located,
+            framing,
+            flags,
+            crc,
+            body,
+            payloads_prepared,
+            request,
+            holds,
+            tail,
+            tries,
+            reply,
+        } = wanting;
         let identity = format!("EN{}", open.primary.0);
         let ask = append_request(
             &open,
@@ -1422,8 +1483,20 @@ impl FE {
                     fe.note_extent(located.stream, true);
                     fe.note_object_stream(&path, located.stream, false);
                 }
-                let wanting =
-                    Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply };
+                let wanting = Wanting {
+                    path,
+                    located,
+                    framing,
+                    flags,
+                    crc,
+                    body,
+                    payloads_prepared,
+                    request,
+                    holds,
+                    tail,
+                    tries,
+                    reply,
+                };
                 return fe.after_seal(&onward, wanting, open, answer);
             }
             if answer.status != Status::Ok && !flags.seal() {
@@ -1621,8 +1694,20 @@ impl FE {
             }
         };
         let (ticket, metadata) = self.append_payload_metadata(process, &wanting);
-        let Wanting { path, located, framing, flags, crc, body, holds, tail, tries, reply } =
-            wanting;
+        let Wanting {
+            path,
+            located,
+            framing,
+            flags,
+            crc,
+            body,
+            payloads_prepared,
+            request,
+            holds,
+            tail,
+            tries,
+            reply,
+        } = wanting;
         // A stream that will take no more must not be routed again. A self-sealing
         // append can leave the one-entry cache alone; its next useful route will
         // replace it.
@@ -1665,7 +1750,18 @@ impl FE {
                     // stream, but only the request that opened it carries an EN
                     // route. Retry this payload against the now-current stream.
                     return fe.append_to_located(
-                        &onward, path, next, framing, flags, holds, crc, body, tail, reply,
+                        &onward,
+                        path,
+                        next,
+                        framing,
+                        flags,
+                        holds,
+                        crc,
+                        body,
+                        tail,
+                        payloads_prepared,
+                        request,
+                        reply,
                     );
                 };
                 let Some(open) =
@@ -2093,11 +2189,7 @@ impl ParsedAppend {
                 payload.skip_bytes()?;
                 Vec::new()
             };
-            parts.push(AppendPart {
-                holds,
-                crc,
-                body,
-            });
+            parts.push(AppendPart { holds, crc, body });
         }
         let flags = AppendFlags::read(&mut payload)?;
         payload.done()?;
@@ -2107,6 +2199,34 @@ impl ParsedAppend {
         let first = parts.remove(0);
         Ok(Self { path, expect, framing, flags, first, tail: parts })
     }
+}
+
+/// Return the opaque payload fields from a retained append request without
+/// materializing a temporary Vec for each body.
+fn write_append_payloads(request: &Req, response: &mut StructWriter) -> common::Result<()> {
+    let (mut payload, rest) =
+        structure(&request.args(), Op::AppendRecord, "a retained append request")?;
+    let _path = payload.text()?;
+    let _expect = Expecting::read(&mut payload)?;
+    let kind = payload.number_u8()?;
+    let width = payload.number_u32()?;
+    Framing::of_wire(kind, width)?;
+    let count = payload.number_u32()?;
+    if count == 0 {
+        return Err(common::Error::new("a retained append has no blocks"));
+    }
+    response.number_u32(count);
+    for _ in 0..count {
+        let _holds = Holds::read(&mut payload)?;
+        let _crc = payload.number_u64()?;
+        payload.copy_bytes_to(response)?;
+    }
+    let _flags = AppendFlags::read(&mut payload)?;
+    payload.done()?;
+    if !rest.is_empty() {
+        return Err(common::Error::new("a retained append has trailing arguments"));
+    }
+    Ok(())
 }
 
 /// Both lookup forms preserve the caller's object identity expectation.
@@ -3262,8 +3382,8 @@ mod tests {
         for plain in [b"".as_slice(), b"a\0\n\xff", &[42; 4096]] {
             let mut framed = (plain.len() as u32).to_le_bytes().to_vec();
             framed.extend_from_slice(plain);
-            let stored = common::block::squeeze(Compress::Lz4, &framed)
-                .unwrap_or_else(|| framed.clone());
+            let stored =
+                common::block::squeeze(Compress::Lz4, &framed).unwrap_or_else(|| framed.clone());
             let mut append = ParsedAppend {
                 path: "/bytes".into(),
                 expect: Expecting::whatever(),

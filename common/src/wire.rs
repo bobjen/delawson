@@ -1005,6 +1005,32 @@ impl<'a> StructReader<'a> {
         Ok(bytes)
     }
 
+    /// Copy a length-prefixed byte field directly to another structure writer.
+    /// This avoids allocating a temporary Vec when forwarding an opaque field.
+    pub fn copy_bytes_to(&mut self, writer: &mut StructWriter) -> Result<()> {
+        let length = u32::from_le_bytes(self.read_array::<4>()?) as usize;
+        if length > self.remaining() {
+            return Err(Error::new("structure payload ends mid-value"));
+        }
+        self.check_input()?;
+        writer.number_u32(length as u32);
+        let mut left = length;
+        while left != 0 {
+            if self.current.is_empty() {
+                self.current = self.bytes.chunk(self.at);
+            }
+            let n = self.current.len().min(left);
+            if n == 0 {
+                return Err(Error::new("structure payload ends mid-value"));
+            }
+            writer.bytes.extend_from_slice(&self.current[..n]);
+            self.current = &self.current[n..];
+            self.at += n;
+            left -= n;
+        }
+        Ok(())
+    }
+
     pub fn skip_bytes(&mut self) -> Result<()> {
         let length = u32::from_le_bytes(self.read_array::<4>()?) as usize;
         if length > self.remaining() {

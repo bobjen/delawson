@@ -1125,22 +1125,6 @@ pub struct FEConfig {
     /// answer comes back shorter than planned, says so, and the assembly stops at the
     /// first name it does not have (`A-BATCH-ANSWER-IS-A-PREFIX`).
     pub info_entries: u64,
-    /// Diagnostic benchmark switch: retain append bodies behind tickets so ENs can
-    /// fetch them. Disable only with a downstream append bypass that will not fetch.
-    #[serde(default = "default_retain_append_payloads")]
-    pub retain_append_payloads: bool,
-    /// Diagnostic benchmark switch: do not materialize append bodies in FE. Only use
-    /// with a downstream append bypass; the normal default prepares them for EN fetch.
-    #[serde(default = "default_prepare_append_payloads")]
-    pub prepare_append_payloads: bool,
-}
-
-fn default_retain_append_payloads() -> bool {
-    true
-}
-
-fn default_prepare_append_payloads() -> bool {
-    true
 }
 
 macro_rules! loaders {
