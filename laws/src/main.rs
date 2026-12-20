@@ -429,9 +429,9 @@ enum Cmd {
         /// if it does not exist yet.
         #[arg(long, default_value = "lf")]
         framing: String,
-        /// Send a CRC of the framed block, which is the store's promise back that
-        /// what it holds is what was sent. A real caller computes this over its own
-        /// buffer, after its own checks; this computes it here.
+        /// Send a CRC of each uncompressed user-format piece, which is the store's
+        /// promise back that what it holds is what was sent. Storage-only framing
+        /// such as the hidden Bytes length is not included.
         #[arg(long)]
         crc: bool,
         /// The object this must still be, as `RANGE:ID:SECOND` from `object-info`. Without
@@ -440,6 +440,9 @@ enum Cmd {
         /// answering about something else (§17.36).
         #[arg(long)]
         expect: Option<String>,
+        /// Return the append receipt and metadata instead of status only.
+        #[arg(long)]
+        return_metadata: bool,
         #[command(flatten)]
         flags: MutFlags,
         #[command(flatten)]
@@ -454,6 +457,9 @@ enum Cmd {
         framing: String,
         #[arg(long)]
         file: PathBuf,
+        /// Return the append receipt and metadata instead of status only.
+        #[arg(long)]
+        return_metadata: bool,
         #[command(flatten)]
         flags: MutFlags,
     },
@@ -1228,7 +1234,6 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                             expecting(&None)?.write(&mut payload);
                             payload.number_u8(kind);
                             payload.number_u32(width);
-                            payload.number_u64(0);
                             payload.number_u32(parts.len() as u32);
                             for (holds, stored, _) in parts {
                                 holds.write(&mut payload);
@@ -1347,6 +1352,7 @@ fn create_one_extent(
         framing: "lf".to_string(),
         crc: false,
         expect: None,
+        return_metadata: false,
         flags: MutFlags::default(),
         body: Body { data: Some("benchmark".to_string()), file: None },
     };
@@ -1632,15 +1638,21 @@ fn frame(framing: Framing, record: &[u8]) -> Result<Vec<u8>> {
     Ok(framed)
 }
 
-/// Compress one logical append into independently readable pieces. The enclosing
-/// request may be large, but no stored piece exceeds EN's one-megabyte read unit.
+/// Prepare one logical append as independently readable pieces. Bytes framing is
+/// wrapped as one length-prefixed record before compression; other framings may be
+/// split at record boundaries to fit EN's one-megabyte read unit.
 fn append_parts(framing: Framing, block: &[u8]) -> Result<Vec<(Holds, Vec<u8>, u64)>> {
     if framing == Framing::Bytes {
-        let stored = squeeze(Compress::Lz4, block).unwrap_or_else(|| block.to_vec());
+        let length = u32::try_from(block.len())
+            .map_err(|_| Error::new("a bytes append is longer than a length field can say"))?;
+        let mut framed = Vec::with_capacity(block.len().saturating_add(4));
+        framed.extend_from_slice(&length.to_le_bytes());
+        framed.extend_from_slice(block);
+        let stored = squeeze(Compress::Lz4, &framed).unwrap_or_else(|| framed.clone());
         return Ok(vec![(
-            Holds::of(framing, b"", block, stored.len())?,
+            Holds::of(Framing::Length, b"", &framed, stored.len())?,
             stored,
-            common::crc::of(block),
+            common::crc::of(&framed[4..]),
         )]);
     }
     const COMPRESSED_TARGET: usize = 1 << 20;
@@ -1993,6 +2005,7 @@ fn say(
 /// finds. Nothing in between ever looked inside, and nothing in between could have
 /// checked this.
 fn records_of(framing: Framing, pieces: &[Piece]) -> Result<Vec<(u64, Vec<u8>)>> {
+    let byte_view = framing == Framing::Bytes;
     let framing = framing.storage();
     let mut found = Vec::new();
     // ⚠️ A record may span blocks (§8.2.3), so the tail of one block is carried into
@@ -2006,7 +2019,16 @@ fn records_of(framing: Framing, pieces: &[Piece]) -> Result<Vec<(u64, Vec<u8>)>>
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| Error::new("decompressed block size overflow"))?;
         let block = expand(Compress::Lz4, &piece.bytes, expected as usize)?;
-        if piece.crc != 0 && piece.crc != common::crc::of(&block) {
+        let block_crc = if byte_view {
+            let mut crc = 0;
+            for record in framing.records(&block) {
+                crc = common::crc::continuing(crc, record);
+            }
+            crc
+        } else {
+            common::crc::of(&block)
+        };
+        if piece.crc != 0 && piece.crc != block_crc {
             return Err(Error::new(format!(
                 "{} bytes came back and do not match the CRC they were written with",
                 block.len()
@@ -2492,14 +2514,10 @@ fn build(cmd: &Cmd) -> Result<Req> {
             Req::new(Op::ConcatObjects).structure(payload)
         }
 
-        Cmd::Append { path, framing, crc, body, expect, flags } => {
+        Cmd::Append { path, framing, crc, body, expect, return_metadata, flags } => {
             let framing = Framing::parse(framing)?;
             let (kind, width) = framing.wire();
             let block = frame(framing, &body.bytes()?)?;
-            // Over the framed block, which is the logical form — not what it will be
-            // compressed to, since that is the system's representation of the data
-            // rather than the data.
-            let checksum = if *crc { common::crc::of(&block) } else { 0 };
 
             // Compressed here and nowhere below: the client is as far upstream as
             // compression goes, so the bytes are smaller across the internet and no
@@ -2511,14 +2529,17 @@ fn build(cmd: &Cmd) -> Result<Req> {
             expecting(expect)?.write(&mut payload);
             payload.number_u8(kind);
             payload.number_u32(width);
-            payload.number_u64(checksum);
             payload.number_u32(parts.len() as u32);
             for (holds, stored, piece_crc) in parts {
                 holds.write(&mut payload);
                 payload.number_u64(if *crc { piece_crc } else { 0 });
                 payload.bytes(&stored);
             }
-            flags.value()?.write(&mut payload);
+            let mut flags = flags.value()?;
+            if *return_metadata {
+                flags |= AppendFlags::RETURN_METADATA;
+            }
+            flags.write(&mut payload);
             Req::new(Op::AppendRecord).structure(payload)
         }
         Cmd::Seal { path } => {
@@ -2526,7 +2547,7 @@ fn build(cmd: &Cmd) -> Result<Req> {
             payload.text(path);
             Req::new(Op::SealObject).structure(payload)
         }
-        Cmd::AppendBlock { path, framing, file, flags } => {
+        Cmd::AppendBlock { path, framing, file, return_metadata, flags } => {
             let framing = Framing::parse(framing)?;
             let block = std::fs::read(file)
                 .map_err(|e| Error::new(format!("reading append block {}: {e}", file.display())))?;
@@ -2538,14 +2559,17 @@ fn build(cmd: &Cmd) -> Result<Req> {
             expecting(&None)?.write(&mut payload);
             payload.number_u8(kind);
             payload.number_u32(width);
-            payload.number_u64(0);
             payload.number_u32(parts.len() as u32);
             for (holds, stored, _piece_crc) in parts {
                 holds.write(&mut payload);
                 payload.number_u64(0);
                 payload.bytes(&stored);
             }
-            flags.value()?.write(&mut payload);
+            let mut flags = flags.value()?;
+            if *return_metadata {
+                flags |= AppendFlags::RETURN_METADATA;
+            }
+            flags.write(&mut payload);
             Req::new(Op::AppendRecord).structure(payload)
         }
         Cmd::Insert { path, key, body } => {

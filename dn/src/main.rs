@@ -2810,6 +2810,18 @@ impl DN {
                 Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
             }
         };
+        let expect = if payload.remaining() == 0 {
+            Expecting::whatever()
+        } else {
+            match payload.flag() {
+                Ok(true) => match Expecting::read(&mut payload) {
+                    Ok(expect) => expect,
+                    Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+                },
+                Ok(false) => Expecting::whatever(),
+                Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+            }
+        };
         if let Err(e) = payload.done() {
             return reply.send(Resp::error(Status::BadRequest, e.to_string()));
         }
@@ -2822,9 +2834,8 @@ impl DN {
         if let Err(answer) = validate_create_names(std::slice::from_ref(&wanted)) {
             return reply.send(answer);
         }
-        if append.as_ref().is_some_and(|metadata| metadata.payload_len() != 0) {
-            let metadata = append.expect("nonempty append metadata");
-            return self.create_one_after_append(process, wanted, flags, metadata, reply);
+        if let Some(metadata) = append {
+            return self.create_or_append_one(process, wanted, flags, expect, metadata, reply);
         }
         let name = wanted.name.clone();
         self.record_async(
@@ -2838,6 +2849,298 @@ impl DN {
             append,
             reply,
         );
+    }
+
+    /// An append from FE doubles as name resolution. If the object is present,
+    /// append to its current stream; otherwise create the object around this append.
+    fn create_or_append_one(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        wanted: Wanted,
+        flags: AppendFlags,
+        expect: Expecting,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        if flags.seal() != metadata.seal_after {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                "create seal flag disagrees with append metadata",
+            ));
+        }
+
+        enum Target {
+            Missing(bool),
+            Existing(Described),
+            Wait(Arc<ObjectEvent>),
+        }
+
+        let target = {
+            let state = self.state_read();
+            match state.object_table.get(wanted.name.as_str()) {
+                None => Target::Missing(false),
+                Some(object)
+                    if !object.deletion.readable(false)
+                        && flags.overwrite()
+                        && object.deletion.soft_deleted() =>
+                {
+                    if !expect.holds(object.named(self.mine)) {
+                        return reply
+                            .send(Resp::error(Status::NotFound, "object identity changed"));
+                    }
+                    Target::Missing(true)
+                }
+                Some(object) if !object.deletion.readable(false) => {
+                    if flags.require_new() {
+                        return reply.send(bad(format!("object {} already exists", wanted.name)));
+                    }
+                    return reply.send(Resp::error(
+                        Status::NotFound,
+                        format!("object {} is not available for append", wanted.name),
+                    ));
+                }
+                Some(object) if object.append_blocked() => Target::Wait(
+                    self.pending_events
+                        .get(object.pending_key())
+                        .expect("blocked object has a pending event"),
+                ),
+                Some(object) => {
+                    if !expect.holds(object.named(self.mine)) {
+                        return reply
+                            .send(Resp::error(Status::NotFound, "object identity changed"));
+                    }
+                    if flags.require_new() {
+                        return reply.send(bad(format!("object {} already exists", wanted.name)));
+                    }
+                    if flags.overwrite() {
+                        return reply
+                            .send(bad(format!("could not overwrite object {}", wanted.name)));
+                    }
+                    if object.framing != wanted.framing {
+                        return reply.send(bad(format!(
+                            "that object is framed {} because it was made that way, not {}",
+                            object.framing, wanted.framing
+                        )));
+                    }
+                    let Some((first_record, stream)) =
+                        object.streams_from(&state.stream_table).last()
+                    else {
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            format!("{} has no stream", wanted.name),
+                        ));
+                    };
+                    Target::Existing(Described {
+                        object: object.named(self.mine),
+                        dn: self.dn,
+                        stream: StreamName {
+                            range: self.mine,
+                            stream: stream.id,
+                            created: stream.created,
+                        },
+                        sn: stream.sn,
+                        keyed: object.keyed,
+                        framing: object.framing,
+                        first_record,
+                    })
+                }
+            }
+        };
+
+        match target {
+            Target::Missing(existed) if metadata.payload_len() != 0 => {
+                if !existed && (expect.asked() || flags.require_exists()) {
+                    return reply.send(Resp::error(
+                        Status::NotFound,
+                        format!("required object {} does not exist", wanted.name),
+                    ));
+                }
+                self.create_one_after_append(process, wanted, flags, metadata, reply);
+            }
+            Target::Missing(existed) => {
+                if !existed && (expect.asked() || flags.require_exists()) {
+                    return reply.send(Resp::error(
+                        Status::NotFound,
+                        format!("required object {} does not exist", wanted.name),
+                    ));
+                }
+                let name = wanted.name.clone();
+                self.record_async(
+                    process,
+                    vec![wanted],
+                    flags,
+                    Box::new(move |dn, _made| match dn.look(&name) {
+                        Some(args) => Resp::from_args(Status::Ok, args).id(0),
+                        None => Resp::error(Status::Internal, format!("{name} went missing")),
+                    }),
+                    Some(metadata),
+                    reply,
+                );
+            }
+            Target::Existing(described) => {
+                self.append_existing(process, wanted.name, described, metadata, reply);
+            }
+            Target::Wait(event) => {
+                let dn = Arc::clone(self);
+                let process = Arc::clone(process);
+                self.park_event(
+                    event,
+                    Respond::new(move |_| {
+                        dn.create_or_append_one(&process, wanted, flags, expect, metadata, reply)
+                    }),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn append_existing(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        name: String,
+        described: Described,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        let intent = AppendIntent {
+            stream: described.stream,
+            new_stream: false,
+            sealed: None,
+            framing: metadata.framing,
+            pieces: metadata.pieces.clone(),
+            seal_after: metadata.seal_after,
+            return_metadata: metadata.return_metadata,
+            fe: metadata.fe.clone(),
+            ticket: metadata.ticket,
+        };
+        let identity = format!("SN{}", described.sn);
+        let dn = Arc::clone(self);
+        let process = Arc::clone(process);
+        let callback_process = Arc::clone(&process);
+        let callback_name = name.clone();
+        let failed_reply = reply.clone();
+        if let Err(error) = process.ask(&identity, &intent.request(), move |appended| {
+            if appended.status == Status::Sealed {
+                let done = match StreamDone::of_args(appended.args()) {
+                    Ok((done, [])) => done,
+                    _ => {
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "SN sealed a stream without valid totals",
+                        ));
+                    }
+                };
+                let mut payload = StructWriter::new();
+                payload.text(&name);
+                payload.stream_id(described.stream.stream);
+                done.write(&mut payload);
+                payload.flag(true);
+                metadata.write_to(&mut payload);
+                let request = Req::new(Op::ExtendObject).structure(payload);
+                let dn_for_finish = Arc::clone(&dn);
+                let process_for_finish = Arc::clone(&callback_process);
+                let finished_metadata = metadata.clone();
+                let finished_name = name.clone();
+                return dn.extend(
+                    &callback_process,
+                    &request,
+                    Respond::new(move |answer| {
+                        dn_for_finish.finish_existing_append(
+                            &process_for_finish,
+                            answer,
+                            finished_name,
+                            finished_metadata,
+                            reply,
+                        )
+                    }),
+                );
+            }
+            if appended.status != Status::Ok {
+                return reply.send(appended);
+            }
+            let mut args = described.args();
+            args.extend(appended.into_args());
+            dn.finish_existing_append(
+                &callback_process,
+                Resp::from_args(Status::Ok, args).id(0),
+                callback_name,
+                metadata,
+                reply,
+            );
+        }) {
+            logw!("could not reach an SN", "sn {identity},{error}");
+            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        }
+    }
+
+    /// Seal metadata is committed only after SN has confirmed the append. A
+    /// rollover response already includes the new stream description; a direct
+    /// append uses the description captured before it was sent to SN.
+    fn finish_existing_append(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        answer: Resp,
+        name: String,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        if answer.status != Status::Ok || !metadata.seal_after {
+            return reply.send(answer);
+        }
+        let (described, rest) = match Described::of_args(answer.args()) {
+            Ok((Some(described), rest)) => (described, rest),
+            _ => {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "a self-sealing append returned no object description",
+                ));
+            }
+        };
+        if rest.is_empty() {
+            return reply.send(Resp::from_args(Status::Sealed, described.args()).id(0));
+        }
+        let Some(last) = rest.last() else {
+            return reply.send(Resp::error(
+                Status::Internal,
+                "a self-sealing append returned no stream totals",
+            ));
+        };
+        let done = match StreamDone::of_args(std::slice::from_ref(last)) {
+            Ok((done, [])) => done,
+            _ => {
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    "a self-sealing append returned invalid stream totals",
+                ));
+            }
+        };
+        let cmd = DnSealCmd {
+            name,
+            object: described.object.object,
+            object_created: described.object.created,
+            stream: described.stream.stream,
+            stream_created: described.stream.created,
+            done,
+            next: None,
+        };
+        let checked = cmd.clone();
+        let dn = Arc::clone(self);
+        let append_args = rest.to_vec();
+        self.queue_seal(process, cmd, move |result| {
+            if let Err(error) = result {
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+            let sealed = dn.seal_answer(&checked);
+            if sealed.status != Status::Ok {
+                return reply.send(sealed);
+            }
+            if !metadata.return_metadata {
+                return reply.send(Resp::ok());
+            }
+            let mut args = sealed.into_args();
+            args.extend(append_args);
+            reply.send(Resp::from_args(Status::Ok, args).id(0));
+        });
     }
 
     /// Reserve the object and stream identities on the way down. SN and EN create
@@ -2856,6 +3159,7 @@ impl DN {
                 "create seal flag disagrees with append metadata",
             ));
         }
+        let return_metadata = metadata.return_metadata;
         let sn = match process.pick(ServiceKind::Sn) {
             Ok(sn) => sn.to_string(),
             Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
@@ -2890,6 +3194,7 @@ impl DN {
             framing: metadata.framing,
             pieces: metadata.pieces,
             seal_after: metadata.seal_after,
+            return_metadata: metadata.return_metadata,
             fe: metadata.fe,
             ticket: metadata.ticket,
         };
@@ -2900,7 +3205,7 @@ impl DN {
         let failed_reply = reply.clone();
         let reserved = vec![row.clone()];
         let reserved_on_error = reserved.clone();
-        if let Err(error) = process.ask(&identity, &intent.request(), move |appended| {
+        let finish_append = move |appended: Resp| {
             if appended.status != Status::Ok {
                 dn.cancel_pending_ids(&reserved);
                 return reply.send(appended);
@@ -2934,7 +3239,7 @@ impl DN {
                 }
             };
             let applied_dn = Arc::clone(&dn);
-            let appended_args = appended.args().to_vec();
+            let appended_args = appended.into_args();
             let name = wanted.name.clone();
             dn.queue_client_async(action, move |proposal| match proposal {
                 Ok(index) => {
@@ -2975,6 +3280,9 @@ impl DN {
                                         format!("object {name} already exists"),
                                     ));
                                 }
+                                if flags.seal() && !return_metadata {
+                                    return reply.send(Resp::ok());
+                                }
                                 let Some(mut args) = completed_dn.look(&name) else {
                                     return reply.send(Resp::error(
                                         Status::Internal,
@@ -2993,9 +3301,32 @@ impl DN {
                         .run(move || reply.send(Resp::error(Status::Internal, error.to_string())));
                 }
             });
-        }) {
-            self.cancel_pending_ids(&reserved_on_error);
-            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        };
+        if self.config.send_append_to_sn {
+            if let Err(error) = process.ask(&identity, &intent.request(), finish_append) {
+                self.cancel_pending_ids(&reserved_on_error);
+                failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        } else {
+            // Temporary isolation path for the one-append, self-sealing benchmark.
+            // It deliberately returns fixed metadata and does not contact SN, so
+            // DN still performs its reservation, Raft action, and response work.
+            if !flags.seal() || !metadata.seal_after {
+                self.cancel_pending_ids(&reserved_on_error);
+                return failed_reply.send(Resp::error(
+                    Status::BadRequest,
+                    "DN append bypass only supports self-sealing benchmark creates",
+                ));
+            }
+            let fixed = StreamDone {
+                records: SRoff::new(1),
+                totals: Totals {
+                    extents: ExtentId::new(1),
+                    logical: SLoff::new(1),
+                    compressed: SCoff::new(1),
+                },
+            };
+            finish_append(Resp::from_args(Status::Ok, vec![fixed.arg()]).id(0));
         }
     }
 
@@ -3116,7 +3447,7 @@ impl DN {
         let failed_reply = reply.clone();
         let sn_identity = sn.clone();
         let reserved_on_error = reserved_rows.clone();
-        if let Err(error) = process.ask(&sn_identity, &stream_create, move |created_streams| {
+        let finish_create_streams = move |created_streams: Resp| {
             if created_streams.status != Status::Ok {
                 dn.cancel_pending_ids(&reserved_rows);
                 return reply.send(created_streams);
@@ -3183,9 +3514,20 @@ impl DN {
                         .run(move || reply.send(Resp::error(Status::Internal, error.to_string())))
                 }
             });
-        }) {
-            self.cancel_pending_ids(&reserved_on_error);
-            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        };
+        if self.config.send_stream_create_to_sn {
+            if let Err(error) = process.ask(&sn_identity, &stream_create, finish_create_streams) {
+                self.cancel_pending_ids(&reserved_on_error);
+                failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        } else {
+            // Diagnostic isolation path for empty-object benchmarks: DN still
+            // publishes its object/stream metadata, but SN is not contacted.
+            let synthetic = match done {
+                Some(done) => Resp::from_args(Status::Ok, vec![done.arg()]).id(0),
+                None => Resp::ok(),
+            };
+            finish_create_streams(synthetic);
         }
     }
 
@@ -3643,6 +3985,7 @@ impl DN {
                         framing: metadata.framing,
                         pieces: metadata.pieces,
                         seal_after: metadata.seal_after,
+                        return_metadata: metadata.return_metadata,
                         fe: metadata.fe,
                         ticket: metadata.ticket,
                     };
@@ -3745,6 +4088,7 @@ impl DN {
             framing: metadata.framing,
             pieces: metadata.pieces,
             seal_after: metadata.seal_after,
+            return_metadata: metadata.return_metadata,
             fe: metadata.fe,
             ticket: metadata.ticket,
         };

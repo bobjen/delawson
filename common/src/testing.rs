@@ -161,7 +161,13 @@ pub fn en_config() -> ENConfig {
 }
 
 pub fn fe_config() -> FEConfig {
-    FEConfig { knobs: knobs(), stateless: true, info_entries: 10_000 }
+    FEConfig {
+        knobs: knobs(),
+        stateless: true,
+        info_entries: 10_000,
+        retain_append_payloads: true,
+        prepare_append_payloads: true,
+    }
 }
 
 pub fn dn_config() -> DNConfig {
@@ -173,6 +179,8 @@ pub fn dn_config() -> DNConfig {
         self_hosted: false,
         info_entries: 8,
         max_concat_sources: 1024,
+        send_append_to_sn: true,
+        send_stream_create_to_sn: true,
     }
 }
 
@@ -183,6 +191,7 @@ pub fn sn_config() -> SNConfig {
         max_extents: 1024,
         stream_share: 0.333,
         repair_checkpoint_indexes: false,
+        queue_warm_sync_updates: true,
         sync_loop_interval_sec: 1,
         extent_rate_decay_interval_sec: 60,
         en_disk_sync_interval_sec: 30,

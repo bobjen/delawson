@@ -365,11 +365,15 @@ impl AppendFlags {
     /// Store this as an object policy: deleting the object purges it immediately.
     pub const PURGE_ONLY: Self = Self(0x08);
     pub const SEAL: Self = Self(0x10);
+    /// Return the append receipt and append metadata to the caller.
+    /// This is request-local and must not be persisted as an object policy.
+    pub const RETURN_METADATA: Self = Self(0x20);
     const ALL: u8 = Self::REQUIRE_EXISTS.0
         | Self::REQUIRE_NEW.0
         | Self::OVERWRITE.0
         | Self::PURGE_ONLY.0
-        | Self::SEAL.0;
+        | Self::SEAL.0
+        | Self::RETURN_METADATA.0;
 
     pub fn from_bits(bits: u8) -> Result<Self> {
         if bits & !Self::ALL != 0 {
@@ -402,6 +406,15 @@ impl AppendFlags {
 
     pub fn seal(self) -> bool {
         self.0 & Self::SEAL.0 != 0
+    }
+
+    pub fn return_metadata(self) -> bool {
+        self.0 & Self::RETURN_METADATA.0 != 0
+    }
+
+    /// Flags that describe persistent object policy, with response preferences removed.
+    pub fn object_policy(self) -> Self {
+        Self(self.0 & !Self::RETURN_METADATA.0)
     }
 
     pub fn write(self, payload: &mut StructWriter) {

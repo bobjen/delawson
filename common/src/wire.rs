@@ -426,6 +426,7 @@ ops! {
     AppendFromFe = 251, "append-from-fe";
     FetchAppendPayload = 252, "fetch-append-payload";
     AppendPayloadResp = 253, "append-payload-response";
+    AppendRouteResp = 254, "append-route-response";
 }
 
 impl std::fmt::Display for Op {
@@ -1408,7 +1409,7 @@ pub struct AppendBlock {
     pub created: TimeSec,
     /// Framing of the records in this append block.
     pub framing: crate::framing::Framing,
-    /// CRC of the uncompressed block bytes.
+    /// CRC of the uncompressed user-format bytes. Storage-only framing is excluded.
     pub crc: u64,
     /// What the writer says these bytes contain.
     pub holds: crate::block::Holds,
@@ -1429,6 +1430,7 @@ pub struct AppendBlock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendPiece {
     pub holds: crate::block::Holds,
+    /// CRC of uncompressed user-format bytes; hidden Bytes length prefixes are excluded.
     pub crc: u64,
     pub bytes: Vec<u8>,
 }
@@ -1446,6 +1448,7 @@ pub struct AppendIntent {
     pub framing: crate::framing::Framing,
     pub pieces: Vec<AppendPiece>,
     pub seal_after: bool,
+    pub return_metadata: bool,
     pub fe: String,
     pub ticket: u64,
 }
@@ -1457,6 +1460,7 @@ pub struct AppendPayloadMetadata {
     pub framing: crate::framing::Framing,
     pub pieces: Vec<AppendPiece>,
     pub seal_after: bool,
+    pub return_metadata: bool,
     pub fe: String,
     pub ticket: u64,
 }
@@ -1479,6 +1483,7 @@ impl AppendPayloadMetadata {
             payload.number_u64(piece.crc);
         }
         payload.flag(self.seal_after);
+        payload.flag(self.return_metadata);
         payload.text(&self.fe);
         payload.number_u64(self.ticket);
     }
@@ -1499,12 +1504,13 @@ impl AppendPayloadMetadata {
             });
         }
         let seal_after = payload.flag()?;
+        let return_metadata = payload.flag()?;
         let fe = payload.text()?;
         let ticket = payload.number_u64()?;
         if fe.is_empty() || ticket == 0 {
             return Err(Error::new("append metadata has no valid FE payload ticket"));
         }
-        Ok(Self { framing, pieces, seal_after, fe, ticket })
+        Ok(Self { framing, pieces, seal_after, return_metadata, fe, ticket })
     }
 }
 
@@ -1526,6 +1532,7 @@ impl AppendIntent {
             framing: self.framing,
             pieces: self.pieces.clone(),
             seal_after: self.seal_after,
+            return_metadata: self.return_metadata,
             fe: self.fe.clone(),
             ticket: self.ticket,
         }
@@ -1565,6 +1572,7 @@ impl AppendIntent {
             framing: metadata.framing,
             pieces: metadata.pieces,
             seal_after: metadata.seal_after,
+            return_metadata: metadata.return_metadata,
             fe: metadata.fe,
             ticket: metadata.ticket,
         })

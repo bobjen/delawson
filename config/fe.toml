@@ -10,6 +10,12 @@ stateless = true
 # answer, so this being larger only makes the division optimistic.
 info_entries = 10000
 
+# Diagnostic benchmark switch. Keep append bodies available for EN fetches normally.
+retain_append_payloads = true
+
+# Diagnostic benchmark switch. Keep append bodies prepared normally.
+prepare_append_payloads = true
+
 # Threads answering requests off the read loop. Zero means one per core.
 [knobs]
 workers = 0

@@ -3552,7 +3552,7 @@ fn sealed_reply(state: &SNState, stream: &Stream, status: Status) -> Resp {
 
 fn append_placement(
     placement: &Arg,
-) -> Result<(ExtentId, StageId, TimeSec, SRoff, Vec<(EnId, DiskId)>)> {
+) -> Result<(ExtentId, StageId, TimeSec, SRoff, ERoff, Vec<(EnId, DiskId)>)> {
     let (mut payload, rest) =
         structure(std::slice::from_ref(placement), Op::ExtentResp, "an extent placement")?;
     if !rest.is_empty() {
@@ -3562,7 +3562,7 @@ fn append_placement(
     let stage = payload.stage_id()?;
     let created = payload.time_sec()?;
     let first = payload.sroff()?;
-    let _records = payload.eroff()?;
+    let records = payload.eroff()?;
     let count = payload.number_u32()?;
     if count != 4 {
         return Err(Error::new("an extent placement does not have four stage members"));
@@ -3576,7 +3576,7 @@ fn append_placement(
         members.push(member);
     }
     payload.done()?;
-    Ok((extent, stage, created, first, members))
+    Ok((extent, stage, created, first, records, members))
 }
 
 fn open_check(state: &SNState, name: StreamName) -> OpenCheck {
@@ -3917,8 +3917,9 @@ fn queue_en_instance_update(
     created: TimeSec,
     kind: EnInstanceUpdateKind,
     now: TimeSec,
+    enabled: bool,
 ) -> Result<()> {
-    queue_en_instance_update_in_ens(&mut state.ens, en, disk, id, created, kind, now)
+    queue_en_instance_update_in_ens(&mut state.ens, en, disk, id, created, kind, now, enabled)
 }
 
 fn queue_en_instance_update_in_ens(
@@ -3929,7 +3930,12 @@ fn queue_en_instance_update_in_ens(
     created: TimeSec,
     kind: EnInstanceUpdateKind,
     now: TimeSec,
+    enabled: bool,
 ) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+
     let en_info =
         ens.get_mut(&en).ok_or_else(|| Error::new("SN correction names an unknown EN"))?;
     let info = en_info
@@ -4027,7 +4033,11 @@ fn enqueue_extent_seal_for_other_instances(
     disk_roster: &[(EnId, DiskId)],
     source: SnDiskId,
     now: TimeSec,
+    queue_warm_sync_updates: bool,
 ) -> Result<()> {
+    if !queue_warm_sync_updates {
+        return Ok(());
+    }
     let (extent_id, created, kind, targets) = {
         let extent = &state.extent_table[id.get() as usize];
         let kind = EnInstanceUpdateKind::Seal {
@@ -4052,7 +4062,7 @@ fn enqueue_extent_seal_for_other_instances(
                 disk_roster.len()
             ))
         })?;
-        queue_en_instance_update(state, en, disk, extent_id, created, kind, now)?;
+        queue_en_instance_update(state, en, disk, extent_id, created, kind, now, true)?;
     }
     Ok(())
 }
@@ -4064,7 +4074,11 @@ fn enqueue_seal_in_ens(
     source: SnDiskId,
     disk_roster: &[(EnId, DiskId)],
     now: TimeSec,
+    queue_warm_sync_updates: bool,
 ) -> Result<()> {
+    if !queue_warm_sync_updates {
+        return Ok(());
+    }
     let kind = EnInstanceUpdateKind::Seal {
         logical: extent.logical,
         compressed: extent.compressed,
@@ -4082,7 +4096,7 @@ fn enqueue_seal_in_ens(
                 disk_roster.len()
             ))
         })?;
-        queue_en_instance_update_in_ens(ens, en, disk, extent.id, extent.created, kind, now)?;
+        queue_en_instance_update_in_ens(ens, en, disk, extent.id, extent.created, kind, now, true)?;
     }
     Ok(())
 }
@@ -4093,6 +4107,7 @@ fn reconcile_reported_instance(
     row: &EnSyncExtent,
     sn_disk: SnDiskId,
     disk_roster: &[(EnId, DiskId)],
+    queue_warm_sync_updates: bool,
 ) -> Result<()> {
     let (created, deletion, sealed, logical, compressed, records, flags) = {
         let extent = &state.extent_table[row.id.get() as usize];
@@ -4152,6 +4167,7 @@ fn reconcile_reported_instance(
                 at: command.sync_time,
             },
             command.sync_time,
+            queue_warm_sync_updates,
         )?;
         return Ok(());
     }
@@ -4193,6 +4209,7 @@ fn reconcile_reported_instance(
             row.created,
             EnInstanceUpdateKind::Corrupt,
             command.sync_time,
+            queue_warm_sync_updates,
         )?;
     } else if should_seal {
         let (en, disk) = *disk_roster
@@ -4206,6 +4223,7 @@ fn reconcile_reported_instance(
             row.created,
             EnInstanceUpdateKind::Seal { logical, compressed, records },
             command.sync_time,
+            queue_warm_sync_updates,
         )?;
     }
     Ok(())
@@ -4215,6 +4233,7 @@ fn reconcile_cold_instance_sync(
     state: &mut SNState,
     command: &EnInstanceSyncCmd,
     disk_roster: &[(EnId, DiskId)],
+    queue_warm_sync_updates: bool,
 ) -> Result<()> {
     if command.requested.windows(2).any(|pair| pair[0].disk >= pair[1].disk) {
         return Err(Error::new("cold-sync request disks are not strictly ordered"));
@@ -4522,6 +4541,7 @@ fn reconcile_cold_instance_sync(
                 disk_roster,
                 sn_disk,
                 command.sync_time,
+                queue_warm_sync_updates,
             )?;
         }
     }
@@ -4535,7 +4555,14 @@ fn reconcile_cold_instance_sync(
         {
             continue;
         }
-        reconcile_reported_instance(state, command, row, sn_disk, disk_roster)?;
+        reconcile_reported_instance(
+            state,
+            command,
+            row,
+            sn_disk,
+            disk_roster,
+            queue_warm_sync_updates,
+        )?;
     }
     debug_assert!(reserved.is_empty());
 
@@ -4551,6 +4578,7 @@ fn reconcile_warm_instance_sync(
     state: &mut SNState,
     command: &EnInstanceSyncCmd,
     disk_roster: &[(EnId, DiskId)],
+    queue_warm_sync_updates: bool,
 ) -> Result<()> {
     if command.requested.windows(2).any(|pair| pair[0].disk >= pair[1].disk) {
         return Err(Error::new("warm-sync request disks are not strictly ordered"));
@@ -4743,6 +4771,7 @@ fn reconcile_warm_instance_sync(
                 disk_roster,
                 source,
                 command.sync_time,
+                queue_warm_sync_updates,
             )?;
         }
     }
@@ -4773,7 +4802,14 @@ fn reconcile_warm_instance_sync(
         {
             continue;
         }
-        reconcile_reported_instance(state, command, row, sn_disk, disk_roster)?;
+        reconcile_reported_instance(
+            state,
+            command,
+            row,
+            sn_disk,
+            disk_roster,
+            queue_warm_sync_updates,
+        )?;
     }
     Ok(())
 }
@@ -4859,6 +4895,7 @@ fn apply_en_instance_sync(
     state: &mut SNState,
     command: EnInstanceSyncCmd,
     disk_roster: &[(EnId, DiskId)],
+    queue_warm_sync_updates: bool,
 ) -> Result<()> {
     let (next_warm, next_cold) = match command.kind {
         EnSyncKind::Warm => {
@@ -4890,9 +4927,9 @@ fn apply_en_instance_sync(
     // Validate every schedule update before reconciliation mutates extent state.
     validate_instance_sync_schedule(state, &command)?;
     if command.kind == EnSyncKind::Cold {
-        reconcile_cold_instance_sync(state, &command, disk_roster)?;
+        reconcile_cold_instance_sync(state, &command, disk_roster, queue_warm_sync_updates)?;
     } else {
-        reconcile_warm_instance_sync(state, &command, disk_roster)?;
+        reconcile_warm_instance_sync(state, &command, disk_roster, queue_warm_sync_updates)?;
     }
     ack_en_instance_updates(state, &command, disk_roster)?;
 
@@ -5110,6 +5147,7 @@ fn apply_sn_slot(
         local_id,
         local_stage_id,
         local_used,
+        true,
         &mut StageChanges::default(),
     )
 }
@@ -5123,6 +5161,7 @@ fn apply_sn_slot_with_changes(
     local_id: Option<ExtentId>,
     local_stage_id: Option<StageId>,
     local_used: &mut bool,
+    queue_warm_sync_updates: bool,
     stage_changes: &mut StageChanges,
 ) -> Result<()> {
     match action.op {
@@ -5172,7 +5211,7 @@ fn apply_sn_slot_with_changes(
         }
         Op::SnEnInstanceSync => {
             let command: EnInstanceSyncCmd = raft::codec::decode(&action.fields)?;
-            apply_en_instance_sync(state, command, disks)
+            apply_en_instance_sync(state, command, disks, queue_warm_sync_updates)
         }
         Op::SnCreate => {
             let cmd: CreateCmd = raft::codec::decode(&action.fields)?;
@@ -5456,7 +5495,15 @@ fn apply_sn_slot_with_changes(
                     .next()
                     .map(|(disk, _)| disk)
                     .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-                enqueue_seal_in_ens(ens, data, overflow, source, disks, now)?;
+                enqueue_seal_in_ens(
+                    ens,
+                    data,
+                    overflow,
+                    source,
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
             }
             Ok(())
         }
@@ -5588,7 +5635,15 @@ fn apply_sn_slot_with_changes(
                 .next()
                 .map(|(disk, _)| disk)
                 .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(ens, extent, overflow, source, disks, now)?;
+            enqueue_seal_in_ens(
+                ens,
+                extent,
+                overflow,
+                source,
+                disks,
+                now,
+                queue_warm_sync_updates,
+            )?;
             Ok(())
         }
         Op::SnSealStream => {
@@ -5635,7 +5690,7 @@ fn apply_sn_slot_with_changes(
                 .next()
                 .map(|(disk, _)| disk)
                 .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(ens, data, overflow, source, disks, now)?;
+            enqueue_seal_in_ens(ens, data, overflow, source, disks, now, queue_warm_sync_updates)?;
             Ok(())
         }
         Op::SnDelete => {
@@ -5723,6 +5778,7 @@ fn apply_sn_slot_with_changes(
                         created,
                         EnInstanceUpdateKind::Delete { interval, hard, at: now },
                         now,
+                        queue_warm_sync_updates,
                     )?;
                 }
                 if hard {
@@ -7980,17 +8036,27 @@ impl SN {
             }
             return reply.send(failed);
         };
-        let (extent, stage, created, _first_record, members) = match append_placement(&placement) {
-            Ok(placement) => placement,
-            Err(error) => {
-                let failed = Resp::error(Status::Internal, error.to_string());
-                if let Some((command, ids)) = pending_open.take() {
-                    self.release_extent_id(ids.extent);
-                    self.fail_open(command.name, failed.clone());
+        let (extent, stage, created, first_record, records, members) =
+            match append_placement(&placement) {
+                Ok(placement) => placement,
+                Err(error) => {
+                    let failed = Resp::error(Status::Internal, error.to_string());
+                    if let Some((command, ids)) = pending_open.take() {
+                        self.release_extent_id(ids.extent);
+                        self.fail_open(command.name, failed.clone());
+                    }
+                    return reply.send(failed);
                 }
-                return reply.send(failed);
-            }
-        };
+            };
+        let (primary_en, primary_disk) = members[0];
+        let mut route = StructWriter::new();
+        route.extent_id(extent);
+        route.time_sec(created);
+        route.sroff(first_record);
+        route.eroff(records);
+        route.en_id(primary_en);
+        route.disk_id(primary_disk);
+        let route = route.finish(Op::AppendRouteResp);
         let mut total = intent.pieces[0].holds;
         for piece in &intent.pieces[1..] {
             total = match (|| -> Result<common::block::Holds> {
@@ -8011,11 +8077,8 @@ impl SN {
                 }
             };
         }
-        let fake_filled = Filled {
-            records: total.records,
-            logical: total.logical,
-            compressed: total.compressed,
-        };
+        let fake_filled =
+            Filled { records: total.records, logical: total.logical, compressed: total.compressed };
         let fake_receipt = EnReceipt {
             sn: self.mine,
             logical: ELoff::ZERO,
@@ -8154,8 +8217,13 @@ impl SN {
                         return reply.send(failed);
                     }
                 };
-                let mut returned = vec![placement];
-                returned.extend(answer.args().iter().cloned());
+                let mut returned = Vec::new();
+                if !intent.seal_after || intent.return_metadata {
+                    returned.push(route.clone());
+                }
+                if intent.return_metadata {
+                    returned.extend(answer.args().iter().cloned());
+                }
                 let success = Resp::from_args(Status::Ok, returned).id(0);
                 let seal_after = intent.seal_after;
                 let workers = onward.worker_queue();
@@ -8203,8 +8271,13 @@ impl SN {
                 return;
             }
 
-            let mut returned = vec![placement];
-            returned.extend(answer.args().iter().cloned());
+            let mut returned = Vec::new();
+            if !intent.seal_after || intent.return_metadata {
+                returned.push(route);
+            }
+            if intent.return_metadata {
+                returned.extend(answer.args().iter().cloned());
+            }
             let answer = Resp::from_args(Status::Ok, returned).id(0);
             if !intent.seal_after {
                 return reply.send(answer);
@@ -8260,10 +8333,7 @@ impl SN {
 
     fn stream_done_arg(&self, name: StreamName) -> Result<Arg> {
         let state = self.global_lock.read();
-        let stream = state
-            .stream_map
-            .get(&name)
-            .ok_or_else(|| Error::new(format!("no {name}")))?;
+        let stream = state.stream_map.get(&name).ok_or_else(|| Error::new(format!("no {name}")))?;
         if !stream.sealed_stream {
             return Err(Error::new("requested stream totals before the stream was sealed"));
         }
@@ -9390,6 +9460,7 @@ impl Host for SN {
             local_id,
             local_stage_id,
             &mut local_used,
+            self.config.queue_warm_sync_updates,
             &mut stage_changes,
         );
         if let Some(ids) = local_ids {

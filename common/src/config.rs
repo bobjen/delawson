@@ -855,10 +855,27 @@ pub struct DNConfig {
     /// Maximum number of sealed objects one concatenate request may name.
     #[serde(default = "default_max_concat_sources")]
     pub max_concat_sources: u64,
+    /// Diagnostic benchmark switch: skip the SN append-intent RPC for self-sealing
+    /// object creation and use fixed stream totals instead. Keep enabled in normal
+    /// operation; disabling it leaves DN metadata inconsistent with SN/EN.
+    #[serde(default = "default_send_append_to_sn")]
+    pub send_append_to_sn: bool,
+    /// Diagnostic benchmark switch: skip creating empty streams on SN while still
+    /// creating their DN metadata. Keep enabled in normal operation.
+    #[serde(default = "default_send_stream_create_to_sn")]
+    pub send_stream_create_to_sn: bool,
 }
 
 fn default_max_concat_sources() -> u64 {
     1024
+}
+
+fn default_send_append_to_sn() -> bool {
+    true
+}
+
+fn default_send_stream_create_to_sn() -> bool {
+    true
 }
 
 /// SN's own configuration.
@@ -879,6 +896,10 @@ pub struct SNConfig {
     /// checkpoint validation finds inconsistencies. False rejects the checkpoint.
     #[serde(default)]
     pub repair_checkpoint_indexes: bool,
+    /// Queue SN-owned state corrections for EN warm sync. Disable only for diagnostics;
+    /// every member of an SN Raft ring must use the same value.
+    #[serde(default = "default_queue_warm_sync_updates")]
+    pub queue_warm_sync_updates: bool,
     /// How often the SN checks whether an EN disk or extent sync is due.
     #[serde(default = "default_sync_loop_interval_sec")]
     pub sync_loop_interval_sec: u64,
@@ -927,6 +948,10 @@ pub struct SNConfig {
 
 fn default_sync_loop_interval_sec() -> u64 {
     1
+}
+
+fn default_queue_warm_sync_updates() -> bool {
+    true
 }
 
 fn default_extent_rate_decay_interval_sec() -> u64 {
@@ -1100,6 +1125,22 @@ pub struct FEConfig {
     /// answer comes back shorter than planned, says so, and the assembly stops at the
     /// first name it does not have (`A-BATCH-ANSWER-IS-A-PREFIX`).
     pub info_entries: u64,
+    /// Diagnostic benchmark switch: retain append bodies behind tickets so ENs can
+    /// fetch them. Disable only with a downstream append bypass that will not fetch.
+    #[serde(default = "default_retain_append_payloads")]
+    pub retain_append_payloads: bool,
+    /// Diagnostic benchmark switch: do not materialize append bodies in FE. Only use
+    /// with a downstream append bypass; the normal default prepares them for EN fetch.
+    #[serde(default = "default_prepare_append_payloads")]
+    pub prepare_append_payloads: bool,
+}
+
+fn default_retain_append_payloads() -> bool {
+    true
+}
+
+fn default_prepare_append_payloads() -> bool {
+    true
 }
 
 macro_rules! loaders {

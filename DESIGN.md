@@ -18908,8 +18908,8 @@ existing operations, not implementations of new addressing modes:
 - An EN reporting an automatically sealed extent returns all three measures in `Filled`,
   which is what the FE needs to report the seal and request a successor.
 - A piece's CRC describes its uncompressed framed bytes. The FE preserves every piece's CRC,
-  including the first; neither compressed bytes nor the whole-append CRC replace it. Zero retains
-  its existing meaning of checksum disabled, and the reader skips that optional check.
+  including the first. Zero retains its existing meaning of checksum disabled, and the reader
+  skips that optional check.
 - EN response blocks retain extent-local `ERoff` numbering. Client response blocks use
   `ObjectPiece` with `ORoff` and the new `ObjectPieceResp` tag (73), so an object record
   number above 32 bits is never narrowed back into an extent record number.
