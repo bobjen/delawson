@@ -226,10 +226,10 @@ fn section_range(file: &mut (impl Write + Seek), start: u64) -> Result<Range> {
     Ok(Range { start, len: file.stream_position()? - start })
 }
 
-fn object_row(object: &Object) -> ObjectRow {
+fn object_row(name: &str, object: &Object) -> ObjectRow {
     let (framing, width) = object.framing.wire();
     ObjectRow {
-        name: object.name.to_string(),
+        name: name.to_owned(),
         flags: object.deletion.bits(),
         purge_only: object.purge_only,
         id: object.id.number(),
@@ -347,11 +347,11 @@ fn write_object_chunks(
                 bytes.extend_from_slice(&0u64.to_le_bytes());
                 let mut bucket_count = 0u64;
                 let mut result = Ok(());
-                state.object_table.for_each_bucket(bucket, |object| {
+                state.object_table.for_each_bucket(bucket, |name, object| {
                     if result.is_err() {
                         return;
                     }
-                    result = write_piece(&mut bytes, &object_row(object));
+                    result = write_piece(&mut bytes, &object_row(name, object));
                     for (chunk, streams) in object.streams.chunks(REF_CHUNK).enumerate() {
                         if result.is_err() {
                             break;
@@ -809,7 +809,11 @@ fn read_u64_left(file: &mut impl Read, left: &mut u64) -> Result<u64> {
     read_u64(file)
 }
 
-fn read_object(file: &mut impl Read, left: &mut u64, streams: &[Stream]) -> Result<Object> {
+fn read_object(
+    file: &mut impl Read,
+    left: &mut u64,
+    streams: &[Stream],
+) -> Result<(Box<str>, Object)> {
     let row: ObjectRow = read_piece(file, left)?;
     let id = ObjectId::of_number(row.id)?;
     if id.is_none() {
@@ -856,9 +860,9 @@ fn read_object(file: &mut impl Read, left: &mut u64, streams: &[Stream]) -> Resu
             references.push(stream);
         }
     }
-    Ok(Object {
-        link: ObjectId::NONE.get(),
-        name: row.name.into_boxed_str(),
+    let name = row.name.into_boxed_str();
+    let object = Object {
+        retired_next: std::sync::atomic::AtomicU32::new(u32::MAX),
         deletion: Flags::from_bits(row.flags)?,
         purge_only: row.purge_only,
         id,
@@ -867,7 +871,8 @@ fn read_object(file: &mut impl Read, left: &mut u64, streams: &[Stream]) -> Resu
         localflags: AtomicU8::new(0),
         keyed: row.keyed,
         created,
-    })
+    };
+    Ok((name, object))
 }
 
 fn read_objects(
@@ -958,9 +963,9 @@ fn read_objects(
                 )
                 .map_err(|_| Error::new("DN checkpoint bucket allocation failed"))?;
             for _ in 0..bucket_count {
-                let object = read_object(&mut input, &mut left, stream_table)?;
+                let (name, object) = read_object(&mut input, &mut left, stream_table)?;
                 keys.push(((object.id, object.created), object.deletion.extra()));
-                values.push(object);
+                values.push((name, object));
             }
             let before = next_slot;
             let mut values = values.into_iter();
@@ -968,10 +973,10 @@ fn read_objects(
             // indexes assigned to it by the checkpoint item ranges.
             let inserted = unsafe {
                 table.restore_bucket_with(bucket, || {
-                    let Some(object) = values.next() else { return Ok(None) };
+                    let Some((name, object)) = values.next() else { return Ok(None) };
                     let index = slots[next_slot];
                     next_slot += 1;
-                    Ok(Some((index, object)))
+                    Ok(Some((index, name, object)))
                 })
             }
             .map_err(|error| Error::new(format!("restore DN object bucket: {error}")))?;
@@ -1150,6 +1155,10 @@ pub(super) fn read_state(path: &Path, expected: RangeId, workers: usize) -> Resu
     if state.object_table.bucket_count() != meta.object_buckets {
         return Err(Error::new("DN checkpoint object bucket count is invalid"));
     }
+    state
+        .object_table
+        .prepare_restore(meta.next_object.get())
+        .map_err(|error| Error::new(format!("prepare DN object ID slots: {error}")))?;
     read_streams(
         &mut file,
         footer.streams,

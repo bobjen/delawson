@@ -42,7 +42,7 @@ use parking_lot::{
 };
 use raft::codec::Wire;
 use raft::runtime::{Host, Settings as RaftSettings};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -82,6 +82,7 @@ const CREATE_REJECT_KEEP: u64 = 1 << 16;
 const APPEND_IN_PROGRESS: u8 = 0x1;
 const SEAL_IN_PROGRESS: u8 = 0x2;
 const OBJECT_BUSY: u8 = APPEND_IN_PROGRESS | SEAL_IN_PROGRESS;
+const OBJECT_ID_RESERVED: u8 = 0x80;
 
 type ExtentReply = (ExtentRun, Vec<ExtentRow>);
 type ConcatTotals = Vec<(String, StreamName, Totals)>;
@@ -257,9 +258,8 @@ impl Levelled {
 
 #[repr(C)]
 struct Object {
-    /// Used by LockedPool while this slot is free or deleted.
-    link: u32,
-    name: Box<str>,
+    /// Intrusive link used only while this ObjectId waits for delayed reuse.
+    retired_next: AtomicU32,
     deletion: Flags,
     /// Permanently skip the soft-delete interval when this object is deleted.
     purge_only: bool,
@@ -475,6 +475,16 @@ impl Stream {
         }
     }
 
+    /// A slot reserved before the create action reaches Raft. Its sentinel SN
+    /// and creation second distinguish it from a live stream without a side set.
+    fn reserved(id: StreamId) -> Self {
+        let mut stream = Self::blank();
+        // Keep `id` at NONE so normal scans continue to treat this as vacant;
+        // extents carries the reserved index only until the stream is installed.
+        stream.extents = ExtentId::new(id.get());
+        stream
+    }
+
     fn snapshot(&self) -> StreamSnapshot {
         StreamSnapshot {
             id: self.id,
@@ -540,26 +550,56 @@ impl pool::DelayedItem for Stream {
     }
 }
 
-type ObjectIds = DelayedIds<IdLink, 4>;
-type StreamIds = DelayedIds<Stream, { std::mem::align_of::<Stream>() }>;
+fn fresh_ids_only(reuse_after_second: &AtomicU64) -> bool {
+    let reuse_after = reuse_after_second.load(Ordering::SeqCst);
+    if reuse_after == 0 {
+        false
+    } else if TimeSec::now().number() <= reuse_after {
+        true
+    } else {
+        let _ =
+            reuse_after_second.compare_exchange(reuse_after, 0, Ordering::SeqCst, Ordering::SeqCst);
+        false
+    }
+}
+
+type StreamPool = pool::DelayedPool<Stream, { std::mem::align_of::<Stream>() }>;
 
 /// Per-range stream slots. A StreamId is the slot index on every Raft member;
 /// only a vacant or reclaimed slot can be reserved for a create action.
 struct StreamTable {
-    ids: StreamIds,
+    ids: StreamPool,
     len: AtomicUsize,
+    reuse_after_second: AtomicU64,
 }
 
 impl StreamTable {
     fn new() -> pool::Result<Self> {
-        Ok(Self { ids: DelayedIds::new(StreamId::NONE.get(), 0)?, len: AtomicUsize::new(0) })
+        Ok(Self {
+            ids: StreamPool::new(StreamId::NONE.get(), 0)?,
+            len: AtomicUsize::new(0),
+            reuse_after_second: AtomicU64::new(0),
+        })
+    }
+
+    fn is_pending(&self, id: StreamId) -> bool {
+        let index = id.get() as usize;
+        if id.is_none() || index >= self.len() {
+            return false;
+        }
+        let stream = &self[index];
+        stream.id.is_none()
+            && stream.extents.get() == id.get()
+            && stream.sn.is_none()
+            && stream.created == TimeSec::EPOCH
+            && stream.deletion.retired()
     }
 
     fn can_reserve(&self, id: StreamId) -> bool {
         if id.is_none() {
             return false;
         }
-        if self.ids.pending.lock().expect("pending DN IDs").contains(&id.get()) {
+        if self.is_pending(id) {
             return true;
         }
         let issued = self.ids.issued_blocks();
@@ -571,22 +611,57 @@ impl StreamTable {
     }
 
     fn reserve(&self, count: usize) -> pool::Result<Vec<StreamId>> {
-        self.ids
-            .allocate_with_len(count, &self.len)
-            .map(|ids| ids.into_iter().map(StreamId::new).collect())
+        let mut ids = Vec::new();
+        ids.try_reserve(count).map_err(|error| pool::Error::new(error.to_string()))?;
+        let fresh_only = fresh_ids_only(&self.reuse_after_second);
+        for _ in 0..count {
+            let allocated = if fresh_only {
+                self.ids.allocate_fresh_with_len(&self.len)
+            } else {
+                self.ids.allocate_with_len(&self.len)
+            };
+            match allocated {
+                Ok(index) => {
+                    let id = StreamId::new(index);
+                    // SAFETY: allocate returned this slot exclusively; it is not
+                    // published through an object until the caller receives the ID.
+                    unsafe {
+                        *self.ids.base_ptr().as_ptr().add(index as usize) = Stream::reserved(id);
+                    }
+                    ids.push(id);
+                }
+                Err(error) => {
+                    for id in &ids {
+                        self.cancel_pending(id.get());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     fn cancel_pending(&self, id: u32) {
-        self.ids.cancel_pending(id);
+        let id = StreamId::new(id);
+        if !self.is_pending(id) {
+            return;
+        }
+        // SAFETY: this reservation is still exclusively owned by the caller.
+        unsafe {
+            *self.ids.base_ptr().as_ptr().add(id.get() as usize) = Stream::blank();
+            self.ids.retire_index(id.get());
+        }
     }
 
     fn install(&mut self, stream: Stream) -> pool::Result<()> {
         let id = stream.id;
-        self.ids.claim_for_apply(id.get()).map_err(|error| pool::Error::new(error.to_string()))?;
+        if !self.is_pending(id) && !self.ids.claim_index(id.get())? {
+            return Err(pool::Error::new(format!("DN stream ID {} is already allocated", id)));
+        }
         self.len.fetch_max(id.get() as usize + 1, Ordering::Release);
         // SAFETY: the successful reservation owns this exact slot, and the
         // caller holds DN's exclusive Raft state lock while publishing it.
-        unsafe { self.ids.base_ptr().as_ptr().add(id.get() as usize).write(stream) };
+        unsafe { *self.ids.base_ptr().as_ptr().add(id.get() as usize) = stream };
         Ok(())
     }
 
@@ -599,11 +674,11 @@ impl StreamTable {
         assert!(self[index].deletion.retired(), "retired DN stream is still live");
         // SAFETY: the final reference to this stream has been reclaimed, and
         // callers hold the global write lock, so reclamation cannot race this insertion.
-        self.ids.retire(id.get());
+        unsafe { self.ids.retire_index(id.get()) };
     }
 
     fn reclaim(&mut self) {
-        self.ids.reclaim_ready();
+        self.ids.reclaim_ready().expect("reclaiming delayed DN streams");
     }
 
     fn advance(&self, now_second: u64) {
@@ -611,7 +686,7 @@ impl StreamTable {
     }
 
     fn reclaim_ready(&self) {
-        self.ids.reclaim_ready();
+        self.ids.reclaim_ready().expect("reclaiming delayed DN streams");
     }
 
     fn reset(&mut self) {
@@ -646,17 +721,30 @@ impl StreamTable {
     }
 
     unsafe fn restore_slot(&self, stream: Stream) -> common::Result<()> {
+        let id = stream.id;
+        if id.is_none()
+            || !self
+                .ids
+                .claim_index(id.get())
+                .map_err(|error| common::Error::new(error.to_string()))?
+        {
+            return Err(common::Error::new("duplicate or invalid DN stream index in checkpoint"));
+        }
+        self.len.fetch_max(id.get() as usize + 1, Ordering::Release);
         // SAFETY: checkpoint chunks own disjoint IDs and no table reader exists during restore.
-        unsafe { self.ids.restore_slot(stream.id.get(), stream) }
-            .map_err(|error| common::Error::new(error.to_string()))
+        unsafe { *self.ids.base_ptr().as_ptr().add(id.get() as usize) = stream };
+        Ok(())
     }
 
     fn restore_ids(&mut self, issued: u32) -> common::Result<()> {
         if issued > StreamId::NONE.get() || self.len.load(Ordering::Acquire) > issued as usize {
             return Err(common::Error::new("invalid restored DN stream ID high-water mark"));
         }
+        if self.ids.issued_blocks() > issued.max(1) {
+            return Err(common::Error::new("DN stream pool exceeds its restored high-water mark"));
+        }
         self.ids.prepare_restore(issued).map_err(|error| common::Error::new(error.to_string()))?;
-        self.ids.begin_recovery_window();
+        self.begin_recovery_window();
         Ok(())
     }
 
@@ -665,7 +753,7 @@ impl StreamTable {
     }
 
     fn begin_recovery_window(&self) {
-        self.ids.begin_recovery_window();
+        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
     }
 }
 
@@ -704,17 +792,44 @@ unsafe impl pool::PoolItem for Object {
     }
 }
 
-// SAFETY: Object::link is only a pool-list link while the slot is not live.
-unsafe impl pool::LockedItem for Object {
+impl pool::DelayedItem for Object {
+    fn retired_next(&self) -> &AtomicU32 {
+        &self.retired_next
+    }
+}
+
+/// The name hash stores only names and ObjectIds. The Object records themselves
+/// live in the DelayedPool at their persistent ObjectId indexes.
+#[repr(C)]
+struct ObjectNameIndex {
+    link: u32,
+    name: Box<str>,
+    id: ObjectId,
+}
+
+impl ObjectNameIndex {
+    fn blank() -> Self {
+        Self { link: ObjectId::NONE.get(), name: Box::default(), id: ObjectId::NONE }
+    }
+}
+
+unsafe impl pool::PoolItem for ObjectNameIndex {
+    unsafe fn init(slot: *mut Self) {
+        // SAFETY: the hash pool supplies fresh aligned storage.
+        unsafe { slot.write(Self::blank()) };
+    }
+}
+
+unsafe impl pool::LockedItem for ObjectNameIndex {
     const LINK_NONE: u32 = ObjectId::NONE.get();
 
     unsafe fn on_alloc(slot: *mut Self) {
-        // SAFETY: the pool returns an initialized, exclusively owned slot.
+        // SAFETY: the hash pool returns an initialized, exclusively owned slot.
         unsafe { (*slot).link = Self::LINK_NONE };
     }
 }
 
-impl pool::LinearEntry for Object {
+impl pool::LinearEntry for ObjectNameIndex {
     type Key = str;
 
     fn key(&self) -> &Self::Key {
@@ -753,14 +868,18 @@ impl pool::LinearEntry for Object {
 
 type ObjectHash = pool::LinearHash<
     'static,
-    Object,
-    { std::mem::align_of::<Object>() },
-    { std::mem::offset_of!(Object, link) },
+    ObjectNameIndex,
+    { std::mem::align_of::<ObjectNameIndex>() },
+    { std::mem::offset_of!(ObjectNameIndex, link) },
 >;
+
+type ObjectPool = pool::DelayedPool<Object, { std::mem::align_of::<Object>() }>;
 
 /// Temporary object-path lookup; a B-tree over directories and objects is planned.
 struct ObjectTable {
     hash: ObjectHash,
+    ids: ObjectPool,
+    reuse_after_second: AtomicU64,
 }
 
 impl ObjectTable {
@@ -772,40 +891,94 @@ impl ObjectTable {
         let chunks = common::message_pool()?;
         let hash = ObjectHash::with_buckets(chunks, ObjectId::NONE.get(), buckets)
             .map_err(|error| common::Error::new(format!("create DN object hash: {error}")))?;
-        Ok(Self { hash })
+        Ok(Self {
+            hash,
+            ids: ObjectPool::new(ObjectId::NONE.get(), 0)
+                .map_err(|error| common::Error::new(error.to_string()))?,
+            reuse_after_second: AtomicU64::new(0),
+        })
     }
 
     fn bucket_count(&self) -> u64 {
         self.hash.bucket_count()
     }
 
-    fn for_each_bucket(&self, bucket: u64, visit: impl FnMut(&Object)) {
-        self.hash.for_each_bucket(bucket, visit);
+    fn for_each_bucket(&self, bucket: u64, mut visit: impl FnMut(&str, &Object)) {
+        let ids = &self.ids;
+        self.hash.for_each_bucket(bucket, |entry| {
+            let index = entry.id.get() as usize;
+            // SAFETY: a name-index entry is published only with its live object slot.
+            let object = unsafe { &*ids.base_ptr().as_ptr().add(index) };
+            debug_assert_eq!(object.id, entry.id);
+            visit(&entry.name, object);
+        });
     }
 
     fn begin_restore(&mut self, count: usize) -> pool::Result<Vec<u32>> {
         self.hash.begin_restore(count)
     }
 
+    fn prepare_restore(&self, issued: u32) -> pool::Result<()> {
+        self.ids.prepare_restore(issued)
+    }
+
     unsafe fn restore_bucket_with(
         &self,
         bucket: u64,
-        next: impl FnMut() -> pool::Result<Option<(u32, Object)>>,
+        mut next: impl FnMut() -> pool::Result<Option<(u32, Box<str>, Object)>>,
     ) -> pool::Result<u64> {
+        let ids = &self.ids;
         // SAFETY: the caller restores disjoint buckets and slots before publishing the table.
-        unsafe { self.hash.restore_bucket_with(bucket, next) }
+        unsafe {
+            self.hash.restore_bucket_with(bucket, || {
+                let Some((index, name, object)) = next()? else { return Ok(None) };
+                let id = object.id;
+                if id.is_none() || !ids.claim_index(id.get())? {
+                    return Err(pool::Error::new(
+                        "duplicate or invalid DN object ID in checkpoint",
+                    ));
+                }
+                // SAFETY: the successful claim owns this exact object slot.
+                *ids.base_ptr().as_ptr().add(id.get() as usize) = object;
+                Ok(Some((index, ObjectNameIndex { link: ObjectId::NONE.get(), name, id })))
+            })
+        }
     }
 
     fn finish_restore(&mut self, count: u64) -> pool::Result<()> {
         self.hash.finish_restore(count)
     }
 
+    fn object(&self, id: ObjectId) -> Option<&Object> {
+        let index = id.get();
+        if id.is_none() || index >= self.ids.issued_blocks() {
+            return None;
+        }
+        // SAFETY: every issued slot is initialized and the name index is read under
+        // the DN state lock, which prevents concurrent object replacement.
+        let object = unsafe { &*self.ids.base_ptr().as_ptr().add(index as usize) };
+        (object.id == id && object.localflags.load(Ordering::Acquire) & OBJECT_ID_RESERVED == 0)
+            .then_some(object)
+    }
+
+    fn object_mut(&mut self, id: ObjectId) -> Option<&mut Object> {
+        let index = id.get();
+        if id.is_none() || index >= self.ids.issued_blocks() {
+            return None;
+        }
+        // SAFETY: exclusive DN state access prevents aliases while a mutable object is returned.
+        let object = unsafe { &mut *self.ids.base_ptr().as_ptr().add(index as usize) };
+        (object.id == id && object.localflags.load(Ordering::Acquire) & OBJECT_ID_RESERVED == 0)
+            .then_some(object)
+    }
+
     fn get(&self, name: &str) -> Option<&Object> {
-        self.hash.get(name)
+        self.object(self.hash.get(name)?.id)
     }
 
     fn get_mut(&mut self, name: &str) -> Option<&mut Object> {
-        self.hash.get_mut(name)
+        let id = self.hash.get(name)?.id;
+        self.object_mut(id)
     }
 
     fn contains_key(&self, name: &str) -> bool {
@@ -821,47 +994,176 @@ impl ObjectTable {
         self.hash.try_reserve(additional)
     }
 
-    #[cfg(test)]
-    fn insert(&mut self, name: Box<str>, mut object: Object) -> Option<Object> {
-        if let Some(old) = self.hash.get_mut(&name) {
-            object.name = name;
-            return Some(std::mem::replace(old, object));
+    fn reserve(&self, count: usize) -> pool::Result<Vec<ObjectId>> {
+        let mut ids = Vec::new();
+        ids.try_reserve(count).map_err(|error| pool::Error::new(error.to_string()))?;
+        let fresh_only = fresh_ids_only(&self.reuse_after_second);
+        for _ in 0..count {
+            let allocated =
+                if fresh_only { self.ids.allocate_fresh() } else { self.ids.allocate() };
+            match allocated {
+                Ok(index) => {
+                    let id = ObjectId::new(index);
+                    // SAFETY: allocate returned this slot exclusively. It is reserved
+                    // but not visible through the name index until its Raft action applies.
+                    unsafe {
+                        *self.ids.base_ptr().as_ptr().add(index as usize) = Object::reserved(id)
+                    };
+                    ids.push(id);
+                }
+                Err(error) => {
+                    for id in &ids {
+                        self.cancel_pending(id.get());
+                    }
+                    return Err(error);
+                }
+            }
         }
-        object.name = name.clone();
-        let (_, inserted) = self.hash.find_or_create(&name, |_| object).expect("insert DN object");
-        assert!(inserted, "DN object appeared during exclusive insertion");
-        None
+        Ok(ids)
     }
 
-    fn insert_value(&mut self, name: &str, mut object: Object) -> pool::Result<Option<Object>> {
-        if let Some(old) = self.hash.get_mut(name) {
-            object.name = name.into();
-            return Ok(Some(std::mem::replace(old, object)));
+    fn claim_for_apply(&self, id: u32) -> common::Result<()> {
+        let id = ObjectId::new(id);
+        if id.is_none() {
+            return Err(common::Error::new("DN object ID is the sentinel"));
         }
-        object.name = name.into();
-        let (_, inserted) = self.hash.find_or_create(name, |_| object)?;
-        debug_assert!(inserted, "DN object appeared during exclusive insertion");
-        Ok(None)
+        if id.get() < self.ids.issued_blocks() {
+            // SAFETY: issued slots are initialized and reservations own their slot.
+            let object = unsafe { &*self.ids.base_ptr().as_ptr().add(id.get() as usize) };
+            if object.id == id
+                && object.localflags.load(Ordering::Acquire) & OBJECT_ID_RESERVED != 0
+            {
+                return Ok(());
+            }
+        }
+        if self.ids.claim_index(id.get()).map_err(|error| common::Error::new(error.to_string()))? {
+            return Ok(());
+        }
+        Err(common::Error::new(format!("DN object ID {id} is already allocated")))
+    }
+
+    fn cancel_pending(&self, id: u32) {
+        let id = ObjectId::new(id);
+        if id.is_none() || id.get() >= self.ids.issued_blocks() {
+            return;
+        }
+        // SAFETY: this reserved slot is exclusively owned by its failed request.
+        let slot = unsafe { &mut *self.ids.base_ptr().as_ptr().add(id.get() as usize) };
+        if slot.id != id || slot.localflags.load(Ordering::Acquire) & OBJECT_ID_RESERVED == 0 {
+            return;
+        }
+        *slot = Object::blank();
+        // SAFETY: the reservation was removed from all live structures above.
+        unsafe { self.ids.retire_index(id.get()) };
+    }
+
+    fn retire_slot(&self, id: ObjectId) -> Object {
+        // SAFETY: callers remove the corresponding name entry under the exclusive DN lock.
+        let slot = unsafe { &mut *self.ids.base_ptr().as_ptr().add(id.get() as usize) };
+        let object = std::mem::replace(slot, Object::blank());
+        // SAFETY: the slot is no longer reachable by name and its contents were moved out.
+        unsafe { self.ids.retire_index(id.get()) };
+        object
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, name: Box<str>, mut object: Object) -> Option<Object> {
+        if object.id.is_none() {
+            object.id = self.reserve(1).expect("reserve test DN object")[0];
+        }
+        self.insert_value(&name, object).expect("insert test DN object")
+    }
+
+    fn insert_value(&mut self, name: &str, object: Object) -> pool::Result<Option<Object>> {
+        let id = object.id;
+        self.claim_for_apply(id.get()).map_err(|error| pool::Error::new(error.to_string()))?;
+        let old_id = if let Some(existing) = self.hash.get_mut(name) {
+            let old_id = existing.id;
+            if old_id == id {
+                return Err(pool::Error::new("DN object ID is already indexed by this name"));
+            }
+            existing.id = id;
+            Some(old_id)
+        } else {
+            let entry = ObjectNameIndex { link: ObjectId::NONE.get(), name: name.into(), id };
+            match self.hash.find_or_create(name, |_| entry) {
+                Ok((_, inserted)) => {
+                    debug_assert!(inserted, "DN object appeared during exclusive insertion");
+                    None
+                }
+                Err(error) => {
+                    self.retire_slot(id);
+                    return Err(error);
+                }
+            }
+        };
+        object.localflags.fetch_and(!OBJECT_ID_RESERVED, Ordering::Release);
+        object.retired_next.store(u32::MAX, Ordering::Release);
+        // SAFETY: this ID was reserved or claimed by this operation and the caller
+        // holds the DN exclusive state lock while publishing the object.
+        unsafe { *self.ids.base_ptr().as_ptr().add(id.get() as usize) = object };
+        Ok(old_id.map(|old_id| self.retire_slot(old_id)))
     }
 
     fn remove(&mut self, name: &str) -> Option<Object> {
-        self.hash.remove_entry(name)
+        let entry = self.hash.remove_entry(name)?;
+        Some(self.retire_slot(entry.id))
     }
 
-    fn clear(&mut self) {
-        self.hash.clear();
+    fn reset(&mut self) {
+        let buckets = u32::try_from(self.bucket_count()).expect("DN object bucket count fits");
+        *self = Self::with_buckets(buckets).expect("rebuilding DN object table");
+        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
     }
 
     fn reclaim(&mut self) {
         self.hash.reclaim();
+        self.ids.reclaim_ready().expect("reclaiming delayed DN objects");
+    }
+
+    fn advance(&self, now_second: u64) {
+        self.ids.advance(now_second);
+    }
+
+    fn reclaim_ready(&self) {
+        self.ids.reclaim_ready().expect("reclaiming delayed DN objects");
+    }
+
+    fn restore_ids(&self, issued: u32) -> common::Result<()> {
+        if issued > ObjectId::NONE.get() || self.ids.issued_blocks() > issued.max(1) {
+            return Err(common::Error::new("invalid restored DN object ID high-water mark"));
+        }
+        self.ids.prepare_restore(issued).map_err(|error| common::Error::new(error.to_string()))?;
+        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn issued_blocks(&self) -> u32 {
+        self.ids.issued_blocks()
     }
 
     fn len(&self) -> u64 {
         self.hash.len()
     }
 
-    fn for_each(&self, visit: impl FnMut(&Object)) {
-        self.hash.for_each(visit);
+    fn for_each(&self, mut visit: impl FnMut(&Object)) {
+        let ids = &self.ids;
+        self.hash.for_each(|entry| {
+            let index = entry.id.get() as usize;
+            // SAFETY: each name entry points to a live object slot.
+            let object = unsafe { &*ids.base_ptr().as_ptr().add(index) };
+            debug_assert_eq!(object.id, entry.id);
+            visit(object);
+        });
+    }
+}
+
+impl Drop for ObjectTable {
+    fn drop(&mut self) {
+        for index in 0..self.ids.issued_blocks() {
+            // Every issued slot is initialized, including free and delayed slots.
+            unsafe { std::ptr::drop_in_place(self.ids.base_ptr().as_ptr().add(index as usize)) };
+        }
     }
 }
 
@@ -876,8 +1178,7 @@ impl std::ops::Index<&str> for ObjectTable {
 impl Object {
     fn blank() -> Self {
         Self {
-            link: ObjectId::NONE.get(),
-            name: Box::default(),
+            retired_next: AtomicU32::new(u32::MAX),
             deletion: Flags::vacant(),
             purge_only: false,
             id: ObjectId::NONE,
@@ -887,6 +1188,15 @@ impl Object {
             keyed: false,
             created: TimeSec::EPOCH,
         }
+    }
+
+    /// A pool slot reserved before the create action reaches Raft. This marker
+    /// makes the reservation visible in the slot itself instead of a HashSet.
+    fn reserved(id: ObjectId) -> Self {
+        let mut object = Self::blank();
+        object.id = id;
+        object.localflags.store(OBJECT_ID_RESERVED, Ordering::Release);
+        object
     }
 
     fn pending_key(&self) -> PendingKey {
@@ -1280,179 +1590,6 @@ struct BatchCountGather {
     failed: Option<Resp>,
 }
 
-#[repr(transparent)]
-struct IdLink(AtomicU32);
-
-// SAFETY: a fresh ID slot contains only an atomic retired-list link.
-unsafe impl pool::PoolItem for IdLink {
-    const ZEROED_VALID: bool = true;
-}
-
-impl pool::DelayedItem for IdLink {
-    fn retired_next(&self) -> &AtomicU32 {
-        &self.0
-    }
-}
-
-/// Bitmap-backed delayed ID allocation. For StreamId, `T` is also the indexed
-/// stream row; object IDs use a lightweight link because objects are name-hashed.
-struct DelayedIds<T: pool::DelayedItem, const ALIGN: usize> {
-    pool: pool::DelayedPool<T, ALIGN>,
-    pending: Mutex<HashSet<u32>>,
-    reuse_after_second: AtomicU64,
-}
-
-impl<T: pool::DelayedItem, const ALIGN: usize> DelayedIds<T, ALIGN> {
-    fn new(max: u32, issued: u32) -> pool::Result<Self> {
-        Ok(Self {
-            pool: pool::DelayedPool::new(max, issued)?,
-            pending: Mutex::new(HashSet::new()),
-            reuse_after_second: AtomicU64::new(0),
-        })
-    }
-
-    fn allocate(&self, count: usize) -> pool::Result<Vec<u32>> {
-        self.allocate_inner(count, None)
-    }
-
-    fn allocate_with_len(&self, count: usize, len: &AtomicUsize) -> pool::Result<Vec<u32>> {
-        self.allocate_inner(count, Some(len))
-    }
-
-    fn allocate_inner(&self, count: usize, len: Option<&AtomicUsize>) -> pool::Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        ids.try_reserve(count).map_err(|e| pool::Error::new(e.to_string()))?;
-        let reuse_after = self.reuse_after_second.load(Ordering::SeqCst);
-        let fresh_only = if reuse_after == 0 {
-            false
-        } else if TimeSec::now().number() <= reuse_after {
-            true
-        } else {
-            let _ = self.reuse_after_second.compare_exchange(
-                reuse_after,
-                0,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            false
-        };
-        for _ in 0..count {
-            let allocated = if fresh_only {
-                match len {
-                    Some(len) => self.pool.allocate_fresh_with_len(len),
-                    None => self.pool.allocate_fresh(),
-                }
-            } else {
-                self.pool.allocate().map(|index| {
-                    if let Some(len) = len {
-                        len.fetch_max(index as usize + 1, Ordering::Release);
-                    }
-                    index
-                })
-            };
-            match allocated {
-                Ok(index) => ids.push(index),
-                Err(error) => {
-                    for id in &ids {
-                        // SAFETY: this failed batch still owns each ID it allocated.
-                        unsafe { self.pool.retire_index(*id) };
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        let mut pending = self.pending.lock().expect("pending DN IDs");
-        for id in &ids {
-            assert!(pending.insert(*id), "identifier was already pending");
-        }
-        Ok(ids)
-    }
-
-    fn claim_for_apply(&self, id: u32) -> common::Result<()> {
-        if self.pending.lock().expect("pending DN IDs").remove(&id) {
-            return Ok(());
-        }
-        let claimed =
-            self.pool.claim_index(id).map_err(|error| common::Error::new(error.to_string()))?;
-        if claimed {
-            return Ok(());
-        }
-        Err(common::Error::new(format!("DN ID {id} is already allocated")))
-    }
-
-    fn cancel_pending(&self, id: u32) {
-        if self.pending.lock().expect("pending DN IDs").remove(&id) {
-            // SAFETY: this pending reservation still owns the bitmap slot.
-            unsafe { self.pool.retire_index(id) };
-        }
-    }
-
-    fn retire(&self, id: u32) {
-        // SAFETY: the owning record has been removed under the global X-lock.
-        unsafe { self.pool.retire_index(id) };
-    }
-
-    fn advance(&self, now_second: u64) {
-        self.pool.advance(now_second);
-    }
-
-    fn reclaim_ready(&self) {
-        self.pool.reclaim_ready().expect("reclaiming delayed DN IDs");
-    }
-
-    fn issued_blocks(&self) -> u32 {
-        self.pool.issued_blocks()
-    }
-
-    fn base_ptr(&self) -> std::ptr::NonNull<T> {
-        self.pool.base_ptr()
-    }
-
-    fn is_free(&self, id: u32) -> pool::Result<bool> {
-        self.pool.is_free(id)
-    }
-
-    fn restore(
-        &mut self,
-        max: u32,
-        issued: u32,
-        live_ids: impl IntoIterator<Item = u32>,
-    ) -> common::Result<()> {
-        self.pool = pool::DelayedPool::new(max, issued)
-            .map_err(|error| common::Error::new(error.to_string()))?;
-        self.pending.lock().expect("pending DN IDs").clear();
-        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
-        for id in live_ids {
-            if id >= issued
-                || !self
-                    .pool
-                    .claim_index(id)
-                    .map_err(|error| common::Error::new(error.to_string()))?
-            {
-                return Err(common::Error::new("invalid or duplicate ID in DN checkpoint"));
-            }
-        }
-        Ok(())
-    }
-
-    fn prepare_restore(&self, issued: u32) -> pool::Result<()> {
-        self.pool.prepare_restore(issued)
-    }
-
-    fn begin_recovery_window(&self) {
-        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
-    }
-
-    unsafe fn restore_slot(&self, id: u32, item: T) -> common::Result<()> {
-        if !self.pool.claim_index(id).map_err(|error| common::Error::new(error.to_string()))? {
-            return Err(common::Error::new("duplicate stream index in DN checkpoint"));
-        }
-        // SAFETY: checkpoint chunks own disjoint IDs and restore has no readers.
-        unsafe { self.pool.base_ptr().as_ptr().add(id as usize).write(item) };
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 struct Respond(Arc<Mutex<Option<Box<dyn FnOnce(Resp) + Send + 'static>>>>);
 
@@ -1478,7 +1615,6 @@ impl From<Reply> for Respond {
 struct DNState {
     object_table: ObjectTable,
     stream_table: StreamTable,
-    object_ids: ObjectIds,
 }
 
 impl DNState {
@@ -1487,9 +1623,6 @@ impl DNState {
             object_table: ObjectTable::new()?,
             stream_table: StreamTable::new()
                 .map_err(|error| common::Error::new(format!("create DN stream pool: {error}")))?,
-            object_ids: ObjectIds::new(ObjectId::NONE.get(), 0).map_err(|error| {
-                common::Error::new(format!("create DN object ID pool: {error}"))
-            })?,
         })
     }
 
@@ -1498,9 +1631,6 @@ impl DNState {
             object_table: ObjectTable::with_buckets(buckets)?,
             stream_table: StreamTable::new()
                 .map_err(|error| common::Error::new(format!("create DN stream pool: {error}")))?,
-            object_ids: ObjectIds::new(ObjectId::NONE.get(), 0).map_err(|error| {
-                common::Error::new(format!("create DN object ID pool: {error}"))
-            })?,
         })
     }
 
@@ -1509,35 +1639,26 @@ impl DNState {
             .map_err(|_| common::Error::new("DN object ID high-water mark is out of range"))?;
         let next_stream = u32::try_from(next_stream)
             .map_err(|_| common::Error::new("DN stream ID high-water mark is out of range"))?;
-        let mut live_objects = Vec::new();
-        self.object_table.for_each(|object| live_objects.push(object.id));
-        self.object_ids.restore(
-            ObjectId::NONE.get(),
-            next_object,
-            live_objects.into_iter().map(ObjectId::get),
-        )?;
+        self.object_table.restore_ids(next_object)?;
         self.stream_table.restore_ids(next_stream)?;
         Ok(())
     }
 
     fn advance_id_pools(&self, now_second: u64) {
-        self.object_ids.advance(now_second);
+        self.object_table.advance(now_second);
         self.stream_table.advance(now_second);
     }
 
     fn reclaim_ready_ids(&self) {
-        self.object_ids.reclaim_ready();
+        self.object_table.reclaim_ready();
         self.stream_table.reclaim_ready();
     }
 }
 
 impl raft::execution::Application for DNState {
     fn reset(&mut self) {
-        self.object_table.clear();
+        self.object_table.reset();
         self.stream_table.reset();
-        self.object_ids =
-            ObjectIds::new(ObjectId::NONE.get(), 0).expect("rebuilding DN object ID pool");
-        self.object_ids.begin_recovery_window();
         self.stream_table.begin_recovery_window();
     }
 
@@ -1933,7 +2054,7 @@ impl DN {
                 TimeSec::now()
             ));
             let removed = state.object_table.remove(path.as_str()).expect("reclaimed object");
-            state.object_ids.retire(removed.id.get());
+            drop(removed);
             self.retired_objects.lock().unwrap().insert(path.clone());
             self.objects.fetch_sub(1, Ordering::Relaxed);
         }
@@ -2435,7 +2556,7 @@ impl DN {
             let event = {
                 let mut state = self.state_write();
                 if state.object_table.contains_key(destination.as_str()) {
-                    state.object_ids.cancel_pending(object_id.get());
+                    state.object_table.cancel_pending(object_id.get());
                     state.stream_table.cancel_pending(stream.get());
                     return reply.send(Resp::error(
                         Status::BadRequest,
@@ -2443,7 +2564,7 @@ impl DN {
                     ));
                 }
                 if let Err(error) = state.object_table.try_reserve(1) {
-                    state.object_ids.cancel_pending(object_id.get());
+                    state.object_table.cancel_pending(object_id.get());
                     state.stream_table.cancel_pending(stream.get());
                     return reply.send(Resp::error(
                         Status::Internal,
@@ -2451,8 +2572,7 @@ impl DN {
                     ));
                 }
                 let object = Object {
-                    link: ObjectId::NONE.get(),
-                    name: Box::default(),
+                    retired_next: AtomicU32::new(u32::MAX),
                     deletion: Flags::default(),
                     purge_only: false,
                     id: object_id,
@@ -2467,10 +2587,6 @@ impl DN {
                     &object.localflags,
                     APPEND_IN_PROGRESS,
                 );
-                state
-                    .object_ids
-                    .claim_for_apply(object_id.get())
-                    .expect("reserved concat object ID");
                 state
                     .object_table
                     .insert_value(&destination, object)
@@ -2547,7 +2663,7 @@ impl DN {
         let event = {
             let mut state = self.state_write();
             if state.object_table.contains_key(destination.as_str()) {
-                state.object_ids.cancel_pending(object_id.get());
+                state.object_table.cancel_pending(object_id.get());
                 state.stream_table.cancel_pending(stream.get());
                 return reply.send(Resp::error(
                     Status::BadRequest,
@@ -2555,7 +2671,7 @@ impl DN {
                 ));
             }
             if let Err(error) = state.object_table.try_reserve(1) {
-                state.object_ids.cancel_pending(object_id.get());
+                state.object_table.cancel_pending(object_id.get());
                 state.stream_table.cancel_pending(stream.get());
                 return reply.send(Resp::error(
                     Status::Internal,
@@ -2563,13 +2679,12 @@ impl DN {
                 ));
             }
             if let Err(error) = self.retain_streams_in(&mut state, &copied) {
-                state.object_ids.cancel_pending(object_id.get());
+                state.object_table.cancel_pending(object_id.get());
                 state.stream_table.cancel_pending(stream.get());
                 return reply.send(Resp::error(Status::BadRequest, error.to_string()));
             }
             let object = Object {
-                link: ObjectId::NONE.get(),
-                name: Box::default(),
+                retired_next: AtomicU32::new(u32::MAX),
                 deletion: Flags::default(),
                 purge_only: false,
                 id: object_id,
@@ -2584,7 +2699,6 @@ impl DN {
                 &object.localflags,
                 APPEND_IN_PROGRESS,
             );
-            state.object_ids.claim_for_apply(object_id.get()).expect("reserved concat object ID");
             state
                 .object_table
                 .insert_value(&destination, object)
@@ -2753,7 +2867,6 @@ impl DN {
                         APPEND_IN_PROGRESS,
                     );
                     self.release_streams_in(&mut state, &object.streams);
-                    state.object_ids.retire(object.id.get());
                     event
                 }
                 None => None,
@@ -4807,7 +4920,7 @@ impl DN {
         state: &mut DNState,
         cmd: DnCreateCmd,
     ) -> common::Result<Option<CreateReject>> {
-        let DNState { object_table, stream_table, object_ids } = state;
+        let DNState { object_table, stream_table } = state;
         #[derive(Clone, Copy)]
         enum Choice {
             New,
@@ -4922,7 +5035,7 @@ impl DN {
         let done = cmd.done;
         for (row, choice) in cmd.rows.into_iter().zip(choices) {
             if matches!(choice, Choice::Keep) {
-                object_ids.cancel_pending(row.id.get());
+                object_table.cancel_pending(row.id.get());
                 table.cancel_pending(row.stream.get());
                 continue;
             }
@@ -4940,7 +5053,6 @@ impl DN {
                 && table[slot].created == row.created
                 && table[slot].sn == row.sn
                 && !table[slot].deletion.retired();
-            object_ids.claim_for_apply(row.id.get())?;
             if !same_live {
                 let mut stream = Stream::new(row.stream, row.sn, row.created);
                 stream.deletion = Flags::live();
@@ -4951,12 +5063,11 @@ impl DN {
             } else if let Some(done) = done {
                 table[slot].set_done(done)?;
             }
-            if let Some(retired) = object_table
+            object_table
                 .insert_value(
                     &row.name,
                     Object {
-                        link: ObjectId::NONE.get(),
-                        name: Box::default(),
+                        retired_next: AtomicU32::new(u32::MAX),
                         deletion: Flags::live(),
                         purge_only: cmd.flags.purge_only(),
                         id: row.id,
@@ -4969,10 +5080,7 @@ impl DN {
                 )
                 .map_err(|error| {
                     common::Error::new(format!("insert DN object {}: {error}", row.name))
-                })?
-            {
-                object_ids.retire(retired.id.get());
-            }
+                })?;
             self.retired_objects.lock().expect("retired objects").remove(row.name.as_str());
             added += 1;
         }
@@ -5001,11 +5109,7 @@ impl DN {
     fn reserve_object_ids(&self, count: usize) -> common::Result<Vec<ObjectId>> {
         let state = self.state_read();
         state.reclaim_ready_ids();
-        state
-            .object_ids
-            .allocate(count)
-            .map(|ids| ids.into_iter().map(ObjectId::new).collect())
-            .map_err(|error| common::Error::new(error.to_string()))
+        state.object_table.reserve(count).map_err(|error| common::Error::new(error.to_string()))
     }
 
     fn reserve_object_id(&self) -> common::Result<ObjectId> {
@@ -5018,7 +5122,7 @@ impl DN {
     fn cancel_pending_ids(&self, rows: &[DnCreateRow]) {
         let state = self.state_read();
         for row in rows {
-            state.object_ids.cancel_pending(row.id.get());
+            state.object_table.cancel_pending(row.id.get());
             state.stream_table.cancel_pending(row.stream.get());
         }
     }
@@ -5026,7 +5130,7 @@ impl DN {
     fn cancel_object_ids(&self, ids: &[ObjectId]) {
         let state = self.state_read();
         for id in ids {
-            state.object_ids.cancel_pending(id.get());
+            state.object_table.cancel_pending(id.get());
         }
     }
 
@@ -5596,7 +5700,7 @@ impl Host for DN {
         drop(stream_guard);
         drop(object_guard);
         let range = self.mine;
-        let next_object = application.object_ids.issued_blocks() as u64;
+        let next_object = application.object_table.issued_blocks() as u64;
         let next_stream = application.stream_table.issued_blocks() as u64;
         let sequence = mark.sequence();
         let workers = self.config.raft.checkpoint_workers;
@@ -6145,8 +6249,7 @@ mod tests {
             })
             .collect();
         let object = Object {
-            link: ObjectId::NONE.get(),
-            name: Box::default(),
+            retired_next: AtomicU32::new(u32::MAX),
             deletion: Flags::default(),
             purge_only: false,
             id: ObjectId::FIRST,
@@ -6288,8 +6391,7 @@ mod tests {
         dn.objects_mut().insert(
             Box::from("/x"),
             Object {
-                link: ObjectId::NONE.get(),
-                name: Box::default(),
+                retired_next: AtomicU32::new(u32::MAX),
                 deletion: Flags::default(),
                 purge_only: false,
                 id: ObjectId::new(2),
@@ -6336,8 +6438,7 @@ mod tests {
             dn.objects_mut().insert(
                 Box::from("/p"),
                 Object {
-                    link: ObjectId::NONE.get(),
-                    name: Box::default(),
+                    retired_next: AtomicU32::new(u32::MAX),
                     deletion: Flags::default(),
                     purge_only: false,
                     id: ObjectId::new(next_id.fetch_add(1, Ordering::Relaxed)),
@@ -6380,7 +6481,6 @@ mod tests {
 
     fn install_object(dn: &DN, name: &str, object: Object) {
         let mut state = dn.state_write();
-        state.object_ids.claim_for_apply(object.id.get()).expect("claim test DN object ID");
         assert!(
             state.object_table.insert(Box::from(name), object).is_none(),
             "test object name is unique"
@@ -6494,8 +6594,7 @@ mod tests {
         dn.objects_mut().insert(
             Box::from(name),
             Object {
-                link: ObjectId::NONE.get(),
-                name: Box::default(),
+                retired_next: AtomicU32::new(u32::MAX),
                 deletion: Flags::default(),
                 purge_only: false,
                 id: ObjectId::new(1),
@@ -6589,8 +6688,7 @@ mod tests {
         let table =
             vec![held(0, 0, Some(0)), held(1, 0, Some(10)), held(2, 0, Some(5)), held(3, 0, None)];
         let mut object = Object {
-            link: ObjectId::NONE.get(),
-            name: Box::default(),
+            retired_next: AtomicU32::new(u32::MAX),
             deletion: Flags::default(),
             purge_only: false,
             id: ObjectId::new(1),
@@ -6621,8 +6719,7 @@ mod tests {
     /// An object with three streams, two sealed and one still growing.
     fn grown() -> Object {
         let mut object = Object {
-            link: ObjectId::NONE.get(),
-            name: Box::default(),
+            retired_next: AtomicU32::new(u32::MAX),
             deletion: Flags::default(),
             purge_only: false,
             id: ObjectId::new(1),
@@ -7118,8 +7215,7 @@ mod tests {
             dn.objects_mut().insert(
                 Box::from(name.as_str()),
                 Object {
-                    link: ObjectId::NONE.get(),
-                    name: Box::default(),
+                    retired_next: AtomicU32::new(u32::MAX),
                     deletion: Flags::default(),
                     purge_only: false,
                     id: ObjectId::new(n as u32 + 1),
