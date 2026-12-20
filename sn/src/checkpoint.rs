@@ -1,8 +1,8 @@
 //! SN application checkpoint codec.
 use super::{
     DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
-    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, SNState, STAGE_INSTANCES, Stage, StageTable,
-    Stream,
+    FailureDomainLevel, FailureDomainMap, MAX_STREAMS, SNState, STAGE_INSTANCES, SnStream, Stage,
+    StageTable,
 };
 use common::btree::DiskExtentTree;
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
@@ -1176,7 +1176,7 @@ fn write_disk_extent_indexes(
     Ok((range(file, start)?, chunks, entries))
 }
 
-fn stream_head(stream: &Stream, extra: Option<&Extra<()>>) -> Result<StreamHead> {
+fn stream_head(stream: &SnStream, extra: Option<&Extra<()>>) -> Result<StreamHead> {
     if stream.deletion.extra() != extra.is_some() {
         return Err(Error::new("SN stream extra flag does not match its checkpoint data"));
     }
@@ -1195,7 +1195,7 @@ fn stream_head(stream: &Stream, extra: Option<&Extra<()>>) -> Result<StreamHead>
     })
 }
 
-fn write_stream(file: &mut impl Write, stream: &Stream, extra: Option<&Extra<()>>) -> Result<()> {
+fn write_stream(file: &mut impl Write, stream: &SnStream, extra: Option<&Extra<()>>) -> Result<()> {
     write_piece(file, &stream_head(stream, extra)?)?;
     for ids in stream.sealed.chunks(REF_CHUNK) {
         let row = Refs { ids: ids.iter().map(|id| u64::from(id.get())).collect() };
@@ -1258,7 +1258,7 @@ fn write_streams(
     let start = file.stream_position()?;
     section(file, Op::SnCkStreams, state.streams)?;
     let data_start = file.stream_position()?;
-    let item_bytes = std::mem::size_of::<Stream>().saturating_add(64).max(1);
+    let item_bytes = std::mem::size_of::<SnStream>().saturating_add(64).max(1);
     let target_items = (CHUNK_BYTES / item_bytes).clamp(1, CHUNK_ITEMS) as u64;
     let avg_items = state.streams.div_ceil(buckets).max(1);
     let per_chunk = (target_items / avg_items).max(1);
@@ -2192,7 +2192,7 @@ fn read_u64_left(file: &mut impl Read, left: &mut u64) -> Result<u64> {
 fn read_stream(
     file: &mut impl Read,
     left: &mut u64,
-) -> Result<(Stream, Option<(StreamName, Extra<()>)>)> {
+) -> Result<(SnStream, Option<(StreamName, Extra<()>)>)> {
     let row: StreamHead = read_piece(file, left)?;
     let name = of_name(NameRow { range: row.range, stream: row.stream, created: row.created })?;
     let flags = Flags::from_bits(row.flags)?;
@@ -2216,7 +2216,7 @@ fn read_stream(
             sealed.push(ExtentId::of_number(id)?);
         }
     }
-    let mut stream = Stream::with_flags(name, SnId::new(row.creator), flags);
+    let mut stream = SnStream::with_flags(name, SnId::new(row.creator), flags);
     stream.sealed = sealed;
     stream.open = row.open.map(ExtentId::of_number).transpose()?;
     stream.sealed_records = SRoff::of_number(row.sealed_records)?;

@@ -900,6 +900,10 @@ pub struct SNConfig {
     /// every member of an SN Raft ring must use the same value.
     #[serde(default = "default_queue_warm_sync_updates")]
     pub queue_warm_sync_updates: bool,
+    /// Diagnostic benchmark path: skip SN's new-stream/first-extent action and
+    /// return synthetic placement and totals for self-sealing appends.
+    #[serde(default)]
+    pub bypass_extent_creation: bool,
     /// How often the SN checks whether an EN disk or extent sync is due.
     #[serde(default = "default_sync_loop_interval_sec")]
     pub sync_loop_interval_sec: u64,

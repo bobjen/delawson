@@ -409,7 +409,7 @@ pub(super) fn write(
         return Err(Error::new("DN id high-water exceeds its identifier range"));
     }
     let stream_slots = StreamId::of_number(
-        u64::try_from(state.stream_table.len)
+        u64::try_from(state.stream_table.len())
             .map_err(|_| Error::new("DN stream table is too large"))?,
     )?;
     let object_count = state.object_table.len();
@@ -789,6 +789,7 @@ fn read_streams(
                 compressed: SCoff::new(row.compressed),
                 sn: SnId::of_number(row.sn)?,
                 extents: ExtentId::of_number(row.extents)?,
+                retired_next: std::sync::atomic::AtomicU32::new(u32::MAX),
             };
             // SAFETY: chunk coverage is disjoint and each row is restricted to
             // its chunk's slot interval; the table is unpublished during restore.
@@ -1044,7 +1045,7 @@ fn read_stream_extras(
     state.object_table.for_each(|object| {
         for id in &object.streams {
             let Some(index) =
-                usize::try_from(id.get()).ok().filter(|index| *index < state.stream_table.len)
+                usize::try_from(id.get()).ok().filter(|index| *index < state.stream_table.len())
             else {
                 count_overflow = true;
                 continue;
@@ -1082,7 +1083,7 @@ fn read_stream_extras(
             return Err(Error::new("duplicate DN stream extra"));
         }
         let index = key.0.get() as usize;
-        if index >= state.stream_table.len {
+        if index >= state.stream_table.len() {
             return Err(Error::new("DN stream extra names an unknown stream"));
         }
         let stream = &state.stream_table[index];

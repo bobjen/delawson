@@ -1,7 +1,8 @@
 //! Bitmap-backed indexes with a one-second quarantine before reuse.
 use super::{Pool, PoolItem, Result};
 use std::mem;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// A pool item with an atomic link used only while its index is retired.
 pub trait DelayedItem: PoolItem {
@@ -48,8 +49,51 @@ impl<T: DelayedItem, const A: usize> DelayedPool<T, A> {
         self.pool.issued_blocks()
     }
 
+    pub fn base_ptr(&self) -> NonNull<T> {
+        self.pool.base_ptr()
+    }
+
+    pub fn block_bytes(&self) -> usize {
+        self.pool.block_bytes()
+    }
+
+    pub fn is_free(&self, index: u32) -> Result<bool> {
+        self.pool.is_free(index)
+    }
+
     pub fn allocate(&self) -> Result<u32> {
         let block = self.pool.alloc()?;
+        let index = block.index();
+        // SAFETY: this block is exclusively allocated and not on a retire list.
+        unsafe { T::retired_next(&*block.as_ptr().cast::<T>()).store(u32::MAX, Ordering::SeqCst) };
+        mem::forget(block);
+        Ok(index)
+    }
+
+    /// Allocate a slot while publishing its initialized prefix to `len`.
+    pub fn allocate_with_len(&self, len: &AtomicUsize) -> Result<u32> {
+        let block = self.pool.alloc_with_len(len)?;
+        let index = block.index();
+        // SAFETY: this block is exclusively allocated and not on a retire list.
+        unsafe { T::retired_next(&*block.as_ptr().cast::<T>()).store(u32::MAX, Ordering::SeqCst) };
+        mem::forget(block);
+        Ok(index)
+    }
+
+    /// Allocate a fresh slot without reusing an index from the bitmap.
+    pub fn allocate_fresh(&self) -> Result<u32> {
+        let block = self.pool.alloc_fresh()?;
+        let index = block.index();
+        // SAFETY: this block is exclusively allocated and not on a retire list.
+        unsafe { T::retired_next(&*block.as_ptr().cast::<T>()).store(u32::MAX, Ordering::SeqCst) };
+        mem::forget(block);
+        Ok(index)
+    }
+
+    /// Allocate a fresh slot, avoiding all reusable indexes, while publishing
+    /// its initialized prefix to `len`.
+    pub fn allocate_fresh_with_len(&self, len: &AtomicUsize) -> Result<u32> {
+        let block = self.pool.alloc_fresh_with_len(len)?;
         let index = block.index();
         // SAFETY: this block is exclusively allocated and not on a retire list.
         unsafe { T::retired_next(&*block.as_ptr().cast::<T>()).store(u32::MAX, Ordering::SeqCst) };
@@ -69,6 +113,15 @@ impl<T: DelayedItem, const A: usize> DelayedPool<T, A> {
             };
         }
         Ok(claimed)
+    }
+
+    /// Claim an exact index and publish every initialized slot through it to
+    /// `len` before returning it to the caller.
+    pub fn claim_index_with_len(&self, index: u32, len: &AtomicUsize) -> Result<bool> {
+        let count =
+            index.checked_add(1).ok_or_else(|| super::Error::new("pool index is out of range"))?;
+        self.pool.ensure_issued_with_len(count, len)?;
+        self.claim_index(index)
     }
 
     /// Advance the two one-second quarantine lists.
@@ -153,5 +206,11 @@ impl<T: DelayedItem, const A: usize> DelayedPool<T, A> {
     /// Ensure the first `count` slots exist and are available for restore.
     pub fn prepare_restore(&self, count: u32) -> Result<()> {
         self.pool.ensure_issued(count)
+    }
+
+    /// Ensure the first `count` slots exist and are available for restore,
+    /// publishing the initialized prefix to `len`.
+    pub fn prepare_restore_with_len(&self, count: u32, len: &AtomicUsize) -> Result<()> {
+        self.pool.ensure_issued_with_len(count, len)
     }
 }

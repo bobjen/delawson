@@ -376,12 +376,25 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
     /// Initialize and publish slots through `count`, leaving them available for
     /// allocation. Existing issued slots are left unchanged.
     pub fn ensure_issued(&self, count: u32) -> Result<()> {
+        self.ensure_issued_inner(count, None)
+    }
+
+    /// Initialize slots through `count` and publish their length before making
+    /// any newly initialized slots available for allocation.
+    pub fn ensure_issued_with_len(&self, count: u32, len: &AtomicUsize) -> Result<()> {
+        self.ensure_issued_inner(count, Some(len))
+    }
+
+    fn ensure_issued_inner(&self, count: u32, len: Option<&AtomicUsize>) -> Result<()> {
         if count > self.max_blocks {
             return Err(Error::new("block pool issued length is out of range"));
         }
         let _growth = self.growth.lock().expect("pool growth lock");
         let issued = self.next.load(SeqCst);
         if count <= issued {
+            if let Some(len) = len {
+                len.fetch_max(issued as usize, Ordering::Release);
+            }
             return Ok(());
         }
         if !T::ZEROED_VALID {
@@ -391,6 +404,9 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
             }
         }
         self.next.store(count, SeqCst);
+        if let Some(len) = len {
+            len.fetch_max(count as usize, Ordering::Release);
+        }
         self.set_free_range(issued, count - issued);
         Ok(())
     }
@@ -622,6 +638,11 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
     /// Grows by one fresh index without searching or reusing free indexes.
     pub fn alloc_fresh(&self) -> Result<Block<'_, T, A>> {
         self.alloc_fresh_inner(None)
+    }
+
+    /// Allocate a fresh slot and publish its initialized prefix to `len`.
+    pub fn alloc_fresh_with_len(&self, len: &AtomicUsize) -> Result<Block<'_, T, A>> {
+        self.alloc_fresh_inner(Some(len))
     }
 
     fn alloc_fresh_inner(&self, len: Option<&AtomicUsize>) -> Result<Block<'_, T, A>> {

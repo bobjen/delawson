@@ -16,6 +16,9 @@ repair_checkpoint_indexes = false
 # Queue SN-owned state corrections for EN warm sync. Disable only for diagnostics,
 # and use the same value on every member of an SN Raft ring.
 queue_warm_sync_updates = true
+# Diagnostic benchmark path: synthesize self-sealing new-stream appends without
+# creating their SN stream or extent state.
+bypass_extent_creation = false
 
 # Ask ENs for their disk inventory and check instance sync schedules this often.
 sync_loop_interval_sec = 1
