@@ -60,22 +60,37 @@ Stable indexes are possible, referencing
 
 Will DeLawson get used? I don't know. But even if it doesn't, it serves as a demo of how to do a distributed store.
 
+### Philosophy
 - Billing is proportional to costs: for example billing by physical storage not logical.
+- Automatic compression and encryption of data and messages, erasure coding of data.
+- Deliver the capabilities of the hardware: the software should not get in the way.
 - Throughput not latency: everything is asynchronous and batched.
 - Tracks record numbers. Appends, extents, streams can be internally rewritten, but record numbers are stable.
-- Automatic compression and encryption of data and messages. LZ4 compression, AEGIS-256x2 encryption and authentication.
+- Big objects, up to 2^64 records. Also small objects.
+- Big clusters, up to 2^64 machines. Also small clusters, but it takes at least 10 disks to make sense.
+- Reliability: all disasters will occur eventually, be robust to as many as possible
+- Nested failure domains. Power, software deployments, network, rack should be nested not orthogonal.
+- Nullius in verba: take nobody's word for it, test and derive everything
+  
+### Objects and records
 - User appends can calculate CRC on uncompressed unencrypted buffer, then do user validation on buffer, then send
   CRC and buffer. So buffer corruption after CRC is computed is detected. CRC checked before returning data.
+- Automatic compression and encryption of data and messages. LZ4 compression, AEGIS-256x2 encryption and authentication.
 - Fast 64-bit CRC and per-thread RNG, but AESIG auth codes make CRC not needed for encrypted data.
-- Big objects through concatenation of small objects. A'=A+A 40 times grows by a factor of a trillion.
+- Big objects through concatenation of small objects. A'=A+A, 40 times, grows by a factor of a trillion.
 - Big objects, up to 2^64 records. I've tested a yottabyte object (it had a lot of internal redundancy).
 - B-Tree on objects->stream and stream->extent for fast record lookup.
 - That B-Tree can cache summaries of info that is modified at only the tail, like total record count
 - B-Tree of sorted extents for disk->extent mapping.
-- Virtual directories (arbitrary prefix) allows bounded-fanout representation of user directory tree.
 - Keyed objects can be built from fixed-record objects plus some records serving as indexes.
 - Documentation appends chapters and subsections, it does not renumber, so chapter references are stable. Which
   is the same protocol as keyed objects built on top of stable records. Updatable records, same thing.
+- Appends routed client->FE->DN->SN->EN, then EN reaches back to FE to get the payload, EN completes append, and the
+  return trip EN->SN->DN->FE->client handles creating/sealing extents/streams/objects.
+- FE caches object/stream/extent/primary metadata so future appends can go straight to EN, or can tell DN/SN that
+  previous stream/extent is already sealed.
+
+### Placement
 - Nested failure domains. Power, software deployments, network, rack should be nested not orthogonal.
 - Placement obeys several independent rules, each choosing the coarsest failure domain with enough slack.
 - Placement tracks disks, not just machines.
@@ -88,47 +103,51 @@ Will DeLawson get used? I don't know. But even if it doesn't, it serves as a dem
 - Final extent instances are contiguous.
 - Erasure Coding groups final extents: 2(12+2) if availability wants 2-instances extents, otherwise LRC or Turbo.
 - A useful measure of an EC codex is what probability of machine loss makes it lose as much data as 3-instance.
+- Another useful measure of EC is recovering when a failure domain of 1/10th the cluster is down and there are
+  ongoing losses and recovery network bandwidth is limited.
 - EC is much cheaper if you repair a whole group at once.
 - EC is also cheaper if you do cheap repairs before the safest expensive repairs.
+
+### Metadata storage
 - 7-member Raft rings for in-RAM metadata, with only 3 or 4 members holding metadata in RAM.
 - Members of multiple Raft rings on each metadata machine (avoid stranding RAM or CPU).
-- Small objects combine their data in common streams and extents.
+- Automatic monitoring and rebalancing of Raft ring memberships
+- Virtual directories (arbitrary prefix) allows bounded-fanout representation of user directory tree.
+- Small objects have DN combine their data in common streams and extents.
 - Big objects have dedicated streams.
-- Small objects may have their metadata and directories on disk rather than RAM.
-- Big objects guarantee their metadata (and binary search trees) stay in RAM.
+- Small objects may have their DN metadata and directories on disk rather than RAM.
+- Big objects guarantee their metadata (and B-Trees) stay in RAM.
 - 4 replicas of data (or cheaper but greater strength erasure coding).
 - Big clusters, up to 2^64 machines. Bounded fanout between layers, with each SN (metadata)
   talking to only some ENs (data), random sets except spread uniformly across failure domains.
+- Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
+  key, any client can send it the unlock key and it can recognize it is correct from the auth code.
+- Raft modified to accept data loss if majority of members know they have lost data.
+
+### Infrastructure
 - Metadata in big growable arrays: block pool of 64KB chunks mapped to reserved virtual array memory.
 - Linear hashing to index into those arrays without needing long locks to rewrite table (hash table also
   in such growable virtual arrays).
 - Virtual array indexes can serve as public IDs for extents and streams and objects, but to allow shrinking,
   keep IDs above some point in a hash table and really map them to lower holes. IDs below the threshold map
   to actual virtual array slots.
-- Key store in Raft ring, needs unlock key, can come up without unlock key and read auth code for unlock
-  key, any client can send it the unlock key and it can recognize it is correct from the auth code.
-- Raft modified to accept data loss if majority of members know they have lost data.
 - Logs are compressed and can be read by a tool remotely.
 - Logs automatically produce histograms, which can be rolled up. Histograms are useful for finding both rare
   events and for finding which events are most common.
-- SCNs (system change numbers) for all changes (maybe consistent reads or transactions in the future).
-- Appends routed client->FE->DN->SN->EN, then EN reaches back to FE to get the payload, EN completes append, and the
-  return trip EN->SN->DN->FE->client handles creating/sealing extents/streams/objects.
-- FE caches object/stream/extent/primary metadata so future appends can go straight to EN, or can tell DN/SN that
-  previous stream/extent is already sealed.
+- SCNs (system change numbers) for all changes (maybe consistent reads and transactions in the future).
 - Backwards compatibility by serialized representations having a leading OP enum, a new OP allows a new parser.
 - Compressing message batches usually improves network enough to pay for the compression.
 - Soft-deleted on all layers followed by hard delete. Each layer preserves soft delete for n days independently,
   but having them all start their timers at once allows the eventual hard delete to clean up everything immediately.
 - Different typed integers for compressed, logical etc to catch callers passing in wrong arguments
-- Multiple record formats: null-terminated, length-prefixed, newline-terminated
+- Multiple record formats: null-terminated, length-prefixed, newline-terminated, no-marker
 - Binary uploads use no-marker record format, which is internally length-prefixed but invisible to upload/download
+- Fixed-offset appends allow no duplicates, floating-offset appends can be very parallel but allow duplicates
 - Do not move data: EN, SN have data age out rather than rebalancing, instead new data is sent elsewhere. DN metadata
   does get rebalanced.
 - One path to every object is official, but shared directories are allowed (mapping to official paths).
-- Nullius in verba: take nobody's word for it, test and derive everything
   
-## Details
+## Progress
 
 Implementation in progress. See [DESIGN.md](DESIGN.md) for the architecture. Github issues are
 being used to track bugs I didn't want to address quite yet. For the standard 
