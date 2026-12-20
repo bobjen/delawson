@@ -1881,16 +1881,18 @@ impl AppendBlock {
         payload.eloff(self.logical_offset.unwrap_or(ELoff::ZERO));
         payload.flag(self.record_offset.is_some());
         payload.eroff(self.record_offset.unwrap_or(ERoff::ZERO));
-        let pieces = if self.pieces.is_empty() {
-            vec![AppendPiece { holds: self.holds, crc: self.crc, bytes: self.bytes.clone() }]
+        if self.pieces.is_empty() {
+            payload.number_u32(1);
+            self.holds.write(&mut payload);
+            payload.number_u64(self.crc);
+            payload.bytes(&self.bytes);
         } else {
-            self.pieces.clone()
-        };
-        payload.number_u32(pieces.len() as u32);
-        for piece in pieces {
-            piece.holds.write(&mut payload);
-            payload.number_u64(piece.crc);
-            payload.bytes(&piece.bytes);
+            payload.number_u32(self.pieces.len() as u32);
+            for piece in &self.pieces {
+                piece.holds.write(&mut payload);
+                payload.number_u64(piece.crc);
+                payload.bytes(&piece.bytes);
+            }
         }
         payload.flag(seal_after);
         payload.flag(scn.is_some());

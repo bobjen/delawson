@@ -31,7 +31,6 @@ use common::{
     StructReader, StructWriter, structure,
 };
 use common::{Error, Result};
-use pool::Pool;
 use raft::runtime::{Host, Settings as RaftSettings};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::align_of;
@@ -379,6 +378,10 @@ struct Stage {
     /// When its last extent reference was removed. Unreferenced stages remain reusable
     /// until StageDeletionDelay expires.
     empty_since: AtomicU64,
+    /// Guard against retiring this persistent ID more than once.
+    retired: AtomicBool,
+    /// Intrusive link while this slot waits in DelayedPool's retirement lists.
+    retired_next: AtomicU32,
 }
 
 impl Stage {
@@ -389,6 +392,8 @@ impl Stage {
             ready: AtomicBool::new(false),
             extent_refs: AtomicU32::new(0),
             empty_since: AtomicU64::new(u64::MAX),
+            retired: AtomicBool::new(false),
+            retired_next: AtomicU32::new(u32::MAX),
         }
     }
 
@@ -415,6 +420,8 @@ impl Stage {
             ready: AtomicBool::new(false),
             extent_refs: AtomicU32::new(extent_refs),
             empty_since: AtomicU64::new(empty_since.map_or(u64::MAX, TimeSec::number)),
+            retired: AtomicBool::new(false),
+            retired_next: AtomicU32::new(u32::MAX),
         })
     }
 
@@ -428,8 +435,11 @@ impl Stage {
     fn init(&mut self) {
         self.id = StageId::NONE;
         self.disks = [SnDiskId::NONE; STAGE_INSTANCES];
+        self.ready.store(false, Ordering::Relaxed);
         self.extent_refs.store(0, Ordering::Relaxed);
         self.empty_since.store(u64::MAX, Ordering::Relaxed);
+        self.retired.store(false, Ordering::Relaxed);
+        self.retired_next.store(u32::MAX, Ordering::Relaxed);
     }
 }
 
@@ -443,7 +453,13 @@ unsafe impl pool::PoolItem for Stage {
     }
 }
 
-type StagePool = Pool<Stage, { align_of::<Stage>() }>;
+impl pool::DelayedItem for Stage {
+    fn retired_next(&self) -> &AtomicU32 {
+        &self.retired_next
+    }
+}
+
+type StagePool = pool::DelayedPool<Stage, { align_of::<Stage>() }>;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -828,6 +844,9 @@ struct DiskExtentIndexes {
 struct EnSyncState {
     last_disk_sync: Option<Instant>,
     sync_in_flight: bool,
+    /// Set only after this process has successfully applied a disk inventory
+    /// response since startup; checkpointed timestamps do not satisfy this.
+    initial_disk_sync_complete: bool,
 }
 
 /// EN-reported availability, with deletion tracked by the SN when a full disk
@@ -1715,6 +1734,8 @@ struct StageTable {
     len: AtomicUsize,
     live: AtomicUsize,
     max: u32,
+    /// After restart, skip free IDs for one second because retire queues are volatile.
+    reuse_after_second: AtomicU64,
 }
 
 // SAFETY: base points into the owned pool's stable mapping; SN accesses the
@@ -1733,13 +1754,28 @@ impl StageTable {
             len: AtomicUsize::new(len),
             live: AtomicUsize::new(0),
             max: max_stages,
+            reuse_after_second: AtomicU64::new(0),
         })
     }
 
     fn alloc_id(&self) -> pool::Result<StageId> {
-        let block = self.pool.alloc_with_len(&self.len)?;
-        let id = StageId::new(block.index());
-        std::mem::forget(block);
+        let reuse_after = self.reuse_after_second.load(Ordering::SeqCst);
+        let fresh_only = reuse_after != 0 && TimeSec::now().number() <= reuse_after;
+        if reuse_after != 0 && !fresh_only {
+            let _ = self.reuse_after_second.compare_exchange(
+                reuse_after,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        let raw = if fresh_only {
+            self.pool.allocate_fresh_with_len(&self.len)?
+        } else {
+            self.pool.allocate_with_len(&self.len)?
+        };
+        let id = StageId::new(raw);
+        unsafe { (*self.base.as_ptr().add(raw as usize)).retired.store(false, Ordering::Release) };
         Ok(id)
     }
 
@@ -1747,9 +1783,13 @@ impl StageTable {
         self.pool.is_free(id.get())
     }
 
-    fn reserve_id(&mut self, id: StageId) -> pool::Result<()> {
-        let block = self.pool.reserve_with_len(id.get(), &self.len)?;
-        std::mem::forget(block);
+    fn reserve_id(&self, id: StageId) -> pool::Result<()> {
+        if !self.pool.claim_index_with_len(id.get(), &self.len)? {
+            return Err(pool::Error::new("block pool index is already allocated"));
+        }
+        unsafe {
+            (*self.base.as_ptr().add(id.get() as usize)).retired.store(false, Ordering::Release)
+        };
         Ok(())
     }
 
@@ -1789,22 +1829,25 @@ impl StageTable {
 
     fn restore(&self, wanted: StageId, stage: Stage) -> Result<()> {
         let index = wanted.get() as usize;
-        if wanted.is_none() || index >= self.len() || stage.id != wanted {
-            return Err(Error::new(
-                "checkpoint staging area slot is outside the initialized prefix",
-            ));
+        if wanted.is_none() || index >= self.max as usize || stage.id != wanted {
+            return Err(Error::new("checkpoint staging area slot is outside the table"));
         }
-        let block = self.pool.reserve_issued(wanted.get()).map_err(|error| {
+        if !self.pool.claim_index_with_len(wanted.get(), &self.len).map_err(|error| {
             Error::new(format!("reserve checkpoint staging area {}: {error}", wanted.get()))
-        })?;
+        })? {
+            return Err(Error::new(format!(
+                "checkpoint staging area slot {} is already allocated",
+                wanted.get()
+            )));
+        }
         let slot = unsafe { self.base.as_ptr().add(index) };
         unsafe {
             if !(*slot).id.is_none() {
                 return Err(Error::new("checkpoint staging area slot was not vacant"));
             }
+            (*slot).retired.store(false, Ordering::Release);
             *slot = stage;
         }
-        std::mem::forget(block);
         self.live.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1870,15 +1913,41 @@ impl StageTable {
         {
             return Ok(());
         }
-        self[index] = Stage::blank();
+        let stage = &mut self[index];
+        stage.id = StageId::NONE;
+        stage.disks = [SnDiskId::NONE; STAGE_INSTANCES];
+        stage.ready.store(false, Ordering::Release);
+        stage.extent_refs.store(0, Ordering::Release);
+        stage.empty_since.store(u64::MAX, Ordering::Release);
         self.live.fetch_sub(1, Ordering::Release);
-        self.pool
-            .release(id.get())
-            .map_err(|error| Error::new(format!("release expired staging area {id}: {error}")))
+        self.release_id(id)
+            .map_err(|error| Error::new(format!("retire expired staging area {id}: {error}")))
     }
 
     fn release_id(&mut self, id: StageId) -> pool::Result<()> {
-        self.pool.release(id.get())
+        if self.pool.is_free(id.get())? {
+            return Err(pool::Error::new("block pool index is already free"));
+        }
+        let slot = unsafe { &*self.base.as_ptr().add(id.get() as usize) };
+        slot.retired
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| pool::Error::new("block pool index is already retired"))?;
+        // SAFETY: callers have detached this reserved or expired stage from all
+        // live SN state while holding the exclusive state lock.
+        unsafe { self.pool.retire_index(id.get()) };
+        Ok(())
+    }
+
+    fn begin_recovery_window(&self) {
+        self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
+    }
+
+    fn advance(&self, now_second: u64) {
+        self.pool.advance(now_second);
+    }
+
+    fn reclaim_ready(&self) {
+        self.pool.reclaim_ready().expect("reclaiming delayed SN staging-area IDs");
     }
 
     fn finish_restore(&mut self, len: usize) -> Result<()> {
@@ -1886,18 +1955,15 @@ impl StageTable {
         if len < current || len > self.max as usize {
             return Err(Error::new("invalid restored SN staging area table length"));
         }
-        if len > current {
-            let id = StageId::new((len - 1) as u32);
-            self.reserve_id(id).map_err(|error| {
-                Error::new(format!("reserve SN staging area table prefix: {error}"))
-            })?;
-            self.release_id(id).map_err(|error| {
-                Error::new(format!("release SN staging area table tail: {error}"))
-            })?;
-        }
+        let prefix = u32::try_from(len)
+            .map_err(|_| Error::new("restored SN staging area table is too large"))?;
+        self.pool.prepare_restore_with_len(prefix, &self.len).map_err(|error| {
+            Error::new(format!("reserve SN staging area table prefix: {error}"))
+        })?;
         if self.len() != len {
             return Err(Error::new("SN staging area table length was not restored"));
         }
+        self.begin_recovery_window();
         Ok(())
     }
 
@@ -4148,7 +4214,7 @@ fn enqueue_seal_in_ens(
     ens: &mut HashMap<EnId, EnInfo>,
     extent: &Extent,
     overflow: &[u8],
-    source: SnDiskId,
+    source: Option<SnDiskId>,
     disk_roster: &[(EnId, DiskId)],
     now: TimeSec,
     queue_warm_sync_updates: bool,
@@ -4162,7 +4228,7 @@ fn enqueue_seal_in_ens(
         records: extent.records,
     };
     for (target, flags) in extent.instances(overflow)? {
-        if target == source || flags & common::instance::CORRUPT != 0 {
+        if source == Some(target) || flags & common::instance::CORRUPT != 0 {
             continue;
         }
         let (en, disk) = *disk_roster.get(target.get() as usize).ok_or_else(|| {
@@ -5569,16 +5635,11 @@ fn apply_sn_slot_with_changes(
                     *sealed_streams += 1;
                 }
                 let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
-                let source = data
-                    .instances(overflow)?
-                    .next()
-                    .map(|(disk, _)| disk)
-                    .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
                 enqueue_seal_in_ens(
                     ens,
                     data,
                     overflow,
-                    source,
+                    None,
                     disks,
                     now,
                     queue_warm_sync_updates,
@@ -5718,7 +5779,7 @@ fn apply_sn_slot_with_changes(
                 ens,
                 extent,
                 overflow,
-                source,
+                Some(source),
                 disks,
                 now,
                 queue_warm_sync_updates,
@@ -5769,7 +5830,15 @@ fn apply_sn_slot_with_changes(
                 .next()
                 .map(|(disk, _)| disk)
                 .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(ens, data, overflow, source, disks, now, queue_warm_sync_updates)?;
+            enqueue_seal_in_ens(
+                ens,
+                data,
+                overflow,
+                Some(source),
+                disks,
+                now,
+                queue_warm_sync_updates,
+            )?;
             Ok(())
         }
         Op::SnDelete => {
@@ -5909,6 +5978,7 @@ impl raft::execution::Application for SNState {
         self.extent_table.reset();
         self.extent_table.begin_recovery_window();
         self.stage_table.reset();
+        self.stage_table.begin_recovery_window();
         self.ens.clear();
         self.disk_usage.clear();
         self.disk_usage_available_disks = 0;
@@ -5965,6 +6035,7 @@ struct SN {
     /// Per-EN sync timestamps; these are process-local scheduling state, so a
     /// restarted SN immediately asks its ENs to reconcile again.
     en_sync: Mutex<HashMap<EnId, EnSyncState>>,
+    initial_en_disk_sync_logged: AtomicBool,
     disk_usage_build_in_flight: AtomicBool,
     last_stage_cleanup: AtomicU64,
     sync_stop: AtomicBool,
@@ -6453,11 +6524,13 @@ impl SN {
                     {
                         let state = sn.global_lock.read();
                         state.extent_table.reclaim_ready();
+                        state.stage_table.reclaim_ready();
                     }
                     let now_second = TimeSec::now().number();
                     if now_second > checked_second {
                         let state = sn.global_lock.write();
                         state.extent_table.advance(now_second);
+                        state.stage_table.advance(now_second);
                         checked_second = now_second;
                     }
                     thread::sleep(Duration::from_millis(10));
@@ -6605,14 +6678,18 @@ impl SN {
 
         self.drive_stage_creates(process);
 
-        let mut has_assigned_en = false;
-        for identity in process.assigned_of_kind(ServiceKind::En) {
-            let Some(entry) = process.cluster.service(&identity) else { continue };
-            if entry.kind != ServiceKind::En {
-                continue;
-            }
-            has_assigned_en = true;
-            let en = EnId::new(entry.number());
+        let assigned_ens: Vec<_> = process
+            .assigned_of_kind(ServiceKind::En)
+            .into_iter()
+            .filter_map(|identity| {
+                let entry = process.cluster.service(&identity)?;
+                (entry.kind == ServiceKind::En)
+                    .then_some((identity, EnId::new(entry.number())))
+            })
+            .collect();
+        let has_assigned_en = !assigned_ens.is_empty();
+        for (identity, en) in &assigned_ens {
+            let en = *en;
             let plan = {
                 let state = self.global_lock.read();
                 plan_en_instance_sync(
@@ -6645,16 +6722,18 @@ impl SN {
             };
 
             match request_kind {
-                Some(EnSyncKind::Disks) => self.send_en_sync(process, &identity, en),
+                Some(EnSyncKind::Disks) => self.send_en_sync(process, identity, en),
                 Some(_) => match plan {
                     EnInstanceSyncPlan::Sync(kind, disks) => {
-                        self.send_instance_sync(process, &identity, en, kind, disks);
+                        self.send_instance_sync(process, identity, en, kind, disks);
                     }
                     EnInstanceSyncPlan::None => self.finish_en_sync(en),
                 },
                 None => {}
             }
         }
+
+        self.maybe_log_initial_en_disk_sync(&assigned_ens);
 
         let build_interval = u64::from(self.config.en_disk_sync_interval_sec);
         let due = {
@@ -6810,10 +6889,15 @@ impl SN {
         };
         let sn = Arc::downgrade(self);
         self.submit_action(workers, action, move |result| {
+            let succeeded = result.is_ok();
             if let Err(error) = result {
                 common::logn!("SN EN disk sync Raft update failed", "EN {}, error {}", en, error);
             }
             if let Some(sn) = sn.upgrade() {
+                if succeeded {
+                    let mut states = sn.en_sync.lock().expect("SN EN sync state");
+                    states.entry(en).or_default().initial_disk_sync_complete = true;
+                }
                 sn.finish_en_sync(en);
             }
         });
@@ -6906,6 +6990,30 @@ impl SN {
         let mut states = self.en_sync.lock().expect("SN EN sync state");
         let state = states.entry(en).or_default();
         state.sync_in_flight = false;
+    }
+
+    fn maybe_log_initial_en_disk_sync(&self, assigned_ens: &[(String, EnId)]) {
+        if assigned_ens.is_empty() || self.initial_en_disk_sync_logged.load(Ordering::Acquire) {
+            return;
+        }
+        let complete = {
+            let states = self.en_sync.lock().expect("SN EN sync state");
+            assigned_ens.iter().all(|(_, en)| {
+                states.get(en).is_some_and(|state| state.initial_disk_sync_complete)
+            })
+        };
+        if complete
+            && self
+                .initial_en_disk_sync_logged
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            common::logi!(
+                "SN initial EN disk sync complete",
+                "ENs {}",
+                assigned_ens.len()
+            );
+        }
     }
 
     fn pick_available_disks(&self, want: usize) -> Result<Vec<SnDiskId>> {
@@ -7367,6 +7475,7 @@ impl SN {
             disks: Mutex::new(disk_roster),
             disk_ids: Mutex::new(disk_ids),
             en_sync: Mutex::new(HashMap::new()),
+            initial_en_disk_sync_logged: AtomicBool::new(false),
             disk_usage_build_in_flight: AtomicBool::new(false),
             last_stage_cleanup: AtomicU64::new(0),
             sync_stop: AtomicBool::new(true),
@@ -8120,8 +8229,8 @@ impl SN {
     }
 
     /// Temporary diagnostic path for the one-append, self-sealing benchmark.
-    /// SN normally creates the new stream and first extent in one SnOpen action;
-    /// this returns a synthetic placement and sealed totals without committing it.
+    /// This skips extent-ID reservation, stage selection, placement, and the
+    /// SnOpen action, returning synthetic routing metadata and sealed totals.
     fn append_intent_bypass_extent(&self, intent: AppendIntent, first: SRoff, reply: Respond) {
         let name = intent.stream;
         if !intent.new_stream || !intent.seal_after {
@@ -8132,35 +8241,6 @@ impl SN {
             self.fail_open(name, answer.clone());
             return reply.send(answer);
         }
-        // Diagnostic benchmark mode: measure the real ID and stage reservation,
-        // but deliberately discard it instead of recording it in Raft or using
-        // its placement in the synthetic response.
-        let (reserved, pending) = match self.reserve_new_staged_extent() {
-            Ok(reserved) => reserved,
-            Err(error) => {
-                let answer = Resp::error(Status::Internal, error.to_string());
-                self.fail_open(name, answer.clone());
-                return reply.send(answer);
-            }
-        };
-        std::hint::black_box((reserved.id, pending.extent, reserved.stage));
-        let placement = match self.dummy_extent_placement(first) {
-            Ok(placement) => placement,
-            Err(error) => {
-                let answer = Resp::error(Status::Internal, error.to_string());
-                self.fail_open(name, answer.clone());
-                return reply.send(answer);
-            }
-        };
-        let (extent, _stage, created, first_record, records, members) =
-            match append_placement(&placement) {
-                Ok(placement) => placement,
-                Err(error) => {
-                    let answer = Resp::error(Status::Internal, error.to_string());
-                    self.fail_open(name, answer.clone());
-                    return reply.send(answer);
-                }
-            };
         let Some(piece) = intent.pieces.first() else {
             let answer = Resp::error(Status::BadRequest, "append intent has no payload pieces");
             self.fail_open(name, answer.clone());
@@ -8183,14 +8263,15 @@ impl SN {
                 }
             };
         }
-        let (primary_en, primary_disk) = members[0];
+        let extent = ExtentId::FIRST;
+        let created = TimeSec::now();
         let mut route = StructWriter::new();
         route.extent_id(extent);
         route.time_sec(created);
-        route.sroff(first_record);
-        route.eroff(records);
-        route.en_id(primary_en);
-        route.disk_id(primary_disk);
+        route.sroff(first);
+        route.eroff(ERoff::ZERO);
+        route.en_id(EnId::FIRST);
+        route.disk_id(DiskId::FIRST);
         let route = route.finish(Op::AppendRouteResp);
         let filled =
             Filled { records: total.records, logical: total.logical, compressed: total.compressed };
@@ -8220,37 +8301,6 @@ impl SN {
         let answer = Resp::from_args(Status::Ok, args).id(0);
         self.finish_open(name, answer.clone());
         reply.send(answer);
-    }
-
-    fn dummy_extent_placement(&self, first: SRoff) -> Result<Arg> {
-        let members = {
-            let disks = self.disks.lock().expect("disks");
-            let mut members = Vec::with_capacity(4);
-            for &member in disks.iter() {
-                if !members.contains(&member) {
-                    members.push(member);
-                    if members.len() == 4 {
-                        break;
-                    }
-                }
-            }
-            if members.len() != 4 {
-                return Err(Error::new("SN extent bypass needs four disk placements"));
-            }
-            members
-        };
-        let mut placement = StructWriter::new();
-        placement.extent_id(ExtentId::FIRST);
-        placement.stage_id(StageId::FIRST);
-        placement.time_sec(TimeSec::now());
-        placement.sroff(first);
-        placement.eroff(ERoff::ZERO);
-        placement.number_u32(members.len() as u32);
-        for (en, disk) in members {
-            placement.en_id(en);
-            placement.disk_id(disk);
-        }
-        Ok(placement.finish(Op::ExtentResp))
     }
 
     fn append_intent_opened(

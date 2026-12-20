@@ -730,7 +730,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn new_test(out: Arc<Out>) -> Reply {
         Reply { out, id: 0, op: Op::Ping, settled: true, started: None, about: String::new() }
     }
