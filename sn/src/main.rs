@@ -912,6 +912,7 @@ impl EnDiskInfo {
 
 #[derive(Clone, Copy)]
 enum EnInstanceUpdateKind {
+    CheckExists,
     Seal { logical: ELoff, compressed: ECoff, records: ERoff },
     Corrupt,
     Delete { interval: TimeIntSec64, hard: bool, at: TimeSec },
@@ -1244,6 +1245,7 @@ struct EnInstanceSyncCmd {
     statuses: Vec<EnSyncDiskStatus>,
     partial: Option<(DiskId, u64, u64, ExtentId)>,
     extents: Vec<EnSyncExtent>,
+    mismatches: Vec<EnInstanceSyncMismatch>,
 }
 
 #[derive(Clone, Copy)]
@@ -1269,6 +1271,16 @@ struct EnSyncExtent {
     instance_flags: u8,
 }
 
+type EnSyncInstanceState = common::instance_sync::InstanceState;
+
+#[derive(Clone, Copy)]
+struct EnInstanceSyncMismatch {
+    disk: DiskId,
+    id: ExtentId,
+    created: TimeSec,
+    actual: Option<EnSyncInstanceState>,
+}
+
 struct EnInstanceSyncResult {
     completed: Vec<DiskId>,
     cold_sync_required: Vec<DiskId>,
@@ -1277,6 +1289,7 @@ struct EnInstanceSyncResult {
     requested: Vec<EnInstanceSyncDisk>,
     statuses: Vec<EnSyncDiskStatus>,
     extents: Vec<EnSyncExtent>,
+    mismatches: Vec<EnInstanceSyncMismatch>,
 }
 
 enum EnInstanceSyncPlan {
@@ -1642,6 +1655,20 @@ impl ExtentTable {
     fn is_live(&self, id: ExtentId) -> bool {
         let index = id.get() as usize;
         index < self.len() && self[index].deletion.is_valid()
+    }
+
+    /// True while an ID is reserved for an operation that has not applied its
+    /// extent-create Raft action yet. EN sync can observe the corresponding
+    /// append before that action makes the extent live in SN.
+    fn is_reserved(&self, id: ExtentId) -> bool {
+        let index = id.get() as usize;
+        if id.is_none() || index >= self.len() {
+            return false;
+        }
+        let extent = &self[index];
+        !extent.deletion.is_valid()
+            && !extent.retired.load(Ordering::Acquire)
+            && self.pool.is_free(id.get()).is_ok_and(|free| !free)
     }
 
     fn check_vacant(&self, id: ExtentId) -> Result<()> {
@@ -2509,6 +2536,7 @@ fn write_en_instance_update(writer: &mut StructWriter, update: EnInstanceUpdate)
         writer.extent_id(update.id);
         writer.time_sec(update.created);
         match update.kind {
+            EnInstanceUpdateKind::CheckExists => writer.number_u8(4),
             EnInstanceUpdateKind::Seal { logical, compressed, records } => {
                 writer.number_u8(1);
                 writer.eloff(logical);
@@ -2532,6 +2560,7 @@ fn read_en_instance_update(reader: &mut StructReader<'_>) -> Result<EnInstanceUp
         let id = reader.extent_id()?;
         let created = reader.time_sec()?;
         let kind = match reader.number_u8()? {
+            4 => EnInstanceUpdateKind::CheckExists,
             1 => EnInstanceUpdateKind::Seal {
                 logical: reader.eloff()?,
                 compressed: reader.ecoff()?,
@@ -2550,6 +2579,34 @@ fn read_en_instance_update(reader: &mut StructReader<'_>) -> Result<EnInstanceUp
         }
         Ok(EnInstanceUpdate { sequence, id, created, kind })
     })
+}
+
+fn write_en_sync_instance_state(writer: &mut StructWriter, state: EnSyncInstanceState) {
+    writer.time_sec(state.created);
+    writer.number_u8(state.deletion.bits());
+    writer.flag(state.sealed);
+    writer.eloff(state.logical);
+    writer.ecoff(state.compressed);
+    writer.eroff(state.records);
+    writer.number_u8(state.flags);
+}
+
+fn read_en_sync_instance_state(reader: &mut StructReader<'_>) -> Result<EnSyncInstanceState> {
+    let state = EnSyncInstanceState {
+        created: reader.time_sec()?,
+        deletion: Flags::from_bits(reader.number_u8()?)?,
+        sealed: reader.flag()?,
+        logical: reader.eloff()?,
+        compressed: reader.ecoff()?,
+        records: reader.eroff()?,
+        flags: reader.number_u8()?,
+    };
+    if state.flags & !common::instance::ALL != 0
+        || state.sealed != (state.flags & common::instance::SEALED != 0)
+    {
+        return Err(Error::new("EN sync mismatch has invalid instance state"));
+    }
+    Ok(state)
 }
 
 fn write_nonce(writer: &mut StructWriter, nonce: [u8; 16]) {
@@ -2587,12 +2644,55 @@ fn read_en_instance_sync_response(
         requested: requested.to_vec(),
         statuses: Vec::new(),
         extents: Vec::new(),
+        mismatches: Vec::new(),
     };
     let args = response.args();
     let mut done = Vec::new();
     let mut terminal = false;
+    let mut mismatch_ids = HashSet::new();
     for arg in args {
         match arg.op {
+            Op::EnInstanceSyncMismatch => {
+                if terminal || kind != EnSyncKind::Warm {
+                    return Err(Error::new("EN returned an unexpected instance-sync mismatch"));
+                }
+                let (mut row, rest) = structure(
+                    std::slice::from_ref(arg),
+                    Op::EnInstanceSyncMismatch,
+                    "an EN instance-sync mismatch",
+                )?;
+                if !rest.is_empty() {
+                    return Err(Error::new("EN instance-sync mismatch has trailing arguments"));
+                }
+                let disk = row.disk_id()?;
+                let id = row.extent_id()?;
+                let created = row.time_sec()?;
+                let actual =
+                    if row.flag()? { Some(read_en_sync_instance_state(&mut row)?) } else { None };
+                row.done()?;
+                if disk.is_none() || id.is_none() || !mismatch_ids.insert((disk, id)) {
+                    return Err(Error::new(
+                        "EN instance-sync mismatch has invalid or repeated identity",
+                    ));
+                }
+                let request =
+                    requested.iter().find(|request| request.disk == disk).ok_or_else(|| {
+                        Error::new("EN instance-sync mismatch names an unrequested disk")
+                    })?;
+                if !request.updates.iter().any(|update| {
+                    update.id == id
+                        && update.created == created
+                        && matches!(
+                            update.kind,
+                            EnInstanceUpdateKind::CheckExists
+                                | EnInstanceUpdateKind::Seal { .. }
+                                | EnInstanceUpdateKind::Corrupt
+                        )
+                }) {
+                    return Err(Error::new("EN instance-sync mismatch has no matching SN update"));
+                }
+                result.mismatches.push(EnInstanceSyncMismatch { disk, id, created, actual });
+            }
             Op::EnInstanceSyncExtent => {
                 if terminal {
                     return Err(Error::new("EN returned extents after stopping its sync"));
@@ -2766,6 +2866,9 @@ fn read_en_instance_sync_response(
     if result.extents.iter().any(|extent| result.cold_sync_required.contains(&extent.disk)) {
         return Err(Error::new("EN returned extents for a disk requiring cold sync"));
     }
+    if result.mismatches.iter().any(|mismatch| !served.contains(&mismatch.disk)) {
+        return Err(Error::new("EN instance-sync mismatch has no disk result"));
+    }
     Ok(result)
 }
 
@@ -2870,6 +2973,18 @@ sn_wire!(
                 w.ecoff(extent.compressed);
                 w.eroff(extent.records);
                 w.number_u8(extent.instance_flags);
+            });
+        }
+        w.number_u64(v.mismatches.len() as u64);
+        for mismatch in &v.mismatches {
+            w.nested(Op::EnInstanceSyncMismatch, |w| {
+                w.disk_id(mismatch.disk);
+                w.extent_id(mismatch.id);
+                w.time_sec(mismatch.created);
+                w.flag(mismatch.actual.is_some());
+                if let Some(actual) = mismatch.actual {
+                    write_en_sync_instance_state(w, actual);
+                }
             });
         }
     },
@@ -3021,6 +3136,29 @@ sn_wire!(
                 })
             })?);
         }
+        let mismatch_count = usize::try_from(r.number_u64()?)
+            .map_err(|_| Error::new("instance sync mismatch count overflow"))?;
+        if mismatch_count > r.remaining() / 2 {
+            return Err(Error::new("instance sync mismatch count exceeds action"));
+        }
+        let mut mismatches = Vec::with_capacity(mismatch_count);
+        for _ in 0..mismatch_count {
+            mismatches.push(r.nested(
+                Op::EnInstanceSyncMismatch,
+                "an instance-sync mismatch",
+                |r| {
+                    let disk = r.disk_id()?;
+                    let id = r.extent_id()?;
+                    let created = r.time_sec()?;
+                    let actual =
+                        if r.flag()? { Some(read_en_sync_instance_state(r)?) } else { None };
+                    if disk.is_none() || id.is_none() {
+                        return Err(Error::new("instance-sync mismatch has invalid identity"));
+                    }
+                    Ok(EnInstanceSyncMismatch { disk, id, created, actual })
+                },
+            )?);
+        }
         Ok(EnInstanceSyncCmd {
             en,
             kind,
@@ -3034,6 +3172,7 @@ sn_wire!(
             statuses,
             partial,
             extents,
+            mismatches,
         })
     }
 );
@@ -4244,6 +4383,40 @@ fn enqueue_seal_in_ens(
     Ok(())
 }
 
+fn enqueue_presence_in_ens(
+    ens: &mut HashMap<EnId, EnInfo>,
+    extent: &Extent,
+    overflow: &[u8],
+    disk_roster: &[(EnId, DiskId)],
+    now: TimeSec,
+    queue_warm_sync_updates: bool,
+) -> Result<()> {
+    if !queue_warm_sync_updates {
+        return Ok(());
+    }
+    for (target, _) in extent.instances(overflow)? {
+        let (en, disk) = *disk_roster.get(target.get() as usize).ok_or_else(|| {
+            Error::new(format!(
+                "SN extent {} references disk index {} outside roster length {}",
+                extent.id.get(),
+                target.get(),
+                disk_roster.len()
+            ))
+        })?;
+        queue_en_instance_update_in_ens(
+            ens,
+            en,
+            disk,
+            extent.id,
+            extent.created,
+            EnInstanceUpdateKind::CheckExists,
+            now,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 fn reconcile_reported_instance(
     state: &mut SNState,
     command: &EnInstanceSyncCmd,
@@ -4315,6 +4488,35 @@ fn reconcile_reported_instance(
         return Ok(());
     }
 
+    // An incomplete or corrupt instance is not a usable source of length or
+    // seal information. Preserve the EN-owned flags and wait for repair rather
+    // than repeatedly asking this copy to match SN's seal state.
+    if row.instance_flags & (common::instance::INCOMPLETE | common::instance::CORRUPT) != 0 {
+        let mut local_flags = row.instance_flags;
+        if flags & common::instance::CORRUPT != 0 {
+            local_flags |= common::instance::CORRUPT;
+        }
+        state.set_extent_instance(row.id, sn_disk, local_flags)?;
+        if local_flags & common::instance::CORRUPT != 0
+            && row.instance_flags & common::instance::CORRUPT == 0
+        {
+            let (en, disk) = *disk_roster
+                .get(sn_disk.get() as usize)
+                .ok_or_else(|| Error::new("SN extent references an unknown disk"))?;
+            queue_en_instance_update(
+                state,
+                en,
+                disk,
+                row.id,
+                row.created,
+                EnInstanceUpdateKind::Corrupt,
+                command.sync_time,
+                queue_warm_sync_updates,
+            )?;
+        }
+        return Ok(());
+    }
+
     let lengths_match =
         row.logical == logical && row.compressed == compressed && row.records == records;
     let mut should_mark_corrupt = row.instance_flags & common::instance::CORRUPT != 0
@@ -4368,6 +4570,199 @@ fn reconcile_reported_instance(
             command.sync_time,
             queue_warm_sync_updates,
         )?;
+    }
+    Ok(())
+}
+
+fn validate_instance_sync_mismatches(
+    state: &SNState,
+    command: &EnInstanceSyncCmd,
+    disk_roster: &[(EnId, DiskId)],
+) -> Result<()> {
+    if command.kind != EnSyncKind::Warm && !command.mismatches.is_empty() {
+        return Err(Error::new("cold sync returned warm-sync mismatches"));
+    }
+    let mut seen = HashSet::new();
+    for mismatch in &command.mismatches {
+        if mismatch.disk.is_none()
+            || mismatch.id.is_none()
+            || !seen.insert((mismatch.disk, mismatch.id))
+        {
+            return Err(Error::new("instance-sync mismatch has invalid or repeated identity"));
+        }
+        if !command.statuses.iter().any(|status| status.disk == mismatch.disk) {
+            return Err(Error::new("instance-sync mismatch has no disk status"));
+        }
+        let sn_disk = sn_disk_index(disk_roster, command.en, mismatch.disk)?;
+        let current_created = state
+            .extent_table
+            .is_live(mismatch.id)
+            .then(|| state.extent_table[mismatch.id.get() as usize].created);
+        let current_instance = if current_created.is_some() {
+            state
+                .extent_instances(&state.extent_table[mismatch.id.get() as usize])?
+                .any(|(disk, _)| disk == sn_disk)
+        } else {
+            false
+        };
+        let indexed = state.disk_extent_indexes.contains((command.en, mismatch.disk), mismatch.id);
+        if current_created.is_some() && current_instance != indexed {
+            return Err(Error::new(
+                "SN disk index disagrees with extent during mismatch validation",
+            ));
+        }
+        let requested = command
+            .requested
+            .iter()
+            .find(|request| request.disk == mismatch.disk)
+            .ok_or_else(|| Error::new("instance-sync mismatch names an unrequested disk"))?;
+        if !requested.updates.iter().any(|update| {
+            update.id == mismatch.id
+                && update.created == mismatch.created
+                && matches!(
+                    update.kind,
+                    EnInstanceUpdateKind::CheckExists
+                        | EnInstanceUpdateKind::Seal { .. }
+                        | EnInstanceUpdateKind::Corrupt
+                )
+        }) {
+            return Err(Error::new("instance-sync mismatch has no matching SN update"));
+        }
+        if mismatch.actual.is_some_and(|actual| {
+            actual.flags & !common::instance::ALL != 0
+                || actual.sealed != (actual.flags & common::instance::SEALED != 0)
+        }) {
+            return Err(Error::new("instance-sync mismatch reports an invalid actual state"));
+        }
+    }
+    Ok(())
+}
+
+fn is_reported_mismatch_row(
+    state: &SNState,
+    command: &EnInstanceSyncCmd,
+    row: &EnSyncExtent,
+) -> bool {
+    command.mismatches.iter().any(|mismatch| {
+        mismatch.disk == row.disk
+            && mismatch.id == row.id
+            && mismatch.actual.is_some_and(|actual| actual.created == row.created)
+            && (!state.extent_table.is_live(row.id)
+                || state.extent_table[row.id.get() as usize].created != row.created)
+    })
+}
+
+fn reconcile_instance_sync_mismatches(
+    state: &mut SNState,
+    command: &EnInstanceSyncCmd,
+    disk_roster: &[(EnId, DiskId)],
+    queue_warm_sync_updates: bool,
+) -> Result<()> {
+    for mismatch in &command.mismatches {
+        let sn_disk = sn_disk_index(disk_roster, command.en, mismatch.disk)?;
+        let current_created = state
+            .extent_table
+            .is_live(mismatch.id)
+            .then(|| state.extent_table[mismatch.id.get() as usize].created);
+        let current_instance = if current_created.is_some() {
+            state
+                .extent_instances(&state.extent_table[mismatch.id.get() as usize])?
+                .any(|(disk, _)| disk == sn_disk)
+        } else {
+            false
+        };
+        if current_created.is_some_and(|created| {
+            command.extents.iter().any(|row| {
+                row.disk == mismatch.disk && row.id == mismatch.id && row.created == created
+            })
+        }) {
+            // The regular warm-sync row is the fresher authoritative report if
+            // this generation was also in the journal scan.
+            continue;
+        }
+        let indexed = state.disk_extent_indexes.contains((command.en, mismatch.disk), mismatch.id);
+        if current_created.is_some() && current_instance != indexed {
+            return Err(Error::new(
+                "SN disk index disagrees with extent during mismatch reconciliation",
+            ));
+        }
+        if let Some(actual) = mismatch.actual {
+            if current_instance && current_created == Some(actual.created) {
+                if actual.sealed
+                    && actual.flags & common::instance::INCOMPLETE == 0
+                    && !actual.deletion.retired()
+                    && !state.extent_table[mismatch.id.get() as usize].sealed
+                {
+                    {
+                        let extent = &mut state.extent_table[mismatch.id.get() as usize];
+                        extent.sealed = true;
+                        extent.logical = actual.logical;
+                        extent.compressed = actual.compressed;
+                        extent.records = actual.records;
+                    }
+                    state.sealed += 1;
+                    enqueue_extent_seal_for_other_instances(
+                        state,
+                        mismatch.id,
+                        disk_roster,
+                        sn_disk,
+                        command.sync_time,
+                        queue_warm_sync_updates,
+                    )?;
+                }
+                reconcile_reported_instance(
+                    state,
+                    command,
+                    &EnSyncExtent {
+                        disk: mismatch.disk,
+                        frame: 0,
+                        updated: command.sync_time,
+                        id: mismatch.id,
+                        created: actual.created,
+                        deletion: actual.deletion,
+                        sealed: actual.sealed,
+                        logical: actual.logical,
+                        compressed: actual.compressed,
+                        records: actual.records,
+                        instance_flags: actual.flags,
+                    },
+                    sn_disk,
+                    disk_roster,
+                    queue_warm_sync_updates,
+                )?;
+            } else {
+                queue_en_instance_update(
+                    state,
+                    command.en,
+                    mismatch.disk,
+                    mismatch.id,
+                    actual.created,
+                    EnInstanceUpdateKind::Delete {
+                        interval: TimeIntSec64::MIN,
+                        hard: true,
+                        at: command.sync_time,
+                    },
+                    command.sync_time,
+                    queue_warm_sync_updates,
+                )?;
+                if current_created.is_none() && indexed {
+                    remove_extent_instance(state, command.en, mismatch.disk, sn_disk, mismatch.id)?;
+                }
+                if current_instance {
+                    remove_extent_instance(state, command.en, mismatch.disk, sn_disk, mismatch.id)?;
+                    finalize_hard_deleted_extent_if_empty(state, mismatch.id, command.sync_time)?;
+                }
+                continue;
+            }
+        } else {
+            if current_created.is_none() && indexed {
+                remove_extent_instance(state, command.en, mismatch.disk, sn_disk, mismatch.id)?;
+            }
+            if current_instance {
+                remove_extent_instance(state, command.en, mismatch.disk, sn_disk, mismatch.id)?;
+                finalize_hard_deleted_extent_if_empty(state, mismatch.id, command.sync_time)?;
+            }
+        }
     }
     Ok(())
 }
@@ -4842,6 +5237,9 @@ fn reconcile_warm_instance_sync(
             return Err(Error::new("EN warm sync repeats an extent instance"));
         }
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)?;
+        if is_reported_mismatch_row(state, command, row) {
+            continue;
+        }
         let indexed = state.disk_extent_indexes.contains((command.en, row.disk), row.id);
         if !state.extent_table.is_live(row.id) {
             if row.deletion.retired() && indexed {
@@ -4855,7 +5253,13 @@ fn reconcile_warm_instance_sync(
         }
         let extent = &state.extent_table[row.id.get() as usize];
         if extent.created != row.created {
+            if is_reported_mismatch_row(state, command, row) {
+                continue;
+            }
             return Err(Error::new("EN warm sync reports a different extent identity"));
+        }
+        if is_reported_mismatch_row(state, command, row) {
+            continue;
         }
         let has_instance = state.extent_instances(extent)?.any(|(disk, _)| disk == sn_disk);
         if has_instance != indexed {
@@ -4924,6 +5328,9 @@ fn reconcile_warm_instance_sync(
         finalize_hard_deleted_extent_if_empty(state, id, command.sync_time)?;
     }
     for row in &command.extents {
+        if is_reported_mismatch_row(state, command, row) {
+            continue;
+        }
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)
             .expect("warm-sync disk was validated before mutation");
         if !state.extent_table.is_live(row.id)
@@ -4936,6 +5343,9 @@ fn reconcile_warm_instance_sync(
         state.set_extent_instance(row.id, sn_disk, row.instance_flags)?;
     }
     for row in &command.extents {
+        if is_reported_mismatch_row(state, command, row) {
+            continue;
+        }
         let sn_disk = sn_disk_index(disk_roster, command.en, row.disk)
             .expect("warm-sync disk was validated before mutation");
         if !state.extent_table.is_live(row.id)
@@ -4954,10 +5364,16 @@ fn reconcile_warm_instance_sync(
             queue_warm_sync_updates,
         )?;
     }
+    reconcile_instance_sync_mismatches(state, command, disk_roster, queue_warm_sync_updates)?;
     Ok(())
 }
 
-fn validate_instance_sync_schedule(state: &SNState, command: &EnInstanceSyncCmd) -> Result<()> {
+fn validate_instance_sync_schedule(
+    state: &SNState,
+    command: &EnInstanceSyncCmd,
+    disk_roster: &[(EnId, DiskId)],
+) -> Result<()> {
+    validate_instance_sync_mismatches(state, command, disk_roster)?;
     let en = state
         .ens
         .get(&command.en)
@@ -5068,7 +5484,7 @@ fn apply_en_instance_sync(
     };
 
     // Validate every schedule update before reconciliation mutates extent state.
-    validate_instance_sync_schedule(state, &command)?;
+    validate_instance_sync_schedule(state, &command, disk_roster)?;
     if command.kind == EnSyncKind::Cold {
         reconcile_cold_instance_sync(state, &command, disk_roster, queue_warm_sync_updates)?;
     } else {
@@ -5291,6 +5707,7 @@ fn apply_sn_slot(
         local_stage_id,
         local_used,
         true,
+        true,
         &mut StageChanges::default(),
     )
 }
@@ -5305,6 +5722,7 @@ fn apply_sn_slot_with_changes(
     local_stage_id: Option<StageId>,
     local_used: &mut bool,
     queue_warm_sync_updates: bool,
+    queue_new_extent_instance_updates: bool,
     stage_changes: &mut StageChanges,
 ) -> Result<()> {
     match action.op {
@@ -5634,16 +6052,31 @@ fn apply_sn_slot_with_changes(
                     held.sealed_stream = true;
                     *sealed_streams += 1;
                 }
-                let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
-                enqueue_seal_in_ens(
-                    ens,
-                    data,
-                    overflow,
-                    None,
-                    disks,
-                    now,
-                    queue_warm_sync_updates,
-                )?;
+                if queue_new_extent_instance_updates {
+                    let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
+                    enqueue_seal_in_ens(
+                        ens,
+                        data,
+                        overflow,
+                        None,
+                        disks,
+                        now,
+                        queue_warm_sync_updates,
+                    )?;
+                }
+            } else {
+                if queue_new_extent_instance_updates {
+                    let data = &extent_table[id.get() as usize];
+                    let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
+                    enqueue_presence_in_ens(
+                        ens,
+                        data,
+                        overflow,
+                        disks,
+                        now,
+                        queue_warm_sync_updates,
+                    )?;
+                }
             }
             Ok(())
         }
@@ -6683,8 +7116,7 @@ impl SN {
             .into_iter()
             .filter_map(|identity| {
                 let entry = process.cluster.service(&identity)?;
-                (entry.kind == ServiceKind::En)
-                    .then_some((identity, EnId::new(entry.number())))
+                (entry.kind == ServiceKind::En).then_some((identity, EnId::new(entry.number())))
             })
             .collect();
         let has_assigned_en = !assigned_ens.is_empty();
@@ -6692,11 +7124,15 @@ impl SN {
             let en = *en;
             let plan = {
                 let state = self.global_lock.read();
-                plan_en_instance_sync(
-                    state.ens.get(&en),
-                    now_sec,
-                    self.config.en_extent_sync_max_instances as usize,
-                )
+                if self.config.send_en_instance_sync {
+                    plan_en_instance_sync(
+                        state.ens.get(&en),
+                        now_sec,
+                        self.config.en_extent_sync_max_instances as usize,
+                    )
+                } else {
+                    EnInstanceSyncPlan::None
+                }
             };
             let request_kind = {
                 let mut states = self.en_sync.lock().expect("SN EN sync state");
@@ -6927,10 +7363,29 @@ impl SN {
                     return;
                 }
             };
+        let has_reserved_extent = {
+            let state = self.global_lock.read();
+            result.extents.iter().any(|row| {
+                !state.extent_table.is_live(row.id)
+                    && state.extent_table.is_reserved(row.id)
+                    && !result
+                        .mismatches
+                        .iter()
+                        .any(|mismatch| mismatch.disk == row.disk && mismatch.id == row.id)
+            })
+        };
+        if has_reserved_extent {
+            // Leave the sync cursor untouched. The EN may have journaled the
+            // append while the corresponding SnOpen action is still in flight;
+            // retry after that action either publishes or releases the ID.
+            self.finish_en_sync(en);
+            return;
+        }
         if result.completed.is_empty()
             && result.cold_sync_required.is_empty()
             && result.partial.is_none()
             && result.extents.is_empty()
+            && result.mismatches.is_empty()
         {
             self.finish_en_sync(en);
             return;
@@ -6956,6 +7411,7 @@ impl SN {
                 statuses: result.statuses,
                 partial: result.partial,
                 extents: result.extents,
+                mismatches: result.mismatches,
             },
         ) {
             Ok(action) => action,
@@ -6998,9 +7454,9 @@ impl SN {
         }
         let complete = {
             let states = self.en_sync.lock().expect("SN EN sync state");
-            assigned_ens.iter().all(|(_, en)| {
-                states.get(en).is_some_and(|state| state.initial_disk_sync_complete)
-            })
+            assigned_ens
+                .iter()
+                .all(|(_, en)| states.get(en).is_some_and(|state| state.initial_disk_sync_complete))
         };
         if complete
             && self
@@ -7008,11 +7464,7 @@ impl SN {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            common::logi!(
-                "SN initial EN disk sync complete",
-                "ENs {}",
-                assigned_ens.len()
-            );
+            common::logi!("SN initial EN disk sync complete", "ENs {}", assigned_ens.len());
         }
     }
 
@@ -8369,22 +8821,6 @@ impl SN {
                 }
             };
         }
-        let fake_filled =
-            Filled { records: total.records, logical: total.logical, compressed: total.compressed };
-        let fake_receipt = EnReceipt {
-            sn: self.mine,
-            logical: ELoff::ZERO,
-            first_record: ERoff::ZERO,
-            records: total.records,
-            extent,
-            created,
-            length: total.logical,
-        };
-        let fake_answer = Resp::from_args(
-            Status::Ok,
-            fake_receipt.write_with_seal(intent.seal_after.then_some(fake_filled)),
-        )
-        .id(0);
         let append = AppendBlock {
             sn: self.mine,
             extent,
@@ -8403,9 +8839,6 @@ impl SN {
         let source = AppendPayloadSource { fe: intent.fe.clone(), ticket: intent.ticket };
         let (en, disk) = members[0];
         let request = append.request_from_fe(en, disk, &source);
-        // Temporary benchmark shim: build the EN request, then feed SN the
-        // successful receipt it would have received without sending the RPC.
-        std::hint::black_box(request);
         let sn = Arc::clone(self);
         let onward = Arc::clone(&process);
         let on_answer = move |answer: Resp| {
@@ -8616,7 +9049,13 @@ impl SN {
                 }),
             );
         };
-        on_answer(fake_answer);
+        let answer = Respond::new(on_answer);
+        let answer_on_error = answer.clone();
+        let identity = format!("EN{en}");
+        if let Err(error) = process.ask(&identity, &request, move |response| answer.send(response))
+        {
+            answer_on_error.send(Resp::error(Status::Internal, error.to_string()));
+        }
     }
 
     fn extent_reply(&self, extent: ExtentData, first: SRoff) -> Resp {
@@ -9753,6 +10192,7 @@ impl Host for SN {
             local_stage_id,
             &mut local_used,
             self.config.queue_warm_sync_updates,
+            self.config.queue_new_extent_instance_updates,
             &mut stage_changes,
         );
         if let Some(ids) = local_ids {
@@ -10169,7 +10609,7 @@ mod tests {
         assert!(!unsafe { (*pointer).deletion.is_valid() });
         drop(state);
         {
-            let mut state = sn.global_lock.write();
+            let state = sn.global_lock.write();
             state.extent_table.release_id(spare).unwrap();
             assert!(!state.extent_table.is_free(spare).unwrap());
             state.extent_table.advance(1);
@@ -10414,6 +10854,10 @@ mod tests {
         let warm_response =
             modeled_en.receive_sync(warm_kind, seal_at, &warm_requests, 100).unwrap();
         assert!(warm_response.cold_sync_required.is_empty());
+        assert!(
+            warm_response.mismatches.is_empty(),
+            "EN-applied seal corrections need no mismatch row"
+        );
         assert_eq!(warm_response.statuses[1].update_ack, warm_requests[1].updates[0].sequence);
         apply_modeled_sync(&mut state, &roster, en, warm_kind, seal_at, scn, warm_response)
             .unwrap();
@@ -10467,12 +10911,78 @@ mod tests {
         }
         let response = modeled_en.receive_sync(kind, warm_at, &requests, 100).unwrap();
         assert!(response.cold_sync_required.is_empty());
+        assert!(response.mismatches.is_empty(), "healthy instance checks should be silent");
         assert_eq!(response.completed, vec![DiskId::FIRST, DiskId::new(1)]);
         apply_modeled_sync(&mut state, &roster, en, kind, warm_at, scn, response).unwrap();
         assert!(matches!(
             plan_en_instance_sync(state.ens.get(&en), warm_at, 100),
             EnInstanceSyncPlan::None
         ));
+    }
+
+    #[test]
+    fn warm_sync_reports_missing_and_incomplete_instances_only() {
+        let (mut state, roster, id, mut modeled_en, cold_at, scn, name) = sync_test_fixture(2);
+        let en = EnId::FIRST;
+        complete_modeled_cold_sync(&mut state, &roster, en, &mut modeled_en, cold_at, scn);
+
+        let warm_at = after_seconds(
+            cold_at,
+            testing::sn_config().en_warm_sync_interval_sec.saturating_add(1),
+        );
+        for disk in [DiskId::FIRST, DiskId::new(1)] {
+            queue_en_instance_update(
+                &mut state,
+                en,
+                disk,
+                id,
+                name.created,
+                EnInstanceUpdateKind::CheckExists,
+                warm_at,
+                true,
+            )
+            .unwrap();
+        }
+        modeled_en.disks.get_mut(&DiskId::FIRST).unwrap().extents.clear();
+        modeled_en
+            .set_instance_flags(
+                DiskId::new(1),
+                id,
+                name.created,
+                common::instance::STAGED | common::instance::INCOMPLETE,
+                warm_at,
+            )
+            .unwrap();
+
+        let EnInstanceSyncPlan::Sync(kind, requests) =
+            plan_en_instance_sync(state.ens.get(&en), warm_at, 100)
+        else {
+            panic!("warm sync should be due");
+        };
+        let response = modeled_en.receive_sync(kind, warm_at, &requests, 100).unwrap();
+        assert_eq!(response.mismatches.len(), 2);
+        assert!(
+            response
+                .mismatches
+                .iter()
+                .any(|row| { row.disk == DiskId::FIRST && row.id == id && row.actual.is_none() })
+        );
+        assert!(response.mismatches.iter().any(|row| {
+            row.disk == DiskId::new(1)
+                && row.id == id
+                && row.actual.is_some_and(|actual| actual.flags & common::instance::INCOMPLETE != 0)
+        }));
+        apply_modeled_sync(&mut state, &roster, en, kind, warm_at, scn, response).unwrap();
+
+        let sn_disk_0 = SnDiskId::new(0);
+        let sn_disk_1 = SnDiskId::new(1);
+        let extent = &state.extent_table[id.get() as usize];
+        assert!(!state.extent_instances(extent).unwrap().any(|(disk, _)| disk == sn_disk_0));
+        assert!(state.extent_instances(extent).unwrap().any(|(disk, flags)| {
+            disk == sn_disk_1 && flags & common::instance::INCOMPLETE != 0
+        }));
+        assert!(!state.disk_extent_indexes.contains((en, DiskId::FIRST), id));
+        assert!(state.disk_extent_indexes.contains((en, DiskId::new(1)), id));
     }
 
     #[test]
@@ -10998,6 +11508,7 @@ mod tests {
                 requested: requests.to_vec(),
                 statuses: Vec::new(),
                 extents: Vec::new(),
+                mismatches: Vec::new(),
             };
             let maximum = maximum.clamp(1, 10_000);
             let mut emitted = 0;
@@ -11027,58 +11538,91 @@ mod tests {
                             update_ack = update.sequence;
                             continue;
                         }
-                        let at = held.extents.iter().position(|row| {
-                            row.sync.id == update.id && row.sync.created == update.created
-                        });
-                        let Some(at) = at else {
-                            held.last_update = update.sequence;
-                            update_ack = update.sequence;
-                            continue;
-                        };
-                        let changed = {
-                            let extent = &mut held.extents[at].sync;
-                            match update.kind {
-                                EnInstanceUpdateKind::Seal { logical, compressed, records } => {
-                                    if extent.instance_flags & common::instance::CORRUPT != 0 {
-                                        false
-                                    } else if extent.logical != logical
-                                        || extent.compressed != compressed
-                                        || extent.records != records
+                        let at = held.extents.iter().position(|row| row.sync.id == update.id);
+                        let (changed, updated_state) = match update.kind {
+                            EnInstanceUpdateKind::Delete { hard, .. } => {
+                                let changed = at.is_some_and(|at| {
+                                    let extent = &mut held.extents[at].sync;
+                                    if extent.created != update.created || extent.deletion.retired()
                                     {
-                                        extent.instance_flags |= common::instance::CORRUPT;
-                                        true
-                                    } else if extent.sealed {
-                                        false
-                                    } else {
-                                        extent.sealed = true;
-                                        extent.instance_flags |= common::instance::SEALED;
-                                        true
+                                        return false;
                                     }
-                                }
-                                EnInstanceUpdateKind::Corrupt => {
-                                    if extent.instance_flags & common::instance::CORRUPT != 0 {
-                                        false
-                                    } else {
-                                        extent.instance_flags |= common::instance::CORRUPT;
-                                        true
-                                    }
-                                }
-                                EnInstanceUpdateKind::Delete { hard, .. } => {
                                     let bits = if hard { 0x0c } else { 0x0b };
-                                    let deletion = Flags::from_bits(bits)?;
+                                    let deletion =
+                                        Flags::from_bits(bits).expect("valid delete flags");
                                     if extent.deletion == deletion {
                                         false
                                     } else {
                                         extent.deletion = deletion;
                                         true
                                     }
+                                });
+                                (changed, None)
+                            }
+                            kind => {
+                                let actual = at.map(|at| {
+                                    let extent = held.extents[at].sync;
+                                    EnSyncInstanceState {
+                                        created: extent.created,
+                                        deletion: extent.deletion,
+                                        sealed: extent.sealed,
+                                        logical: extent.logical,
+                                        compressed: extent.compressed,
+                                        records: extent.records,
+                                        flags: extent.instance_flags,
+                                    }
+                                });
+                                let correction = match kind {
+                                    EnInstanceUpdateKind::CheckExists => {
+                                        common::instance_sync::Correction::CheckExists
+                                    }
+                                    EnInstanceUpdateKind::Seal { logical, compressed, records } => {
+                                        common::instance_sync::Correction::Seal {
+                                            logical,
+                                            compressed,
+                                            records,
+                                        }
+                                    }
+                                    EnInstanceUpdateKind::Corrupt => {
+                                        common::instance_sync::Correction::Corrupt
+                                    }
+                                    EnInstanceUpdateKind::Delete { .. } => unreachable!(),
+                                };
+                                match common::instance_sync::apply(
+                                    update.created,
+                                    actual,
+                                    correction,
+                                ) {
+                                    common::instance_sync::Outcome::Applied { state, changed } => {
+                                        (changed, Some(state))
+                                    }
+                                    common::instance_sync::Outcome::Mismatch { actual } => {
+                                        result.mismatches.push(EnInstanceSyncMismatch {
+                                            disk: request.disk,
+                                            id: update.id,
+                                            created: update.created,
+                                            actual,
+                                        });
+                                        (false, None)
+                                    }
                                 }
                             }
                         };
+                        if changed && let (Some(at), Some(state)) = (at, updated_state) {
+                            let extent = &mut held.extents[at].sync;
+                            extent.deletion = state.deletion;
+                            extent.sealed = state.sealed;
+                            extent.logical = state.logical;
+                            extent.compressed = state.compressed;
+                            extent.records = state.records;
+                            extent.instance_flags = state.flags;
+                        }
                         if changed {
                             held.highwater += 1;
                             let frame = held.highwater;
-                            let extent = &mut held.extents[at].sync;
+                            let extent = &mut held.extents
+                                [at.expect("changed correction has instance")]
+                            .sync;
                             extent.frame = frame;
                             extent.updated = sync_time;
                         }
@@ -11143,6 +11687,10 @@ mod tests {
                     break;
                 }
             }
+            let mut seen_mismatches = HashSet::new();
+            result
+                .mismatches
+                .retain(|mismatch| seen_mismatches.insert((mismatch.disk, mismatch.id)));
             Ok(result)
         }
     }
@@ -11268,6 +11816,7 @@ mod tests {
             statuses: result.statuses,
             partial: result.partial,
             extents: result.extents,
+            mismatches: result.mismatches,
         };
         let action = sn_action(Op::SnEnInstanceSync, &command)?;
         apply_sn_action_with_disks(state, 2, &action, roster)
@@ -11851,6 +12400,128 @@ mod tests {
             elapsed.as_nanos() as f64 / operations as f64,
             operations as f64 / seconds,
         );
+    }
+
+    #[test]
+    #[ignore = "manual release-mode profile; run with --ignored --nocapture"]
+    fn profile_warm_sync_queue_four_instances() {
+        const EXTENTS: usize = 250_000;
+        const DISKS: usize = 4;
+        let en = EnId::FIRST;
+        let now = TimeSec::new(1_000_000);
+        let created = TimeSec::new(999_999);
+        let scn = Scn::new(1_000_000_000_000_000);
+        let kind = EnInstanceUpdateKind::Seal {
+            logical: ELoff::ZERO,
+            compressed: ECoff::ZERO,
+            records: ERoff::ZERO,
+        };
+
+        let make_queues = |reserve: bool| {
+            let mut info = EnInfo::default();
+            for disk in 0..DISKS {
+                let id = DiskId::new(disk as u16);
+                let mut disk_info =
+                    EnDiskInfo::new(1_000_000_000.0, 0.0, EnDiskStatus::Ready, now, scn);
+                if reserve {
+                    disk_info.pending_updates.reserve(EXTENTS);
+                }
+                info.disks.insert(id, disk_info);
+            }
+            HashMap::from([(en, info)])
+        };
+
+        let mut grown = make_queues(false);
+        let started = std::time::Instant::now();
+        for extent in 0..EXTENTS {
+            let id = ExtentId::new(extent as u32);
+            for disk in 0..DISKS {
+                queue_en_instance_update_in_ens(
+                    &mut grown,
+                    en,
+                    DiskId::new(disk as u16),
+                    id,
+                    created,
+                    kind,
+                    now,
+                    true,
+                )
+                .unwrap();
+            }
+        }
+        let grown_elapsed = started.elapsed();
+        let grown_bytes = grown[&en]
+            .disks
+            .values()
+            .map(|disk| disk.pending_updates.capacity() * std::mem::size_of::<EnInstanceUpdate>())
+            .sum::<usize>();
+        std::hint::black_box(grown_bytes);
+        report_extent_reservation_phase(
+            "warm_sync_enqueue_vecdeque_growth",
+            EXTENTS * DISKS,
+            grown_elapsed,
+        );
+        println!(
+            "sn_warm_sync_queue_profile extents={EXTENTS} disks={DISKS} update_size={}B queue_capacity_bytes={grown_bytes}",
+            std::mem::size_of::<EnInstanceUpdate>()
+        );
+
+        let mut reserved = make_queues(true);
+        let started = std::time::Instant::now();
+        for extent in 0..EXTENTS {
+            let id = ExtentId::new(extent as u32);
+            for disk in 0..DISKS {
+                queue_en_instance_update_in_ens(
+                    &mut reserved,
+                    en,
+                    DiskId::new(disk as u16),
+                    id,
+                    created,
+                    kind,
+                    now,
+                    true,
+                )
+                .unwrap();
+            }
+        }
+        report_extent_reservation_phase(
+            "warm_sync_enqueue_preallocated",
+            EXTENTS * DISKS,
+            started.elapsed(),
+        );
+        let lengths =
+            reserved[&en].disks.values().map(|disk| disk.pending_updates.len()).sum::<usize>();
+        std::hint::black_box(lengths);
+
+        let mut push_only = make_queues(true);
+        let started = std::time::Instant::now();
+        for extent in 0..EXTENTS {
+            let id = ExtentId::new(extent as u32);
+            for disk in 0..DISKS {
+                let disk_info = push_only
+                    .get_mut(&en)
+                    .unwrap()
+                    .disks
+                    .get_mut(DiskId::new(disk as u16))
+                    .unwrap();
+                let sequence = disk_info.next_update;
+                disk_info.next_update += 1;
+                disk_info.pending_updates.push_back(EnInstanceUpdate {
+                    sequence,
+                    id,
+                    created,
+                    kind,
+                });
+            }
+        }
+        report_extent_reservation_phase(
+            "warm_sync_vecdeque_push_only",
+            EXTENTS * DISKS,
+            started.elapsed(),
+        );
+        let lengths =
+            push_only[&en].disks.values().map(|disk| disk.pending_updates.len()).sum::<usize>();
+        std::hint::black_box(lengths);
     }
 
     #[test]

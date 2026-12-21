@@ -224,6 +224,8 @@ impl codec::Wire for EnUpdateRow {
                 (reader.number_u32()?, reader.number_u32()?, reader.number_u32()?, 0, false, 0)
             } else if kind == 2 {
                 (0, 0, 0, 0, false, 0)
+            } else if kind == 4 {
+                (0, 0, 0, 0, false, 0)
             } else if kind == 3 {
                 (0, 0, 0, reader.number_u64()?, reader.flag()?, reader.number_u64()?)
             } else {
@@ -810,6 +812,7 @@ fn write_en_states(file: &mut (impl Write + Seek), state: &SNState) -> Result<Ra
                         let (kind, logical, compressed, records, interval, hard, at) = match update
                             .kind
                         {
+                            super::EnInstanceUpdateKind::CheckExists => (4, 0, 0, 0, 0, false, 0),
                             super::EnInstanceUpdateKind::Seal { logical, compressed, records } => {
                                 (1, logical.get(), compressed.get(), records.get(), 0, false, 0)
                             }
@@ -1578,6 +1581,7 @@ fn read_en_states(
                         id: ExtentId::new(update.id),
                         created: TimeSec::new(update.created),
                         kind: match update.kind {
+                            4 => super::EnInstanceUpdateKind::CheckExists,
                             1 => super::EnInstanceUpdateKind::Seal {
                                 logical: ELoff::new(update.logical),
                                 compressed: ECoff::new(update.compressed),

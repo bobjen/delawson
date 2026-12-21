@@ -16,6 +16,11 @@ repair_checkpoint_indexes = false
 # Queue SN-owned state corrections for EN warm sync. Disable only for diagnostics,
 # and use the same value on every member of an SN Raft ring.
 queue_warm_sync_updates = true
+# Diagnostic benchmark switch: disable only the initial per-instance sync rows
+# for newly created extents; other warm-sync corrections remain queued.
+queue_new_extent_instance_updates = true
+# Diagnostic switch: keep queued changes but pause their EN instance-sync dispatch.
+send_en_instance_sync = true
 # Diagnostic benchmark path: bypass extent-ID reservation, stage selection,
 # placement, and SN stream/extent state for self-sealing new-stream appends.
 bypass_extent_creation = false

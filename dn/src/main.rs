@@ -628,6 +628,10 @@ impl StreamTable {
                     unsafe {
                         *self.ids.base_ptr().as_ptr().add(index as usize) = Stream::reserved(id);
                     }
+                    // `Pool` starts with one issued slot. Reusing that initial
+                    // free slot does not grow the pool, so allocate_with_len
+                    // does not publish it into this table's live prefix.
+                    self.len.fetch_max(index as usize + 1, Ordering::Release);
                     ids.push(id);
                 }
                 Err(error) => {

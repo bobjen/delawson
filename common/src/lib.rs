@@ -16,6 +16,7 @@ pub mod framing;
 pub mod ids;
 pub mod info;
 pub mod instance;
+pub mod instance_sync;
 pub mod log;
 pub mod logread;
 pub mod offset;

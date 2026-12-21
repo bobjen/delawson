@@ -418,6 +418,7 @@ ops! {
     SnDeleteStages = 245, "sn-delete-stages-action";
     EnCkStage = 246, "en-checkpoint-stage";
     EnJStage = 247, "en-journal-stage";
+    EnInstanceSyncMismatch = 255, "en-instance-sync-mismatch";
     EnCreateStage = 248, "en-create-stage";
     SnCreateStage = 249, "sn-create-stage-action";
     // A nonempty append can be routed through SN using metadata, while the EN

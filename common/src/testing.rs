@@ -186,6 +186,8 @@ pub fn sn_config() -> SNConfig {
         stream_share: 0.333,
         repair_checkpoint_indexes: false,
         queue_warm_sync_updates: true,
+        queue_new_extent_instance_updates: true,
+        send_en_instance_sync: true,
         bypass_extent_creation: false,
         sync_loop_interval_sec: 1,
         extent_rate_decay_interval_sec: 60,

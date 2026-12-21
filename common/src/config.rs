@@ -900,6 +900,14 @@ pub struct SNConfig {
     /// every member of an SN Raft ring must use the same value.
     #[serde(default = "default_queue_warm_sync_updates")]
     pub queue_warm_sync_updates: bool,
+    /// Diagnostic switch for the initial per-instance warm-sync updates added
+    /// when SN creates an extent. Other warm-sync corrections remain queued.
+    #[serde(default = "default_queue_new_extent_instance_updates")]
+    pub queue_new_extent_instance_updates: bool,
+    /// Diagnostic switch: leave queued instance updates in SN, but do not dispatch
+    /// warm or cold instance-sync requests to ENs.
+    #[serde(default = "default_send_en_instance_sync")]
+    pub send_en_instance_sync: bool,
     /// Diagnostic benchmark path: skip extent-ID reservation, stage selection,
     /// placement, and SN's new-stream/first-extent action, returning synthetic
     /// placement and totals for self-sealing appends.
@@ -956,6 +964,14 @@ fn default_sync_loop_interval_sec() -> u64 {
 }
 
 fn default_queue_warm_sync_updates() -> bool {
+    true
+}
+
+fn default_queue_new_extent_instance_updates() -> bool {
+    true
+}
+
+fn default_send_en_instance_sync() -> bool {
     true
 }
 
