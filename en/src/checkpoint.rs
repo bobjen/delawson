@@ -17,7 +17,6 @@ pub(super) fn decode(
     let extent_count = input.count("EN checkpoint extents")?;
     let mut extents = Extents::with_tree_pools(tree_pool, journal_tree_pool);
     extents.stage = stage;
-    let mut marks = Vec::with_capacity(extent_count);
     for _ in 0..extent_count {
         input.op(Op::EnCkExtent)?;
         let state = input.extent_state()?;
@@ -27,10 +26,7 @@ pub(super) fn decode(
         if place + 1 != extents.extents.len() {
             return Err(Error::new("duplicate extent in EN checkpoint"));
         }
-        marks.push(((state.sn, state.id, state.created), Marks { written, durable }));
-    }
-    for (key, value) in marks {
-        extents.marks.insert(key, value);
+        extents.extents[place].lock().expect("extent").marks = Marks { written, durable };
     }
 
     let stage_count = input.count("EN checkpoint stages")?;
@@ -117,11 +113,10 @@ pub(super) fn decode(
             blocks,
         };
         if let Some(stage_ref) = append.stage {
-            let extent_name = (
-                extents.extents[place].sn_id,
-                extents.extents[place].id,
-                extents.extents[place].created,
-            );
+            let extent_name = {
+                let extent = extents.extents[place].lock().expect("extent");
+                (extent.sn_id, extent.id, extent.created)
+            };
             if !extents.stage_append_matches(stage_ref, extent_name, logical, first_record) {
                 return Err(Error::new(
                     "EN checkpoint append is missing from its stage-file metadata",
@@ -135,9 +130,8 @@ pub(super) fn decode(
     }
     input.done()?;
 
-    for extent in &extents.extents {
-        let key = (extent.sn_id, extent.id, extent.created);
-        extents.marks.entry(key).or_default();
+    for cell in &extents.extents {
+        let extent = cell.lock().expect("extent");
         extents.batch_index.lock().expect("EN warm-sync index").set(extent.sn_id, extent.id, frame);
     }
     extents.batch_index.lock().expect("EN warm-sync index").set_checkpoint_frame(frame);
@@ -148,7 +142,8 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&VERSION.to_le_bytes());
     put_count(&mut bytes, extents.extents.len(), "EN checkpoint extents")?;
-    for extent in &extents.extents {
+    for cell in &extents.extents {
+        let extent = cell.lock().expect("extent");
         bytes.extend_from_slice(&Op::EnCkExtent.code().to_le_bytes());
         let key = (extent.sn_id, extent.id, extent.created);
         put_extent_state(
@@ -168,16 +163,18 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
                 records: extent.records,
                 retain_until: extents
                     .extras
+                    .lock()
+                    .expect("extent extras")
                     .get(&key)
                     .map_or(TimeSec::EPOCH, |extra| extra.retain_until),
             },
         );
-        let marks = extents.marks.get(&key);
-        put_mark(&mut bytes, marks.map_or(Mark::default(), |marks| marks.written));
-        put_mark(&mut bytes, marks.map_or(Mark::default(), |marks| marks.durable));
+        put_mark(&mut bytes, extent.marks.written);
+        put_mark(&mut bytes, extent.marks.durable);
     }
 
-    let mut stages: Vec<_> = extents.stage_rosters.values().copied().collect();
+    let stage_rosters = extents.stage_rosters.read().expect("stage rosters");
+    let mut stages: Vec<_> = stage_rosters.values().copied().collect();
     stages.sort_unstable_by_key(|stage| (stage.sn, stage.id));
     put_count(&mut bytes, stages.len(), "EN checkpoint stages")?;
     for stage in stages {
@@ -185,9 +182,10 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
         put_stage_membership(&mut bytes, stage);
     }
 
-    let stage_file_count = extents.stage_files.iter().filter(|file| file.is_some()).count();
+    let stage_files = extents.stage_files.lock().expect("stage-file metadata");
+    let stage_file_count = stage_files.iter().filter(|file| file.is_some()).count();
     put_count(&mut bytes, stage_file_count, "EN checkpoint stage files")?;
-    for (index, file) in extents.stage_files.iter().enumerate() {
+    for (index, file) in stage_files.iter().enumerate() {
         let Some(file) = file else { continue };
         bytes.extend_from_slice(&Op::EnCkStageFile.code().to_le_bytes());
         let id = u16::try_from(index).map_err(|_| Error::new("EN stage-file id exceeds u16"))?;
@@ -204,9 +202,11 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
         }
     }
 
-    let append_count: usize = extents.extents.iter().map(|extent| extent.appends.len()).sum();
+    let append_count: usize =
+        extents.extents.iter().map(|cell| cell.lock().expect("extent").appends.len()).sum();
     put_count(&mut bytes, append_count, "EN checkpoint appends")?;
-    for (place, extent) in extents.extents.iter().enumerate() {
+    for (place, cell) in extents.extents.iter().enumerate() {
+        let extent = cell.lock().expect("extent");
         for append in &extent.appends {
             if !append.written || append.stage.is_none() || append.scn.is_none() {
                 return Err(Error::new(
