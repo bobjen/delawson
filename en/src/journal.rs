@@ -155,12 +155,20 @@ impl StageId {
     }
 }
 
+struct PendingStageAppend {
+    offset: u32,
+    bytes: Vec<u8>,
+}
+
 struct StageFile {
     file: Arc<File>,
     created: TimeSec,
+    /// Stage appends are queued per physical file, then combined into one
+    /// contiguous write when the journal writer flushes its batch.
+    pending: Mutex<Vec<PendingStageAppend>>,
 }
 
-type StageTable = Box<[Option<StageFile>; STAGE_SLOTS]>;
+type StageTable = Box<[Option<Arc<StageFile>>; STAGE_SLOTS]>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StageRef {
@@ -338,7 +346,11 @@ impl StageFiles {
             staging_bytes = staging_bytes
                 .checked_add(len)
                 .ok_or_else(|| Error::new("EN stage byte count overflow"))?;
-            files[id.index()?] = Some(StageFile { file: Arc::new(file), created: stage_time });
+            files[id.index()?] = Some(Arc::new(StageFile {
+                file: Arc::new(file),
+                created: stage_time,
+                pending: Mutex::new(Vec::new()),
+            }));
             if current.is_none_or(|old: StageId| id > old) {
                 current = Some(id);
             }
@@ -364,7 +376,11 @@ impl StageFiles {
                 stage_time,
                 [0; 16],
             )?;
-            files[id.index()?] = Some(StageFile { file: Arc::new(file), created: stage_time });
+            files[id.index()?] = Some(Arc::new(StageFile {
+                file: Arc::new(file),
+                created: stage_time,
+                pending: Mutex::new(Vec::new()),
+            }));
             current = Some(id);
             created = new;
         }
@@ -409,7 +425,7 @@ impl StageFiles {
         let offset = u32::try_from(self.current_len)
             .map_err(|_| Error::new("EN stage offset exceeds u32"))?;
         self.current_len += len;
-        Ok((self.current, offset, stage_file.created, stage_file.file))
+        Ok((self.current, offset, stage_file.created, Arc::clone(&stage_file.file)))
     }
 
     fn ensure_current_key(&mut self, key_lookup: &KeyLookup) -> Result<bool> {
@@ -453,21 +469,58 @@ impl StageFiles {
             stage_time,
             [0; 16],
         )?;
-        self.files.write().expect("stage files")[id.index()?] =
-            Some(StageFile { file: Arc::new(file), created: stage_time });
+        self.files.write().expect("stage files")[id.index()?] = Some(Arc::new(StageFile {
+            file: Arc::new(file),
+            created: stage_time,
+            pending: Mutex::new(Vec::new()),
+        }));
         self.current = id;
         self.current_len = HEADER;
         Ok(())
     }
 
-    fn get(&self, id: StageId) -> Result<StageFile> {
+    fn get(&self, id: StageId) -> Result<Arc<StageFile>> {
         self.files
             .read()
             .expect("stage files")
             .get(id.index()?)
             .and_then(Option::as_ref)
-            .map(|file| StageFile { file: Arc::clone(&file.file), created: file.created })
+            .cloned()
             .ok_or_else(|| Error::new(format!("missing EN stage file {id:?}")))
+    }
+
+    fn flush_appends(&self, appends: Vec<(StageId, u32, Vec<u8>)>) -> Result<Vec<WriteAt>> {
+        let mut by_file = BTreeMap::<StageId, Vec<PendingStageAppend>>::new();
+        for (id, offset, bytes) in appends {
+            by_file.entry(id).or_default().push(PendingStageAppend { offset, bytes });
+        }
+        let mut writes = Vec::new();
+        for (id, mut appends) in by_file {
+            let file = self.get(id)?;
+            let mut pending = file.pending.lock().expect("stage file appends");
+            pending.append(&mut appends);
+            if pending.is_empty() {
+                continue;
+            }
+            let offset = pending[0].offset;
+            let size = pending.iter().try_fold(0usize, |size, append| {
+                size.checked_add(append.bytes.len())
+                    .ok_or_else(|| Error::new("EN staged batch size overflow"))
+            })?;
+            let mut bytes = Vec::with_capacity(size);
+            let mut next = u64::from(offset);
+            for append in pending.drain(..) {
+                if u64::from(append.offset) != next {
+                    return Err(Error::new("non-contiguous EN stage file append batch"));
+                }
+                next = next
+                    .checked_add(append.bytes.len() as u64)
+                    .ok_or_else(|| Error::new("EN stage append offset overflow"))?;
+                bytes.extend_from_slice(&append.bytes);
+            }
+            writes.push(WriteAt { file: Arc::clone(&file.file), offset: u64::from(offset), bytes });
+        }
+        Ok(writes)
     }
 
     fn sync(&self, id: StageId) -> Result<()> {
@@ -1471,7 +1524,8 @@ fn write_loop(
                 }
             }
         }
-        let mut stage_writes = BTreeMap::<StageId, WriteAt>::new();
+        let mut stage_appends = Vec::<(StageId, u32, Vec<u8>)>::new();
+        let mut stage_writes = Vec::<WriteAt>::new();
         let mut journal_writes = BTreeMap::<u32, WriteAt>::new();
         let mut stage_files = BTreeMap::new();
         let mut journal_files = BTreeMap::new();
@@ -1539,11 +1593,7 @@ fn write_loop(
                                     break;
                                 }
                             };
-                        if let Err(error) = add_write(&mut stage_writes, id, offset, &file, &frame)
-                        {
-                            build_error = Some(error.to_string());
-                            break;
-                        }
+                        stage_appends.push((id, offset, frame));
                         stage_files.insert(id, file);
                         stage_tag = tag;
                         StageRef { file: id, offset, len }
@@ -1586,6 +1636,13 @@ fn write_loop(
             }
         }
 
+        if build_error.is_none() {
+            match stage.flush_appends(stage_appends) {
+                Ok(writes) => stage_writes = writes,
+                Err(error) => build_error = Some(error.to_string()),
+            }
+        }
+
         if let Some(error) = build_error {
             if let Some(WriterMessage::Checkpoint(reply)) = pending.take() {
                 let _ = reply.send(Err(Error::new(format!("EN journal writer stopped: {error}"))));
@@ -1617,7 +1674,7 @@ fn write_loop(
             break;
         }
         let writes =
-            stage_writes.into_values().chain(journal_writes.into_values()).collect::<Vec<_>>();
+            stage_writes.into_iter().chain(journal_writes.into_values()).collect::<Vec<_>>();
         progress.start_io(batch_seq);
         let batch_done = done.clone();
         std::thread::spawn(move || {

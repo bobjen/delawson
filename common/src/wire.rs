@@ -417,6 +417,7 @@ ops! {
     SnCkStageChunk = 244, "sn-checkpoint-stage-chunk";
     SnDeleteStages = 245, "sn-delete-stages-action";
     EnCkStage = 246, "en-checkpoint-stage";
+    EnCkStageFile = 256, "en-checkpoint-stage-file";
     EnJStage = 247, "en-journal-stage";
     EnInstanceSyncMismatch = 255, "en-instance-sync-mismatch";
     EnCreateStage = 248, "en-create-stage";

@@ -805,8 +805,9 @@ struct Extents {
     /// A stage is shared by four disk instances. This per-disk roster is learned
     /// from the first append request and checkpointed with the local extent state.
     stage_rosters: HashMap<(SnId, StageId), StageMembership>,
-    /// Physical stage location to the logical append identity stored there.
-    stage_index: BTreeMap<(journal::StageId, u32), StageAppend>,
+    /// Append metadata grouped by physical stage-file slot. Entries remain here
+    /// after an append moves or is deleted so recycling can scan a whole file.
+    stage_files: Vec<Option<StageFileMetadata>>,
     stage: Option<Arc<journal::DiskFiles>>,
     marks: HashMap<(SnId, ExtentId, TimeSec), Marks>,
 }
@@ -860,9 +861,16 @@ type ExtentName = (SnId, ExtentId, TimeSec);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StageAppend {
+    offset: u32,
+    len: u32,
     extent: ExtentName,
     logical: ELoff,
     first_record: ERoff,
+}
+
+#[derive(Default)]
+struct StageFileMetadata {
+    appends: Vec<StageAppend>,
 }
 
 /// A per-extent ordered SCN index. The retained staged SCNs span far less than
@@ -1074,7 +1082,7 @@ impl Extents {
             tree_pool,
             pending_journal: Arc::new(PendingJournal::default()),
             stage_rosters: HashMap::new(),
-            stage_index: BTreeMap::new(),
+            stage_files: Vec::new(),
             stage: None,
             marks: HashMap::new(),
         }
@@ -1191,9 +1199,6 @@ impl Extents {
             let mut kept = Vec::with_capacity(appends.len());
             for append in appends {
                 if remove(place, &append) {
-                    if let Some(stage) = append.stage {
-                        self.stage_index.remove(&(stage.file, stage.offset));
-                    }
                     if let Some(scn) = append.scn {
                         extent.scn_first.remove(scn);
                     }
@@ -1222,9 +1227,6 @@ impl Extents {
 
     fn remove_append_at(&mut self, place: usize, index: usize) {
         let removed = self.extents[place].appends.remove(index);
-        if let Some(stage) = removed.stage {
-            self.stage_index.remove(&(stage.file, stage.offset));
-        }
         if let Some(scn) = removed.scn {
             self.extents[place].scn_first.remove(scn);
         }
@@ -1247,36 +1249,109 @@ impl Extents {
             .get(place)
             .ok_or_else(|| Error::new("staged append extent index is out of range"))?;
         let value = StageAppend {
+            offset: stage.offset,
+            len: stage.len,
             extent: (extent.sn_id, extent.id, extent.created),
             logical,
             first_record,
         };
-        let key = (stage.file, stage.offset);
-        if self.stage_index.get(&key).is_some_and(|existing| *existing != value) {
-            return Err(Error::new("stage location is already indexed for a different append"));
-        }
+        self.append_to_stage_file(stage.file, value)?;
         self.extents[place].scn_first.insert(scn, first_record)?;
-        self.stage_index.insert(key, value);
         Ok(())
     }
 
-    fn unindex_staged_append(
-        &mut self,
-        place: usize,
-        stage: Option<journal::StageRef>,
-        scn: Option<Scn>,
-    ) {
-        if let Some(stage) = stage {
-            self.stage_index.remove(&(stage.file, stage.offset));
+    fn append_to_stage_file(&mut self, file: journal::StageId, append: StageAppend) -> Result<()> {
+        let index = usize::from(file.get());
+        if self.stage_files.len() <= index {
+            self.stage_files.resize_with(index + 1, || None);
         }
+        let metadata = self.stage_files[index].get_or_insert_with(StageFileMetadata::default);
+        if let Some(previous) = metadata.appends.last() {
+            if previous.offset == append.offset {
+                if *previous == append {
+                    return Ok(());
+                }
+                return Err(Error::new("stage location has conflicting append metadata"));
+            }
+            let previous_end = previous
+                .offset
+                .checked_add(previous.len)
+                .ok_or_else(|| Error::new("stage metadata offset overflow"))?;
+            if previous.offset > append.offset || previous_end > append.offset {
+                return Err(Error::new("stage append metadata is not in file-offset order"));
+            }
+        }
+        metadata.appends.push(append);
+        Ok(())
+    }
+
+    fn restore_stage_file_metadata(
+        &mut self,
+        file: journal::StageId,
+        appends: Vec<StageAppend>,
+    ) -> Result<()> {
+        let index = usize::from(file.get());
+        if self.stage_files.len() <= index {
+            self.stage_files.resize_with(index + 1, || None);
+        }
+        if self.stage_files[index].is_some() {
+            return Err(Error::new("EN checkpoint repeats a stage-file metadata vector"));
+        }
+        let mut end = None;
+        for append in &appends {
+            if append.len == 0 {
+                return Err(Error::new("EN checkpoint contains an empty stage append range"));
+            }
+            if end.is_some_and(|end| end > append.offset) {
+                return Err(Error::new("EN checkpoint stage appends overlap or are unordered"));
+            }
+            end = Some(
+                append
+                    .offset
+                    .checked_add(append.len)
+                    .ok_or_else(|| Error::new("stage metadata offset overflow"))?,
+            );
+        }
+        self.stage_files[index] = Some(StageFileMetadata { appends });
+        Ok(())
+    }
+
+    fn stage_append_matches(
+        &self,
+        stage: journal::StageRef,
+        extent: ExtentName,
+        logical: ELoff,
+        first_record: ERoff,
+    ) -> bool {
+        self.stage_files
+            .get(usize::from(stage.file.get()))
+            .and_then(Option::as_ref)
+            .and_then(|file| {
+                file.appends
+                    .binary_search_by_key(&stage.offset, |append| append.offset)
+                    .ok()
+                    .and_then(|index| file.appends.get(index))
+            })
+            .is_some_and(|append| {
+                append.len == stage.len
+                    && append.extent == extent
+                    && append.logical == logical
+                    && append.first_record == first_record
+            })
+    }
+
+    fn unindex_staged_append(&mut self, place: usize, scn: Option<Scn>) {
         if let (Some(scn), Some(extent)) = (scn, self.extents.get_mut(place)) {
             extent.scn_first.remove(scn);
         }
     }
 
-    #[allow(dead_code)]
-    fn staged_append_at(&self, file: journal::StageId, offset: u32) -> Option<StageAppend> {
-        self.stage_index.get(&(file, offset)).copied()
+    fn index_append_scn(&mut self, place: usize, scn: Scn, first_record: ERoff) -> Result<()> {
+        let extent = self
+            .extents
+            .get_mut(place)
+            .ok_or_else(|| Error::new("staged append extent index is out of range"))?;
+        extent.scn_first.insert(scn, first_record)
     }
 
     #[allow(dead_code)]
@@ -1616,16 +1691,15 @@ impl Extents {
         if self.extents[place].created != created {
             return Err(Error::new("written append has the wrong creation second"));
         }
-        let (old_stage, scn) = {
+        let scn = {
             let index = Self::append_index(&self.extents[place].appends, logical, first_record)
                 .ok_or_else(|| Error::new("written append metadata disappeared"))?;
             let append = &mut self.extents[place].appends[index];
-            let old_stage = append.stage;
             append.stage = stage;
             append.written = true;
-            (old_stage, append.scn)
+            append.scn
         };
-        self.unindex_staged_append(place, old_stage, scn);
+        self.unindex_staged_append(place, scn);
         if let (Some(scn), Some(stage)) = (scn, stage) {
             self.index_staged_append(place, stage, scn, logical, first_record)?;
         }

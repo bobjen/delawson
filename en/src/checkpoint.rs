@@ -1,7 +1,7 @@
 //! Per-disk EN checkpoint state.
 use super::*;
 
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 
 pub(super) fn decode(
     data: &[u8],
@@ -38,6 +38,28 @@ pub(super) fn decode(
         input.op(Op::EnCkStage)?;
         let stage = input.stage_membership()?;
         extents.restore_stage_membership(stage)?;
+    }
+
+    let stage_file_count = input.count("EN checkpoint stage files")?;
+    for _ in 0..stage_file_count {
+        input.op(Op::EnCkStageFile)?;
+        let file = journal::StageId::from_number(input.u16()?)?;
+        let append_count = input.count("EN checkpoint stage-file appends")?;
+        let mut appends = Vec::with_capacity(append_count);
+        for _ in 0..append_count {
+            appends.push(StageAppend {
+                offset: input.u32()?,
+                len: input.u32()?,
+                extent: (
+                    SnId::new(input.u64()?),
+                    ExtentId::new(input.u32()?),
+                    TimeSec::new(input.u64()?),
+                ),
+                logical: ELoff::new(input.u32()?),
+                first_record: ERoff::new(input.u32()?),
+            });
+        }
+        extents.restore_stage_file_metadata(file, appends)?;
     }
 
     let append_count = input.count("EN checkpoint appends")?;
@@ -94,8 +116,20 @@ pub(super) fn decode(
             quorum,
             blocks,
         };
-        if let (Some(scn), Some(stage_ref)) = (append.scn, append.stage) {
-            extents.index_staged_append(place, stage_ref, scn, logical, first_record)?;
+        if let Some(stage_ref) = append.stage {
+            let extent_name = (
+                extents.extents[place].sn_id,
+                extents.extents[place].id,
+                extents.extents[place].created,
+            );
+            if !extents.stage_append_matches(stage_ref, extent_name, logical, first_record) {
+                return Err(Error::new(
+                    "EN checkpoint append is missing from its stage-file metadata",
+                ));
+            }
+            if let Some(scn) = append.scn {
+                extents.index_append_scn(place, scn, first_record)?;
+            }
         }
         extents.push_append(place, append);
     }
@@ -149,6 +183,25 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
     for stage in stages {
         bytes.extend_from_slice(&Op::EnCkStage.code().to_le_bytes());
         put_stage_membership(&mut bytes, stage);
+    }
+
+    let stage_file_count = extents.stage_files.iter().filter(|file| file.is_some()).count();
+    put_count(&mut bytes, stage_file_count, "EN checkpoint stage files")?;
+    for (index, file) in extents.stage_files.iter().enumerate() {
+        let Some(file) = file else { continue };
+        bytes.extend_from_slice(&Op::EnCkStageFile.code().to_le_bytes());
+        let id = u16::try_from(index).map_err(|_| Error::new("EN stage-file id exceeds u16"))?;
+        bytes.extend_from_slice(&id.to_le_bytes());
+        put_count(&mut bytes, file.appends.len(), "EN checkpoint stage-file appends")?;
+        for append in &file.appends {
+            put_u32(&mut bytes, append.offset);
+            put_u32(&mut bytes, append.len);
+            put_u64(&mut bytes, append.extent.0.get());
+            put_u32(&mut bytes, append.extent.1.get());
+            put_u64(&mut bytes, append.extent.2.number());
+            put_u32(&mut bytes, append.logical.get());
+            put_u32(&mut bytes, append.first_record.get());
+        }
     }
 
     let append_count: usize = extents.extents.iter().map(|extent| extent.appends.len()).sum();
