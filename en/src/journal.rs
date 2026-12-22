@@ -1515,12 +1515,33 @@ fn write_loop(
             }
         };
         let mut jobs = vec![first];
-        while let Ok(message) = rx.try_recv() {
-            match message {
-                WriterMessage::Job(job) => jobs.push(job),
-                message @ WriterMessage::Checkpoint(_) => {
+        // Let this disk's writer collect arrivals for a millisecond before
+        // building both the staging write and its journal frame.
+        let batch_deadline = Instant::now() + Duration::from_millis(1);
+        loop {
+            let remaining = batch_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(WriterMessage::Job(job)) => jobs.push(job),
+                Ok(message @ WriterMessage::Checkpoint(_)) => {
                     pending = Some(message);
                     break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+        if pending.is_none() {
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    WriterMessage::Job(job) => jobs.push(job),
+                    message @ WriterMessage::Checkpoint(_) => {
+                        pending = Some(message);
+                        break;
+                    }
                 }
             }
         }
