@@ -97,10 +97,9 @@ pub(super) fn decode(
         if let (Some(scn), Some(stage_ref)) = (append.scn, append.stage) {
             extents.index_staged_append(place, stage_ref, scn, logical, first_record)?;
         }
-        extents.extents[place].appends.push(append);
+        extents.push_append(place, append);
     }
     input.done()?;
-    extents.rebuild_append_indexes();
 
     for extent in &extents.extents {
         let key = (extent.sn_id, extent.id, extent.created);

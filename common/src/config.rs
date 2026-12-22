@@ -1106,6 +1106,9 @@ pub struct ENConfig {
     /// Number of recent per-disk checkpoints to retain.
     #[serde(default = "default_en_checkpoint_count")]
     pub checkpoint_count: usize,
+    /// Maximum number of fixed-offset appends waiting for one extent.
+    #[serde(default = "default_en_max_pending_fixed_appends_per_extent")]
+    pub max_pending_fixed_appends_per_extent: usize,
 }
 
 fn default_en_journal_file_bytes() -> u64 {
@@ -1114,6 +1117,10 @@ fn default_en_journal_file_bytes() -> u64 {
 
 fn default_en_checkpoint_count() -> usize {
     2
+}
+
+fn default_en_max_pending_fixed_appends_per_extent() -> usize {
+    10
 }
 
 impl ENConfig {
@@ -1125,6 +1132,9 @@ impl ENConfig {
         }
         if self.checkpoint_count == 0 {
             return Err(Error::new("EN checkpoint_count must be positive"));
+        }
+        if self.max_pending_fixed_appends_per_extent == 0 {
+            return Err(Error::new("EN max_pending_fixed_appends_per_extent must be positive"));
         }
         Ok(())
     }

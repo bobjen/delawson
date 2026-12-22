@@ -157,6 +157,7 @@ pub fn en_config() -> ENConfig {
         media_class: "hdd".to_string(),
         journal_file_bytes: 100 * 1024 * 1024,
         checkpoint_count: 2,
+        max_pending_fixed_appends_per_extent: 10,
     }
 }
 

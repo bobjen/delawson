@@ -11,6 +11,9 @@ journal_file_bytes = 104857600
 # Keep this many recent per-disk checkpoints and the journals needed by them.
 checkpoint_count = 2
 
+# Maximum number of fixed-offset appends allowed to wait for one extent.
+max_pending_fixed_appends_per_extent = 10
+
 # Threads answering requests off the read loop. Zero means one per core.
 [knobs]
 workers = 0
