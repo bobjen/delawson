@@ -26,14 +26,12 @@ mod journal;
 mod roster;
 
 use common::block::Holds;
-use common::btree::{
-    DiskExtentTree, ExtentTreePool, JournalExtentKey, JournalExtentTree, JournalExtentTreePool,
-};
+use common::btree::{JournalExtentKey, JournalExtentTree, JournalExtentTreePool};
 use common::config::ENConfig;
 use common::crypto;
 use common::deletion::{Delete, Target, bad, read_soft_deleted};
 use common::framing::Framing;
-use common::ids::{DiskId, EnId, ExtentId, SnId, StageId};
+use common::ids::{DiskId, EnId, ExtentId, InstanceId, SnId, StageId};
 use common::offset::{ECoff, ELoff, ERoff};
 use common::range::{Budget, ExtentCovered, ExtentRange, ExtentStart, Filled, Piece};
 use common::scn::Scn;
@@ -47,7 +45,7 @@ use common::{Error, Result, logw};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -322,6 +320,359 @@ struct Extent {
     /// Append metadata belongs to the extent; each append points into its stage
     /// file for the bytes. Sorted by (logical offset, first record).
     appends: Vec<Append>,
+}
+
+/// Persistent identity is paired with the local disk because a small EN may
+/// temporarily host more than one instance of the same logical extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ExtentKey {
+    disk: DiskId,
+    sn: SnId,
+    extent: ExtentId,
+}
+
+impl ExtentKey {
+    fn new(disk: DiskId, sn: SnId, extent: ExtentId) -> Self {
+        Self { disk, sn, extent }
+    }
+}
+
+/// A stable process-local bitmap-pool slot. The hash owns one reference while
+/// linked; the disk's extent vector and in-flight operations own the others.
+struct ExtentSlot {
+    key: std::cell::UnsafeCell<ExtentKey>,
+    local_place: AtomicU64,
+    references: AtomicU64,
+    link: u32,
+    value: Mutex<Option<Extent>>,
+}
+
+impl ExtentSlot {
+    fn blank() -> Self {
+        Self {
+            key: std::cell::UnsafeCell::new(ExtentKey::new(
+                DiskId::NONE,
+                SnId::NONE,
+                ExtentId::NONE,
+            )),
+            local_place: AtomicU64::new(0),
+            references: AtomicU64::new(0),
+            link: u32::MAX,
+            value: Mutex::new(None),
+        }
+    }
+
+    fn key(&self) -> &ExtentKey {
+        // The key is written before insertion and remains immutable until the
+        // entry is unlinked and all acquired handles have drained.
+        unsafe { &*self.key.get() }
+    }
+
+    fn prepare(&self, key: ExtentKey, place: usize, extent: Extent) -> Result<()> {
+        if self.references.load(Ordering::Acquire) != 0 {
+            return Err(Error::new("EN extent pool returned a referenced slot"));
+        }
+        let mut value = self.value.lock().expect("EN extent slot");
+        if value.is_some() {
+            return Err(Error::new("EN extent pool returned a live slot"));
+        }
+        // SAFETY: this slot is not linked or referenced while it is prepared.
+        unsafe { *self.key.get() = key };
+        self.local_place.store(place as u64, Ordering::Relaxed);
+        *value = Some(extent);
+        self.references.store(1, Ordering::Release); // hash membership
+        Ok(())
+    }
+
+    fn clear(&self) {
+        self.value.lock().expect("EN extent slot").take();
+        // SAFETY: the slot has no hash membership or handle references.
+        unsafe { *self.key.get() = ExtentKey::new(DiskId::NONE, SnId::NONE, ExtentId::NONE) };
+        self.local_place.store(0, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: an inserted key is immutable. The hash's bucket locks serialize link
+// access, and the per-slot mutex protects the extent value.
+unsafe impl Send for ExtentSlot {}
+unsafe impl Sync for ExtentSlot {}
+
+unsafe impl pool::PoolItem for ExtentSlot {
+    unsafe fn init(slot: *mut Self) {
+        // SAFETY: the pool provides aligned, fresh storage for one slot.
+        unsafe { slot.write(Self::blank()) };
+    }
+}
+
+unsafe impl pool::LockedItem for ExtentSlot {
+    const LINK_NONE: u32 = u32::MAX;
+}
+
+impl pool::LinearEntry for ExtentSlot {
+    type Key = ExtentKey;
+
+    fn key(&self) -> &Self::Key {
+        self.key()
+    }
+
+    fn hash(key: &Self::Key) -> u64 {
+        let mut words = [key.disk.get() as u64, key.sn.get(), key.extent.get() as u64, 0];
+        spookyhash::short_end(&mut words);
+        words[0]
+    }
+
+    fn next(&self) -> u32 {
+        self.link
+    }
+
+    fn set_next(&mut self, next: u32) {
+        self.link = next;
+    }
+
+    unsafe fn next_ptr(&mut self) -> *mut u32 {
+        std::ptr::addr_of_mut!(self.link)
+    }
+
+    fn init(&mut self, key: &Self::Key, mut value: Self) {
+        // This method is required by the shared trait, though the concurrent
+        // table uses caller-owned slots and never invokes it.
+        unsafe { *value.key.get() = *key };
+        std::mem::swap(self, &mut value);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::blank();
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::blank())
+    }
+}
+
+type ExtentSlotPool = pool::Pool<ExtentSlot, { std::mem::align_of::<ExtentSlot>() }>;
+
+/// EN-wide, process-local identity table. Slot indexes are rebuilt when a
+/// checkpoint is loaded and never appear in journals or checkpoint bytes.
+struct ExtentStore {
+    slots: ExtentSlotPool,
+    index: pool::ConcurrentLinearHash<ExtentSlot>,
+}
+
+impl ExtentStore {
+    fn new() -> Result<Self> {
+        Self::with_capacity(ExtentId::NONE.get())
+    }
+
+    fn with_capacity(max_slots: u32) -> Result<Self> {
+        let max_slots = max_slots.max(1);
+        let slots = ExtentSlotPool::new(max_slots, 0)
+            .map_err(|error| Error::new(format!("reserve EN extent slots: {error}")))?;
+        let base = slots.base_ptr();
+        // SAFETY: the slot pool mapping remains stable for the lifetime of the
+        // index, and slots are not reused until the hash has unlinked them.
+        let index = unsafe { pool::ConcurrentLinearHash::new(base, max_slots) }
+            .map_err(|error| Error::new(format!("reserve EN extent hash: {error}")))?;
+        Ok(Self { slots, index })
+    }
+
+    fn slot(&self, index: InstanceId) -> &ExtentSlot {
+        // SAFETY: every slot handle names an allocated, initialized pool slot.
+        unsafe { &*self.slots.base_ptr().as_ptr().add(index.get() as usize) }
+    }
+
+    fn local_place(&self, index: InstanceId) -> usize {
+        self.slot(index).local_place.load(Ordering::Acquire) as usize
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        key: ExtentKey,
+        place: usize,
+        extent: Extent,
+    ) -> Result<ExtentHandle> {
+        let block = self
+            .slots
+            .alloc()
+            .map_err(|error| Error::new(format!("allocate EN extent slot: {error}")))?;
+        let index = InstanceId::new(block.index());
+        let slot = self.slot(index);
+        if let Err(error) = slot.prepare(key, place, extent) {
+            drop(block);
+            return Err(error);
+        }
+        std::mem::forget(block);
+        match self.index.insert(index.get(), &key) {
+            Ok(true) => Ok(self.acquire(index)),
+            Ok(false) => {
+                slot.references.store(0, Ordering::Release);
+                slot.clear();
+                // SAFETY: this slot was allocated above and never linked.
+                unsafe { self.slots.release_allocated(index.get()) }.map_err(|error| {
+                    Error::new(format!("release duplicate EN extent slot: {error}"))
+                })?;
+                Err(Error::new("duplicate EN-wide extent identity"))
+            }
+            Err(error) => {
+                slot.references.store(0, Ordering::Release);
+                slot.clear();
+                // SAFETY: insertion failed, so the slot was never linked.
+                unsafe { self.slots.release_allocated(index.get()) }.map_err(|release| {
+                    Error::new(format!("{error}; release extent slot: {release}"))
+                })?;
+                Err(Error::new(format!("insert EN extent index: {error}")))
+            }
+        }
+    }
+
+    fn lookup(self: &Arc<Self>, key: ExtentKey) -> Option<(usize, ExtentHandle)> {
+        let store = Arc::clone(self);
+        self.index.lookup(&key, |index| {
+            let index = InstanceId::new(index);
+            let slot = store.slot(index);
+            slot.references.fetch_add(1, Ordering::AcqRel);
+            let place = slot.local_place.load(Ordering::Acquire) as usize;
+            (place, ExtentHandle { store, index })
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, index: InstanceId) -> ExtentHandle {
+        let slot = self.slot(index);
+        let previous = slot.references.fetch_add(1, Ordering::AcqRel);
+        assert!(previous > 0, "cannot acquire a released EN extent slot");
+        ExtentHandle { store: Arc::clone(self), index }
+    }
+
+    fn unlink(&self, key: ExtentKey) -> bool {
+        let Some(index) = self.index.remove(&key) else { return false };
+        self.release_reference(InstanceId::new(index));
+        true
+    }
+
+    fn release_reference(&self, index: InstanceId) {
+        let slot = self.slot(index);
+        let previous = slot.references.fetch_sub(1, Ordering::AcqRel);
+        assert!(previous > 0, "EN extent slot reference underflow");
+        if previous == 1 {
+            slot.clear();
+            // SAFETY: the index membership is gone and the last handle has
+            // drained, so no structure can still access this slot.
+            unsafe { self.slots.release_allocated(index.get()) }
+                .expect("release unreferenced EN extent slot");
+        }
+    }
+}
+
+impl Drop for ExtentStore {
+    fn drop(&mut self) {
+        let base = self.slots.base_ptr();
+        for index in 0..self.slots.issued_blocks() {
+            // Pool slots stay initialized across reuse and Pool intentionally
+            // does not run destructors; the store owns their final teardown.
+            unsafe { std::ptr::drop_in_place(base.as_ptr().add(index as usize)) };
+        }
+    }
+}
+
+struct ExtentHandle {
+    store: Arc<ExtentStore>,
+    index: InstanceId,
+}
+
+impl ExtentHandle {
+    fn lock(&self) -> std::sync::LockResult<ExtentGuard<'_>> {
+        match self.store.slot(self.index).value.lock() {
+            Ok(guard) => Ok(ExtentGuard(guard)),
+            Err(error) => Err(std::sync::PoisonError::new(ExtentGuard(error.into_inner()))),
+        }
+    }
+}
+
+impl Clone for ExtentHandle {
+    fn clone(&self) -> Self {
+        self.store.acquire(self.index)
+    }
+}
+
+impl Drop for ExtentHandle {
+    fn drop(&mut self) {
+        self.store.release_reference(self.index);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetiredExtent {
+    state: ExtentState,
+    marks: Marks,
+}
+
+enum ExtentCell {
+    Live(ExtentHandle),
+    Retired(RetiredExtent),
+}
+
+impl ExtentCell {
+    fn lock(&self) -> std::sync::LockResult<ExtentGuard<'_>> {
+        match self {
+            Self::Live(handle) => handle.lock(),
+            Self::Retired(_) => panic!("retired extent has no pool metadata"),
+        }
+    }
+
+    fn slot_index(&self) -> Option<InstanceId> {
+        match self {
+            Self::Live(handle) => Some(handle.index),
+            Self::Retired(_) => None,
+        }
+    }
+
+    fn sync_state(&self) -> ExtentState {
+        match self {
+            Self::Live(handle) => {
+                let extent = handle.lock().expect("extent");
+                ExtentState {
+                    sn: extent.sn_id,
+                    id: extent.id,
+                    stage_id: extent.stage_id,
+                    created: extent.created,
+                    updated: extent.updated,
+                    deletion: extent.deletion,
+                    sealed: extent.sealed,
+                    instance_flags: extent.instance_flags,
+                    open_record: extent.open_record,
+                    end: extent.end,
+                    logical_end: extent.logical_end,
+                    records: extent.records,
+                    retain_until: TimeSec::EPOCH,
+                }
+            }
+            Self::Retired(retired) => retired.state,
+        }
+    }
+}
+
+impl Clone for ExtentCell {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(handle) => Self::Live(handle.clone()),
+            Self::Retired(retired) => Self::Retired(*retired),
+        }
+    }
+}
+
+struct ExtentGuard<'a>(MutexGuard<'a, Option<Extent>>);
+
+impl std::ops::Deref for ExtentGuard<'_> {
+    type Target = Extent;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("live EN extent handle")
+    }
+}
+
+impl std::ops::DerefMut for ExtentGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("live EN extent handle")
+    }
 }
 
 /// Metadata and blocks for one client append.
@@ -693,6 +1044,18 @@ fn sync_correction_state(extent: &Extent) -> common::instance_sync::InstanceStat
     }
 }
 
+fn sync_correction_state_from_saved(state: ExtentState) -> common::instance_sync::InstanceState {
+    common::instance_sync::InstanceState {
+        created: state.created,
+        deletion: state.deletion,
+        sealed: state.sealed,
+        logical: state.logical_end,
+        compressed: state.end,
+        records: state.records,
+        flags: state.instance_flags,
+    }
+}
+
 struct SyncRequestDisk {
     nonce: [u8; 16],
     start_frame: u64,
@@ -794,16 +1157,18 @@ struct Extents {
     extras: Mutex<common::deletion::Extras<(SnId, ExtentId, TimeSec)>>,
     /// The vector and name index are disk-owned; each extent's mutable metadata
     /// has a stable, independent lock so unrelated extents can progress together.
-    extents: Vec<Arc<Mutex<Extent>>>,
-    at: HashMap<(SnId, ExtentId), usize>,
+    extents: Vec<ExtentCell>,
+    /// Compact, local fences for hard-deleted IDs. Their bitmap slots can be
+    /// released while checkpoint order and stale-request timestamps remain.
+    retired: HashMap<(SnId, ExtentId), usize>,
+    disk_id: DiskId,
+    extent_store: Option<Arc<ExtentStore>>,
     /// Extents on this EN disk grouped by the owning SN for cold sync.
-    by_sn: Mutex<HashMap<SnId, DiskExtentTree>>,
+    by_sn: Mutex<HashMap<SnId, DiskSnExtentList>>,
     /// Extent states ordered by their latest durable journal frame. Protected
     /// separately so the journal sync worker can publish a frame while a
     /// reader is waiting for pending journal tickets under `held`.
     batch_index: Arc<Mutex<WarmIndex>>,
-    /// All per-SN trees on this EN share one node pool across local disks.
-    tree_pool: Option<Arc<ExtentTreePool>>,
     /// Journal records already reflected in memory but not yet synced.
     pending_journal: Arc<PendingJournal>,
     /// A stage is shared by four disk instances. This per-disk roster is learned
@@ -819,6 +1184,13 @@ struct Extents {
     /// A durable update can arrive before its first append creates the local
     /// extent instance. Once the instance exists, its marks live on the extent.
     pending_marks: Mutex<HashMap<ExtentName, Marks>>,
+}
+
+/// Extent slot numbers for one SN on one disk, sorted by persistent ExtentId.
+/// A disk iterates this table's per-SN vectors for cold sync.
+#[derive(Default)]
+struct DiskSnExtentList {
+    slots: Vec<InstanceId>,
 }
 
 const STAGE_MEMBERS: usize = 4;
@@ -1073,28 +1445,69 @@ impl WarmIndex {
 }
 
 impl Extents {
-    fn new() -> Extents {
-        Self::with_tree_pools(None, None)
-    }
-
-    fn with_tree_pools(
-        tree_pool: Option<Arc<ExtentTreePool>>,
+    fn with_indexes(
         journal_tree_pool: Option<Arc<JournalExtentTreePool>>,
+        disk_id: DiskId,
+        extent_store: Option<Arc<ExtentStore>>,
     ) -> Extents {
         let batch_index = Arc::new(Mutex::new(WarmIndex::new(journal_tree_pool)));
         Extents {
             extras: Mutex::new(common::deletion::Extras::default()),
             extents: Vec::new(),
-            at: HashMap::new(),
+            retired: HashMap::new(),
+            disk_id,
+            extent_store,
             by_sn: Mutex::new(HashMap::new()),
             batch_index,
-            tree_pool,
             pending_journal: Arc::new(PendingJournal::default()),
             stage_rosters: Arc::new(RwLock::new(HashMap::new())),
             stage_files: Arc::new(Mutex::new(Vec::new())),
             stage: None,
             pending_marks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn extent_place(&self, sn: SnId, id: ExtentId) -> Option<usize> {
+        let store = self.extent_store.as_ref()?;
+        let key = ExtentKey::new(self.disk_id, sn, id);
+        let (place, _handle) = store.lookup(key)?;
+        Some(place)
+    }
+
+    fn extent_cell_for_sync(&self, sn: SnId, id: ExtentId) -> Option<ExtentCell> {
+        if let Some(place) = self.extent_place(sn, id) {
+            return Some(self.extents[place].clone());
+        }
+        let place = self.retired.get(&(sn, id)).copied()?;
+        Some(self.extents[place].clone())
+    }
+
+    fn restore_tombstone(&mut self, state: ExtentState, marks: Marks) -> Result<usize> {
+        if !state.deletion.retired()
+            || state.instance_flags & !common::instance::ALL != 0
+            || state.sealed != (state.instance_flags & common::instance::SEALED != 0)
+        {
+            return Err(Error::new("EN checkpoint tombstone has invalid state"));
+        }
+        let place = self.extents.len();
+        if let Some(old_place) = self.retired.get(&(state.sn, state.id)).copied() {
+            let old = match &self.extents[old_place] {
+                ExtentCell::Retired(old) => *old,
+                ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+            };
+            if old.state.created == state.created {
+                return Err(Error::new("EN checkpoint repeats a retired extent identity"));
+            }
+        }
+        self.retired.insert((state.sn, state.id), place);
+        self.extents.push(ExtentCell::Retired(RetiredExtent { state, marks }));
+        if state.deletion.extra() {
+            self.extras.lock().expect("extent extras").restore(
+                (state.sn, state.id, state.created),
+                common::deletion::Extra { retain_until: state.retain_until, references: () },
+            );
+        }
+        Ok(place)
     }
 
     fn resolve_stage(
@@ -1188,14 +1601,26 @@ impl Extents {
         self.restore_stage_membership(stage)
     }
 
-    fn index_extent(&self, sn: SnId, id: ExtentId, present: bool) -> Result<()> {
-        let Some(pool) = self.tree_pool.as_ref() else { return Ok(()) };
+    fn index_extent(&self, sn: SnId, id: ExtentId, slot: InstanceId, present: bool) -> Result<()> {
+        let Some(store) = self.extent_store.as_ref() else { return Ok(()) };
         let mut by_sn = self.by_sn.lock().expect("disk extent index");
         if present {
-            by_sn.entry(sn).or_default().insert(pool, id)?;
-        } else if let Some(tree) = by_sn.get_mut(&sn) {
-            tree.remove(pool, id)?;
-            if tree.is_empty() {
+            let slots = &mut by_sn.entry(sn).or_default().slots;
+            let at = slots.binary_search_by_key(&id, |index| store.slot(*index).key().extent);
+            match at {
+                Ok(at) if slots[at] == slot => return Ok(()),
+                Ok(_) => return Err(Error::new("EN per-SN extent list has a duplicate ExtentId")),
+                Err(at) => slots.insert(at, slot),
+            }
+        } else if let Some(list) = by_sn.get_mut(&sn) {
+            let at = list.slots.binary_search_by_key(&id, |index| store.slot(*index).key().extent);
+            if let Ok(at) = at {
+                if list.slots[at] != slot {
+                    return Err(Error::new("EN per-SN extent list removed a different slot"));
+                }
+                list.slots.remove(at);
+            }
+            if list.slots.is_empty() {
                 by_sn.remove(&sn);
             }
         }
@@ -1260,7 +1685,13 @@ impl Extents {
     }
 
     fn append_count(&self) -> usize {
-        self.extents.iter().map(|extent| extent.lock().expect("extent").appends.len()).sum()
+        self.extents
+            .iter()
+            .filter_map(|cell| match cell {
+                ExtentCell::Live(handle) => Some(handle.lock().expect("extent").appends.len()),
+                ExtentCell::Retired(_) => None,
+            })
+            .sum()
     }
 
     fn index_staged_append(
@@ -1395,7 +1826,7 @@ impl Extents {
         created: TimeSec,
         scn: Scn,
     ) -> Option<ERoff> {
-        let place = *self.at.get(&(sn, id))?;
+        let place = self.extent_place(sn, id)?;
         let extent = self.extents[place].lock().expect("extent");
         (extent.created == created).then(|| extent.scn_first.get(scn)).flatten()
     }
@@ -1408,13 +1839,19 @@ impl Extents {
         created: TimeSec,
         scn: Scn,
     ) -> Option<ERoff> {
-        let place = *self.at.get(&(sn, id))?;
+        let place = self.extent_place(sn, id)?;
         let extent = self.extents[place].lock().expect("extent");
         (extent.created == created).then(|| extent.scn_first.at_or_before(scn)).flatten()
     }
 
     fn sn_ids(&self) -> Vec<SnId> {
-        self.extents.iter().map(|extent| extent.lock().expect("extent").sn_id).collect()
+        self.extents
+            .iter()
+            .filter_map(|cell| match cell {
+                ExtentCell::Live(handle) => Some(handle.lock().expect("extent").sn_id),
+                ExtentCell::Retired(_) => None,
+            })
+            .collect()
     }
 
     fn journal_append_for_extent(
@@ -1511,7 +1948,7 @@ impl Extents {
     }
 
     fn journal_state(&self, sn: SnId, id: ExtentId, include_marks: bool) -> Result<JournalEvent> {
-        let place = *self.at.get(&(sn, id)).ok_or_else(|| Error::new("extent disappeared"))?;
+        let place = self.extent_place(sn, id).ok_or_else(|| Error::new("extent disappeared"))?;
         let extent = self.extents[place].lock().expect("extent");
         self.journal_state_for_extent(&extent, include_marks)
     }
@@ -1566,7 +2003,85 @@ impl Extents {
             return Err(Error::new("EN journal seal state disagrees with instance flags"));
         }
         let key = (state.sn, state.id, state.created);
-        let initial_marks = if self.at.contains_key(&(state.sn, state.id)) {
+        if let Some(place) = self.retired.get(&(state.sn, state.id)).copied() {
+            let retired = match &self.extents[place] {
+                ExtentCell::Retired(retired) => *retired,
+                ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+            };
+            if retired.state.created == state.created {
+                self.extents[place] =
+                    ExtentCell::Retired(RetiredExtent { state, marks: retired.marks });
+                if state.deletion.extra() {
+                    self.extras.lock().expect("extent extras").restore(
+                        key,
+                        common::deletion::Extra {
+                            retain_until: state.retain_until,
+                            references: (),
+                        },
+                    );
+                } else {
+                    self.extras.lock().expect("extent extras").remove(&key);
+                }
+                return Ok(place);
+            }
+            self.retired.remove(&(state.sn, state.id));
+        }
+        if state.deletion.retired() {
+            if let Some(place) = self.extent_place(state.sn, state.id) {
+                let mut extent = self.extents[place].lock().expect("extent");
+                if extent.created != state.created {
+                    return Err(Error::new(
+                        "journal repeats an extent ID with a different creation second",
+                    ));
+                }
+                let was_present = !extent.deletion.retired();
+                let updated = extent.updated.max(state.updated);
+                extent.deletion = state.deletion;
+                extent.stage_id = state.stage_id;
+                extent.updated = updated;
+                extent.sealed = state.sealed;
+                extent.instance_flags = state.instance_flags;
+                extent.end = state.end;
+                extent.logical_end = state.logical_end;
+                extent.records = state.records;
+                extent.open_record = state.open_record;
+                for append in std::mem::take(&mut extent.appends) {
+                    if let Some(scn) = append.scn {
+                        extent.scn_first.remove(scn);
+                    }
+                }
+                let marks = extent.marks;
+                let mut retired_state = state;
+                retired_state.updated = updated;
+                if was_present {
+                    self.index_extent(
+                        state.sn,
+                        state.id,
+                        self.extents[place].slot_index().expect("retiring extent is live"),
+                        false,
+                    )?;
+                }
+                drop(extent);
+                let store = self.extent_store.as_ref().expect("EN extent store");
+                if !store.unlink(ExtentKey::new(self.disk_id, state.sn, state.id)) {
+                    return Err(Error::new("retired extent is missing from the EN-wide index"));
+                }
+                self.retired.insert((state.sn, state.id), place);
+                self.extents[place] =
+                    ExtentCell::Retired(RetiredExtent { state: retired_state, marks });
+            } else {
+                let marks = self
+                    .pending_marks
+                    .lock()
+                    .expect("pending extent marks")
+                    .remove(&(state.sn, state.id, state.created))
+                    .unwrap_or_default();
+                return self.restore_tombstone(state, marks);
+            }
+            self.extras.lock().expect("extent extras").remove(&key);
+            return Ok(self.retired[&(state.sn, state.id)]);
+        }
+        let initial_marks = if self.extent_place(state.sn, state.id).is_some() {
             Marks::default()
         } else {
             self.pending_marks
@@ -1575,38 +2090,45 @@ impl Extents {
                 .remove(&key)
                 .unwrap_or_default()
         };
-        let (place, previous_updated, was_present) =
-            if let Some(&place) = self.at.get(&(state.sn, state.id)) {
-                if self.extents[place].lock().expect("extent").created != state.created {
-                    return Err(Error::new(
-                        "journal repeats an extent ID with a different creation second",
-                    ));
-                }
-                let extent = self.extents[place].lock().expect("extent");
-                (place, Some(extent.updated), !extent.deletion.retired())
-            } else {
-                let place = self.extents.len();
-                self.extents.push(Arc::new(Mutex::new(Extent {
-                    deletion: state.deletion,
-                    sn_id: state.sn,
-                    id: state.id,
-                    stage_id: state.stage_id,
-                    created: state.created,
-                    updated: state.updated,
-                    sealed: state.sealed,
-                    localflags: Arc::new(AtomicU8::new(0)),
-                    instance_flags: state.instance_flags,
-                    end: state.end,
-                    logical_end: state.logical_end,
-                    records: state.records,
-                    open_record: state.open_record,
-                    scn_first: ScnIndex::default(),
-                    marks: initial_marks,
-                    appends: Vec::new(),
-                })));
-                self.at.insert((state.sn, state.id), place);
-                (place, None, false)
+        let (place, previous_updated, was_present) = if let Some(place) =
+            self.extent_place(state.sn, state.id)
+        {
+            if self.extents[place].lock().expect("extent").created != state.created {
+                return Err(Error::new(
+                    "journal repeats an extent ID with a different creation second",
+                ));
+            }
+            let extent = self.extents[place].lock().expect("extent");
+            (place, Some(extent.updated), !extent.deletion.retired())
+        } else {
+            let place = self.extents.len();
+            let extent = Extent {
+                deletion: state.deletion,
+                sn_id: state.sn,
+                id: state.id,
+                stage_id: state.stage_id,
+                created: state.created,
+                updated: state.updated,
+                sealed: state.sealed,
+                localflags: Arc::new(AtomicU8::new(0)),
+                instance_flags: state.instance_flags,
+                end: state.end,
+                logical_end: state.logical_end,
+                records: state.records,
+                open_record: state.open_record,
+                scn_first: ScnIndex::default(),
+                marks: initial_marks,
+                appends: Vec::new(),
             };
+            let store = self
+                .extent_store
+                .as_ref()
+                .ok_or_else(|| Error::new("EN extent store is unavailable"))?;
+            let handle =
+                store.insert(ExtentKey::new(self.disk_id, state.sn, state.id), place, extent)?;
+            self.extents.push(ExtentCell::Live(handle));
+            (place, None, false)
+        };
         let updated = previous_updated.map_or(state.updated, |old| old.max(state.updated));
         let mut extent = self.extents[place].lock().expect("extent");
         extent.deletion = state.deletion;
@@ -1629,49 +2151,117 @@ impl Extents {
         }
         let is_present = !state.deletion.retired();
         if !was_present && is_present {
-            self.index_extent(state.sn, state.id, true)?;
+            self.index_extent(
+                state.sn,
+                state.id,
+                self.extents[place].slot_index().expect("new extent is live"),
+                true,
+            )?;
         } else if was_present && !is_present {
-            self.index_extent(state.sn, state.id, false)?;
+            self.index_extent(
+                state.sn,
+                state.id,
+                self.extents[place].slot_index().expect("present extent is live"),
+                false,
+            )?;
         }
         Ok(place)
+    }
+
+    fn apply_sync_delete_correction(
+        &mut self,
+        sn: SnId,
+        correction: SyncCorrection,
+        maximum: common::time::TimeIntSec64,
+    ) -> Result<(Option<(Op, JournalEvent)>, bool, Option<SyncCorrectionIssue>)> {
+        let SyncCorrectionKind::Delete { interval, hard, at } = correction.kind else {
+            return Err(Error::new("non-delete correction reached EN delete path"));
+        };
+        if !hard {
+            return Err(Error::new("soft delete correction reached EN hard-delete path"));
+        }
+        let Some(place) = self.extent_place(sn, correction.id) else {
+            if self.retired.get(&(sn, correction.id)).is_some_and(|place| {
+                match &self.extents[*place] {
+                    ExtentCell::Retired(retired) => retired.state.created == correction.created,
+                    ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+                }
+            }) {
+                return Ok((None, false, None));
+            }
+            return Err(Error::new("sync delete has no reserved EN instance"));
+        };
+        if self.extents[place].lock().expect("extent").created != correction.created {
+            return Ok((None, false, None));
+        }
+        let (was_live, event) = self.delete_existing_at_with_event(
+            place,
+            sn,
+            correction.id,
+            correction.created,
+            Some(interval),
+            hard,
+            maximum,
+            at,
+            true,
+        )?;
+        Ok((was_live.then(|| (Op::EnJDelete, event.expect("captured delete event"))), false, None))
+    }
+
+    fn apply_sync_soft_delete_correction(
+        &self,
+        sn: SnId,
+        correction: SyncCorrection,
+        maximum: common::time::TimeIntSec64,
+    ) -> Result<(Option<(Op, JournalEvent)>, bool, Option<SyncCorrectionIssue>)> {
+        let SyncCorrectionKind::Delete { interval, hard: false, at } = correction.kind else {
+            return Err(Error::new("non-soft-delete correction reached EN soft-delete path"));
+        };
+        let Some(place) = self.extent_place(sn, correction.id) else {
+            if self.retired.get(&(sn, correction.id)).is_some_and(|place| {
+                match &self.extents[*place] {
+                    ExtentCell::Retired(retired) => retired.state.created == correction.created,
+                    ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+                }
+            }) {
+                return Ok((None, false, None));
+            }
+            return Err(Error::new("sync soft delete has no reserved EN instance"));
+        };
+        let (was_live, event) = self.soft_delete_existing_at_with_event(
+            place,
+            sn,
+            correction.id,
+            correction.created,
+            interval,
+            maximum,
+            at,
+            true,
+        )?;
+        Ok((was_live.then(|| (Op::EnJDelete, event.expect("captured delete event"))), false, None))
     }
 
     fn apply_sync_correction(
         &self,
         sn: SnId,
         correction: SyncCorrection,
-        maximum: common::time::TimeIntSec64,
     ) -> Result<(Option<(Op, JournalEvent)>, bool, Option<SyncCorrectionIssue>)> {
-        if let SyncCorrectionKind::Delete { interval, hard, at } = correction.kind {
-            let Some(&place) = self.at.get(&(sn, correction.id)) else {
-                return Err(Error::new("sync delete has no reserved EN instance"));
-            };
-            if self.extents[place].lock().expect("extent").created != correction.created {
-                return Ok((None, false, None));
-            }
-            let (was_live, event) = self.delete_existing_at_with_event(
-                place,
-                sn,
-                correction.id,
-                correction.created,
-                Some(interval),
-                hard,
-                maximum,
-                at,
-                true,
-            )?;
-            return Ok((
-                was_live.then(|| (Op::EnJDelete, event.expect("captured delete event"))),
-                false,
-                None,
-            ));
+        if matches!(correction.kind, SyncCorrectionKind::Delete { .. }) {
+            return Err(Error::new("delete correction reached EN metadata path"));
         }
 
-        let place = self.at.get(&(sn, correction.id)).copied();
-        let actual = place.map(|place| {
-            let extent = self.extents[place].lock().expect("extent");
-            sync_correction_state(&extent)
-        });
+        let place = self.extent_place(sn, correction.id);
+        let actual = place
+            .map(|place| {
+                let extent = self.extents[place].lock().expect("extent");
+                sync_correction_state(&extent)
+            })
+            .or_else(|| {
+                self.retired.get(&(sn, correction.id)).map(|place| match &self.extents[*place] {
+                    ExtentCell::Retired(retired) => sync_correction_state_from_saved(retired.state),
+                    ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+                })
+            });
         let requested = match correction.kind {
             SyncCorrectionKind::CheckExists => common::instance_sync::Correction::CheckExists,
             SyncCorrectionKind::Seal { logical, compressed, records } => {
@@ -1748,9 +2338,8 @@ impl Extents {
         first_record: ERoff,
         stage: Option<journal::StageRef>,
     ) -> Result<()> {
-        let place = *self
-            .at
-            .get(&(sn, id))
+        let place = self
+            .extent_place(sn, id)
             .ok_or_else(|| Error::new("written append extent disappeared"))?;
         let scn = {
             let mut extent = self.extents[place].lock().expect("extent");
@@ -1781,9 +2370,8 @@ impl Extents {
         logical: ELoff,
         first_record: ERoff,
     ) -> Result<Option<Mark>> {
-        let place = *self
-            .at
-            .get(&(sn, id))
+        let place = self
+            .extent_place(sn, id)
             .ok_or_else(|| Error::new("durable append extent disappeared"))?;
         let old = {
             let mut extent = self.extents[place].lock().expect("extent");
@@ -1801,7 +2389,7 @@ impl Extents {
     }
 
     fn apply_durable(&self, sn: SnId, id: ExtentId, created: TimeSec, mark: Mark) -> Result<()> {
-        if let Some(&place) = self.at.get(&(sn, id)) {
+        if let Some(place) = self.extent_place(sn, id) {
             let mut extent = self.extents[place].lock().expect("extent");
             if extent.created == created {
                 extent.marks.durable = extent.marks.durable.max(mark);
@@ -1834,12 +2422,9 @@ impl Extents {
         let marks = if record.op == Op::EnJSeal { Some(read_marks(&mut input)?) } else { None };
         input.done()?;
         common::scn::merge(record.scn)?;
-        let place = self.apply_state(state)?;
+        self.apply_state(state)?;
         if let Some(marks) = marks {
             self.apply_journal_marks(state.sn, state.id, state.created, marks)?;
-        }
-        if record.op == Op::EnJDelete && state.deletion.retired() {
-            self.remove_appends_at(place, |_| true);
         }
         self.batch_index.lock().expect("EN warm-sync index").set(state.sn, state.id, record.frame);
         Ok(())
@@ -1967,7 +2552,7 @@ impl Extents {
         marks: Marks,
     ) -> Result<()> {
         let place =
-            *self.at.get(&(sn, id)).ok_or_else(|| Error::new("journal extent disappeared"))?;
+            self.extent_place(sn, id).ok_or_else(|| Error::new("journal extent disappeared"))?;
         let mut extent = self.extents[place].lock().expect("extent");
         if extent.created != created {
             return Err(Error::new("journal extent has the wrong creation second"));
@@ -1999,7 +2584,7 @@ impl Extents {
         maximum: common::time::TimeIntSec64,
         now: TimeSec,
     ) -> Result<()> {
-        let place = if let Some(&place) = self.at.get(&(sn, id)) {
+        let place = if let Some(place) = self.extent_place(sn, id) {
             let extent = self.extents[place].lock().expect("extent");
             if extent.created != created {
                 return Err(Error::new("wrong extent creation second"));
@@ -2029,7 +2614,7 @@ impl Extents {
     }
 
     fn delete_existing_at(
-        &self,
+        &mut self,
         place: usize,
         sn: SnId,
         id: ExtentId,
@@ -2046,7 +2631,7 @@ impl Extents {
     }
 
     fn delete_existing_at_with_event(
-        &self,
+        &mut self,
         place: usize,
         sn: SnId,
         id: ExtentId,
@@ -2063,6 +2648,7 @@ impl Extents {
             return Err(Error::new("wrong extent creation second"));
         }
         let was_live = !extent.deletion.retired();
+        let mut retire_slot = false;
         if was_live {
             let old_flags = extent.deletion.bits();
             let mut extras = self.extras.lock().expect("extent extras");
@@ -2087,8 +2673,73 @@ impl Extents {
                             extent.scn_first.remove(scn);
                         }
                     }
-                    self.index_extent(sn, id, false)?;
+                    self.index_extent(
+                        sn,
+                        id,
+                        self.extents[place].slot_index().expect("retiring extent is live"),
+                        false,
+                    )?;
+                    retire_slot = true;
                 }
+            }
+        }
+        let event =
+            if capture_event { Some(self.journal_state_for_extent(&extent, false)?) } else { None };
+        if retire_slot {
+            let state = ExtentState {
+                sn: extent.sn_id,
+                id: extent.id,
+                stage_id: extent.stage_id,
+                created: extent.created,
+                updated: extent.updated,
+                deletion: extent.deletion,
+                sealed: extent.sealed,
+                instance_flags: extent.instance_flags,
+                open_record: extent.open_record,
+                end: extent.end,
+                logical_end: extent.logical_end,
+                records: extent.records,
+                retain_until: TimeSec::EPOCH,
+            };
+            let marks = extent.marks;
+            drop(extent);
+            let store = self.extent_store.as_ref().expect("EN extent store");
+            if !store.unlink(ExtentKey::new(self.disk_id, sn, id)) {
+                return Err(Error::new("hard-deleted extent is missing from the EN-wide index"));
+            }
+            self.retired.insert((sn, id), place);
+            self.extents[place] = ExtentCell::Retired(RetiredExtent { state, marks });
+        }
+        Ok((was_live, event))
+    }
+
+    fn soft_delete_existing_at_with_event(
+        &self,
+        place: usize,
+        sn: SnId,
+        id: ExtentId,
+        created: TimeSec,
+        retention: common::time::TimeIntSec64,
+        maximum: common::time::TimeIntSec64,
+        now: TimeSec,
+        capture_event: bool,
+    ) -> Result<(bool, Option<JournalEvent>)> {
+        let key = (sn, id, created);
+        let mut extent = self.extents[place].lock().expect("extent");
+        if extent.created != created {
+            return Err(Error::new("wrong extent creation second"));
+        }
+        let was_live = !extent.deletion.retired();
+        if was_live {
+            let old_flags = extent.deletion.bits();
+            let mut extras = self.extras.lock().expect("extent extras");
+            let old_retain_until = extras.get(&key).map(|extra| extra.retain_until);
+            extras.transition(key, &mut extent.deletion, now, Some(retention), false, maximum)?;
+            let changed = old_flags != extent.deletion.bits()
+                || old_retain_until != extras.get(&key).map(|extra| extra.retain_until);
+            drop(extras);
+            if changed {
+                extent.updated = extent.updated.max(now);
             }
         }
         let event =
@@ -2103,8 +2754,18 @@ impl Extents {
         stage_id: common::ids::StageId,
         created: TimeSec,
     ) -> Result<usize> {
-        if let Some(place) = self.at.get(&(sn, id)) {
-            let extent = self.extents[*place].lock().expect("extent");
+        if let Some(place) = self.retired.get(&(sn, id)).copied() {
+            let retired = match &self.extents[place] {
+                ExtentCell::Retired(retired) => *retired,
+                ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+            };
+            if retired.state.created == created {
+                return Err(Error::new("extent is deleted"));
+            }
+            self.retired.remove(&(sn, id));
+        }
+        if let Some(place) = self.extent_place(sn, id) {
+            let extent = self.extents[place].lock().expect("extent");
             let held = extent.created;
             if held != created {
                 return Err(Error::new(format!(
@@ -2117,9 +2778,9 @@ impl Extents {
             if extent.stage_id != stage_id {
                 return Err(Error::new("extent append names a different staging area"));
             }
-            return Ok(*place);
+            return Ok(place);
         }
-        self.extents.push(Arc::new(Mutex::new(Extent {
+        let extent = Extent {
             deletion: common::deletion::Flags::live(),
             sn_id: sn,
             id,
@@ -2141,11 +2802,21 @@ impl Extents {
                 .remove(&(sn, id, created))
                 .unwrap_or_default(),
             appends: Vec::new(),
-        })));
-        let place = self.extents.len() - 1;
-        self.index_extent(sn, id, true)?;
+        };
+        let place = self.extents.len();
+        let store = self
+            .extent_store
+            .as_ref()
+            .ok_or_else(|| Error::new("EN extent store is unavailable"))?;
+        let handle = store.insert(ExtentKey::new(self.disk_id, sn, id), place, extent)?;
+        self.extents.push(ExtentCell::Live(handle));
+        self.index_extent(
+            sn,
+            id,
+            self.extents[place].slot_index().expect("new extent is live"),
+            true,
+        )?;
         self.batch_index.lock().expect("EN warm-sync index").set(sn, id, 0);
-        self.at.insert((sn, id), place);
         Ok(place)
     }
 
@@ -2156,7 +2827,7 @@ impl Extents {
         requested: Option<StageId>,
         created: TimeSec,
     ) -> Result<StageId> {
-        if let Some(&place) = self.at.get(&(sn, id)) {
+        if let Some(place) = self.extent_place(sn, id) {
             let extent = self.extents[place].lock().expect("extent");
             if extent.created != created {
                 return Err(Error::new("append names an extent with the wrong creation second"));
@@ -2584,7 +3255,7 @@ impl Extents {
         id: ExtentId,
         above: ELoff,
     ) -> Result<Truncated> {
-        let Some(&place) = self.at.get(&(sn, id)) else {
+        let Some(place) = self.extent_place(sn, id) else {
             return Err(Error::new(format!("no extent {id} of sn {sn} here")));
         };
 
@@ -2769,7 +3440,7 @@ impl Extents {
     }
 
     fn created(&self, sn: SnId, id: ExtentId) -> Option<TimeSec> {
-        self.at.get(&(sn, id)).map(|place| self.extents[*place].lock().expect("extent").created)
+        self.extent_place(sn, id).map(|place| self.extents[place].lock().expect("extent").created)
     }
 
     #[cfg(test)]
@@ -2781,7 +3452,7 @@ impl Extents {
         sn: SnId,
         id: ExtentId,
     ) -> Vec<u8> {
-        let Some(&place) = self.at.get(&(sn, id)) else { return Vec::new() };
+        let Some(place) = self.extent_place(sn, id) else { return Vec::new() };
         let extent = self.extents[place].lock().expect("extent");
         let mut found: Vec<&Append> = extent.appends.iter().collect();
         found.sort_by_key(|append| (append.first_record, append.logical));
@@ -2823,6 +3494,8 @@ type SealReply = Box<dyn FnOnce(Resp) + Send + 'static>;
 
 struct Disk {
     held: RwLock<Extents>,
+    disk_id: DiskId,
+    extent_store: Arc<ExtentStore>,
     storage: RwLock<Option<Arc<journal::DiskFiles>>>,
     waiting: Mutex<Waiting>,
     appends: AtomicU64,
@@ -2843,14 +3516,21 @@ struct Disk {
 
 impl Disk {
     fn new(
+        disk_id: DiskId,
+        extent_store: Arc<ExtentStore>,
         daily_cache: Arc<DailyKeyCache>,
-        tree_pool: Arc<ExtentTreePool>,
         journal_tree_pool: Arc<JournalExtentTreePool>,
         disk_capacity_bytes: u64,
         max_pending_fixed_appends_per_extent: usize,
     ) -> Disk {
         Disk {
-            held: RwLock::new(Extents::with_tree_pools(Some(tree_pool), Some(journal_tree_pool))),
+            held: RwLock::new(Extents::with_indexes(
+                Some(journal_tree_pool),
+                disk_id,
+                Some(Arc::clone(&extent_store)),
+            )),
+            disk_id,
+            extent_store,
             storage: RwLock::new(None),
             waiting: Mutex::new(HashMap::new()),
             appends: AtomicU64::new(0),
@@ -2876,7 +3556,7 @@ impl Disk {
             return None;
         }
         let held = self.held.read().expect("extents");
-        let place = *held.at.get(&(sn, extent))?;
+        let place = held.extent_place(sn, extent)?;
         let state = held.extents[place].lock().expect("extent");
         let current_logical = state.logical_end;
         let current_records = state.records;
@@ -2950,7 +3630,6 @@ impl Disk {
                 if let Some(scn) = checkpoint.max_scn {
                     common::scn::merge(scn)?;
                 }
-                let tree_pool = held.tree_pool.as_ref().map(Arc::clone);
                 let journal_tree_pool = held
                     .batch_index
                     .lock()
@@ -2961,8 +3640,9 @@ impl Disk {
                 *held = checkpoint::decode(
                     &checkpoint.data,
                     checkpoint.frame,
+                    self.disk_id,
+                    Some(Arc::clone(&self.extent_store)),
                     Some(Arc::clone(&storage)),
-                    tree_pool,
                     journal_tree_pool,
                 )?;
             }
@@ -2979,20 +3659,26 @@ impl Disk {
             let appends = held.append_count() as u64;
             self.appends.store(appends, Ordering::Relaxed);
             self.sealed.store(
-                held.extents.iter().filter(|extent| extent.lock().expect("extent").sealed).count()
-                    as u64,
+                held.extents
+                    .iter()
+                    .filter(|cell| match cell {
+                        ExtentCell::Live(handle) => handle.lock().expect("extent").sealed,
+                        ExtentCell::Retired(_) => false,
+                    })
+                    .count() as u64,
                 Ordering::Relaxed,
             );
         }
         *self.storage.write().expect("disk storage") = Some(Arc::clone(&storage));
         let checkpoint_rx = storage.take_checkpoint_receiver();
         let storage_weak = Arc::downgrade(&storage);
+        let disk_id = self.disk_id;
         thread::Builder::new().name(format!("en-checkpoint-{disk}")).spawn(move || {
             while checkpoint_rx.recv().is_ok() {
                 let Some(storage) = storage_weak.upgrade() else {
                     break;
                 };
-                if let Err(error) = checkpoint::write_next(&storage) {
+                if let Err(error) = checkpoint::write_next(&storage, disk_id) {
                     storage.checkpoint_failed();
                     logw!("EN disk checkpoint failed", "disk {disk},{error}");
                 }
@@ -3140,8 +3826,20 @@ impl Disk {
             let mut issues = Vec::new();
             for &correction in corrections {
                 if matches!(correction.kind, SyncCorrectionKind::Delete { .. }) {
-                    let exists =
-                        self.held.read().expect("extents").at.contains_key(&(sn, correction.id));
+                    let exists = {
+                        let held = self.held.read().expect("extents");
+                        held.extent_place(sn, correction.id).is_some()
+                            || held.retired.get(&(sn, correction.id)).is_some_and(|place| {
+                                match &held.extents[*place] {
+                                    ExtentCell::Retired(retired) => {
+                                        retired.state.created == correction.created
+                                    }
+                                    ExtentCell::Live(_) => {
+                                        panic!("retired extent index points to a live slot")
+                                    }
+                                }
+                            })
+                    };
                     if !exists {
                         self.held.write().expect("extents").place(
                             sn,
@@ -3151,11 +3849,21 @@ impl Disk {
                         )?;
                     }
                 }
-                let (event, sealed_transition, issue) = self
-                    .held
-                    .read()
-                    .expect("extents")
-                    .apply_sync_correction(sn, correction, maximum)?;
+                let (event, sealed_transition, issue) = match correction.kind {
+                    SyncCorrectionKind::Delete { hard: true, .. } => self
+                        .held
+                        .write()
+                        .expect("extents")
+                        .apply_sync_delete_correction(sn, correction, maximum)?,
+                    SyncCorrectionKind::Delete { hard: false, .. } => self
+                        .held
+                        .read()
+                        .expect("extents")
+                        .apply_sync_soft_delete_correction(sn, correction, maximum)?,
+                    _ => {
+                        self.held.read().expect("extents").apply_sync_correction(sn, correction)?
+                    }
+                };
                 if let Some(issue) = issue
                     && !issues.iter().any(|old: &SyncCorrectionIssue| old.id == issue.id)
                 {
@@ -3231,30 +3939,67 @@ impl Disk {
         maximum: common::time::TimeIntSec64,
         reply: Reply,
     ) {
+        if !hard && retention.is_none() {
+            reply.send(bad("soft delete has no retention"));
+            return;
+        }
         let storage = self.storage.read().expect("disk storage").clone();
-        let event = {
-            let held = self.held.read().expect("extents");
-            if let Some(&place) = held.at.get(&(sn, extent)) {
-                held.delete_existing_at_with_event(
-                    place,
-                    sn,
-                    extent,
-                    created,
-                    retention,
-                    hard,
-                    maximum,
-                    TimeSec::now(),
-                    storage.is_some(),
-                )
-                .map(|(_, event)| event)
-            } else {
-                drop(held);
-                let mut held = self.held.write().expect("extents");
-                held.delete_instance(sn, extent, created, retention, hard, maximum).and_then(|_| {
-                    storage.is_some().then(|| held.journal_state(sn, extent, false)).transpose()
-                })
-            }
-        };
+        let event =
+            {
+                if hard {
+                    let mut held = self.held.write().expect("extents");
+                    if let Some(place) = held.extent_place(sn, extent) {
+                        held.delete_existing_at_with_event(
+                            place,
+                            sn,
+                            extent,
+                            created,
+                            retention,
+                            true,
+                            maximum,
+                            TimeSec::now(),
+                            storage.is_some(),
+                        )
+                        .map(|(_, event)| event)
+                    } else {
+                        held.delete_instance(sn, extent, created, retention, true, maximum)
+                            .and_then(|_| {
+                                storage
+                                    .is_some()
+                                    .then(|| held.journal_state(sn, extent, false))
+                                    .transpose()
+                            })
+                    }
+                } else {
+                    let held = self.held.read().expect("extents");
+                    let place = held.extent_place(sn, extent);
+                    if let Some(place) = place {
+                        held.soft_delete_existing_at_with_event(
+                            place,
+                            sn,
+                            extent,
+                            created,
+                            retention.expect("soft delete retention checked above"),
+                            maximum,
+                            TimeSec::now(),
+                            storage.is_some(),
+                        )
+                        .map(|(_, event)| event)
+                    } else {
+                        // A replica can receive a soft delete before its first append.
+                        // That creates its placeholder, so it uses the disk table's write lock.
+                        drop(held);
+                        let mut held = self.held.write().expect("extents");
+                        held.delete_instance(sn, extent, created, retention, false, maximum)
+                            .and_then(|_| {
+                                storage
+                                    .is_some()
+                                    .then(|| held.journal_state(sn, extent, false))
+                                    .transpose()
+                            })
+                    }
+                }
+            };
         let event = match event {
             Ok(event) => event,
             Err(error) => {
@@ -3307,7 +4052,7 @@ impl Disk {
         let storage = self.storage.read().expect("disk storage").clone();
         let sealed: Result<(Filled, bool, Option<JournalEvent>, Option<Arc<AtomicU8>>)> = {
             let held = self.held.read().expect("extents");
-            let Some(&place) = held.at.get(&(sn, extent)) else {
+            let Some(place) = held.extent_place(sn, extent) else {
                 reply(bad(format!("no extent {extent} of sn {sn}")));
                 return;
             };
@@ -3509,7 +4254,7 @@ impl Disk {
                 appending.stage_id,
                 appending.created,
             )?;
-            if let Some(&place) = held.at.get(&(appending.sn, appending.extent)) {
+            if let Some(place) = held.extent_place(appending.sn, appending.extent) {
                 let members = held.resolve_stage(
                     appending.sn,
                     stage_id,
@@ -3652,9 +4397,7 @@ impl Disk {
                 appending.stage_id,
                 appending.created,
             )?;
-            *held
-                .at
-                .get(&(appending.sn, appending.extent))
+            held.extent_place(appending.sn, appending.extent)
                 .ok_or_else(|| Error::new("append extent was not reserved"))?
         };
         let captured = {
@@ -3755,7 +4498,10 @@ impl Disk {
                 let lo = appending.logical_offset.unwrap();
                 let mut queue = self.pending_fixed.lock().expect("queue");
                 let held = self.held.read().expect("extents");
-                let place = held.at[&(appending.sn, appending.extent)];
+                let Some(place) = held.extent_place(appending.sn, appending.extent) else {
+                    reply.send(bad("append extent disappeared"));
+                    return Ok(Vec::new());
+                };
                 let extent = held.extents[place].lock().expect("extent");
                 if !extent.deletion.readable(false) {
                     reply.send(bad("extent was deleted"));
@@ -3975,7 +4721,10 @@ impl Disk {
             true => {
                 let mut waiting = self.waiting.lock().expect("waiting");
                 let held = self.held.read().expect("extents");
-                let place = held.at[&(appending.sn, appending.extent)];
+                let Some(place) = held.extent_place(appending.sn, appending.extent) else {
+                    pending.lost();
+                    return Ok(Vec::new());
+                };
                 if !held.extents[place].lock().expect("extent").deletion.readable(false) {
                     pending.lost();
                     return Ok(Vec::new());
@@ -4321,7 +5070,7 @@ impl Disk {
         budget: Budget,
     ) -> Result<Option<Ranged>> {
         let held = self.held.read().expect("extents");
-        let Some(&place) = held.at.get(&(sn, id)) else { return Ok(None) };
+        let Some(place) = held.extent_place(sn, id) else { return Ok(None) };
         held.range(&self.daily_cache, &self.extent_cache, process, place, from, budget)
     }
 
@@ -4372,7 +5121,9 @@ impl Disk {
             }
             Some(_) => {}
         }
-        let place = held.at[&(sn, extent)];
+        let Some(place) = held.extent_place(sn, extent) else {
+            return Resp::error(Status::NotFound, format!("no extent {extent} of sn {sn} here"));
+        };
         let extent_state = held.extents[place].lock().expect("extent");
         if !extent_state.deletion.readable(include) {
             return Resp::error(Status::NotFound, "extent is deleted");
@@ -4426,7 +5177,14 @@ impl Disk {
     }
 
     fn status(&self, _process: &Process, config: &ENConfig) -> Vec<String> {
-        let extents = self.held.read().expect("extents").extents.len();
+        let extents = self
+            .held
+            .read()
+            .expect("extents")
+            .extents
+            .iter()
+            .filter(|cell| matches!(cell, ExtentCell::Live(_)))
+            .count();
         vec![
             format!("extents {extents}"),
             format!("appends {}", self.appends.load(Ordering::Relaxed)),
@@ -4447,8 +5205,8 @@ struct EN {
     disks: RwLock<Vec<Option<Arc<Disk>>>>,
     fake_extent_fills: Option<Mutex<HashMap<(SnId, ExtentId, TimeSec), Filled>>>,
     fake_append_without_fetch: bool,
-    extent_tree_pool: Arc<ExtentTreePool>,
     journal_extent_tree_pool: Arc<JournalExtentTreePool>,
+    extent_store: Arc<ExtentStore>,
     _daily_cache: Arc<DailyKeyCache>,
     accepting: AtomicBool,
     startup_stop: AtomicBool,
@@ -4465,25 +5223,22 @@ fn write_nonce(writer: &mut StructWriter, nonce: [u8; 16]) {
 impl EN {
     fn new(config: ENConfig) -> EN {
         let daily_cache = Arc::new(DailyKeyCache::new());
-        // One shared virtual node array serves every per-SN tree on every disk.
-        // At 128 bytes per node this reserves 64 GiB of address space and
-        // enough nodes for the full ExtentId space at the tree's load factor.
-        let extent_tree_pool =
-            Arc::new(ExtentTreePool::new(1 << 29).expect("reserve EN extent-index virtual array"));
         // The composite frame+extent key is 96 bits. A 256-byte node gives
         // this index a practical leaf and branch fanout without widening the
         // 128-byte nodes used by the existing ExtentId trees.
         let journal_extent_tree_pool = Arc::new(
             JournalExtentTreePool::new(1 << 29).expect("reserve EN journal-index virtual array"),
         );
+        let extent_store = Arc::new(ExtentStore::new().expect("reserve EN extent slot table"));
         #[cfg(not(test))]
         let disks: Vec<Option<Arc<Disk>>> = Vec::new();
         #[cfg(test)]
         let disks = (0u32..5)
             .map(|id| {
                 Some(Arc::new(Disk::new(
+                    DiskId::new(id as u16),
+                    Arc::clone(&extent_store),
                     Arc::clone(&daily_cache),
-                    Arc::clone(&extent_tree_pool),
                     Arc::clone(&journal_extent_tree_pool),
                     u64::from(id + 1) * 1024 * 1024 * 1024,
                     config.max_pending_fixed_appends_per_extent,
@@ -4497,8 +5252,8 @@ impl EN {
                 .map(|_| Mutex::new(HashMap::new())),
             fake_append_without_fetch: std::env::var_os("DELAWSON_FAKE_APPEND_WITHOUT_FETCH")
                 .is_some(),
-            extent_tree_pool,
             journal_extent_tree_pool,
+            extent_store,
             _daily_cache: daily_cache,
             accepting: AtomicBool::new(false),
             startup_stop: AtomicBool::new(false),
@@ -4550,8 +5305,9 @@ impl EN {
                 disks.resize_with(at + 1, || None);
             }
             disks[at] = Some(Arc::new(Disk::new(
+                id,
+                Arc::clone(&self.extent_store),
                 Arc::clone(&self._daily_cache),
-                Arc::clone(&self.extent_tree_pool),
                 Arc::clone(&self.journal_extent_tree_pool),
                 configured.capacity_bytes,
                 self.config.max_pending_fixed_appends_per_extent,
@@ -5096,18 +5852,26 @@ impl EN {
             if kind == 2 {
                 let mut ids = Vec::new();
                 let by_sn = held.by_sn.lock().expect("disk extent index");
-                if let (Some(tree), Some(pool)) = (by_sn.get(&sn), held.tree_pool.as_ref()) {
-                    tree.for_each_range(pool, start_extent, ExtentId::MAX, |extent| {
-                        ids.push(extent);
-                        ids.len() <= maximum.saturating_sub(emitted)
-                    });
+                if let (Some(list), Some(store)) = (by_sn.get(&sn), held.extent_store.as_ref()) {
+                    let begin = list
+                        .slots
+                        .partition_point(|slot| store.slot(*slot).key().extent < start_extent);
+                    for slot in &list.slots[begin..] {
+                        let extent = store.slot(*slot).key().extent;
+                        if extent >= start_extent {
+                            ids.push(extent);
+                            if ids.len() > maximum.saturating_sub(emitted) {
+                                break;
+                            }
+                        }
+                    }
                 }
                 let remaining = maximum.saturating_sub(emitted);
                 let complete = ids.len() <= remaining;
                 let served = if complete { ids.len() } else { remaining };
                 let mut rows = Vec::with_capacity(served);
                 for extent_id in ids.iter().take(served).copied() {
-                    let Some(&place) = held.at.get(&(sn, extent_id)) else {
+                    let Some(place) = held.extent_place(sn, extent_id) else {
                         return reply.send(Resp::error(
                             Status::Internal,
                             format!("EN disk extent index is inconsistent for {sn}/{extent_id}"),
@@ -5119,25 +5883,25 @@ impl EN {
                             format!("EN warm-sync frame index is missing {sn}/{extent_id}"),
                         ));
                     };
-                    rows.push((frame, Arc::clone(&held.extents[place])));
+                    rows.push((frame, held.extents[place].clone()));
                 }
                 drop(by_sn);
                 drop(index);
                 drop(held);
                 for (frame, cell) in &rows {
-                    let extent = cell.lock().expect("extent");
+                    let state = cell.sync_state();
                     let mut row = StructWriter::new();
                     row.disk_id(id);
                     row.number_u64(*frame);
-                    row.time_sec(extent.updated);
-                    row.extent_id(extent.id);
-                    row.time_sec(extent.created);
-                    row.number_u8(extent.deletion.bits());
-                    row.flag(extent.sealed);
-                    row.eloff(extent.logical_end);
-                    row.ecoff(extent.end);
-                    row.eroff(extent.records);
-                    row.number_u8(extent.instance_flags);
+                    row.time_sec(state.updated);
+                    row.extent_id(state.id);
+                    row.time_sec(state.created);
+                    row.number_u8(state.deletion.bits());
+                    row.flag(state.sealed);
+                    row.eloff(state.logical_end);
+                    row.ecoff(state.end);
+                    row.eroff(state.records);
+                    row.number_u8(state.instance_flags);
                     replies.push(row.finish(Op::EnInstanceSyncExtent));
                 }
                 emitted += served;
@@ -5205,7 +5969,7 @@ impl EN {
                     let end_key = JournalExtentKey::new(target_frame, ExtentId::MAX);
                     if let (Some(tree), Some(pool)) = (index.by_sn.get(&sn), index.pool.as_ref()) {
                         tree.for_each_range(pool, start_key, end_key, |key| {
-                            let Some(&place) = held.at.get(&(sn, key.extent())) else {
+                            let Some(cell) = held.extent_cell_for_sync(sn, key.extent()) else {
                                 inconsistent = Some(key.extent());
                                 return false;
                             };
@@ -5213,7 +5977,7 @@ impl EN {
                                 inconsistent = Some(key.extent());
                                 return false;
                             }
-                            rows.push((key, Arc::clone(&held.extents[place])));
+                            rows.push((key, cell));
                             rows.len() <= remaining
                         });
                     }
@@ -5229,19 +5993,19 @@ impl EN {
                 drop(index);
                 drop(held);
                 for (key, cell) in rows.iter().take(served) {
-                    let extent = cell.lock().expect("extent");
+                    let state = cell.sync_state();
                     let mut row = StructWriter::new();
                     row.disk_id(id);
                     row.number_u64(key.frame());
-                    row.time_sec(extent.updated);
-                    row.extent_id(extent.id);
-                    row.time_sec(extent.created);
-                    row.number_u8(extent.deletion.bits());
-                    row.flag(extent.sealed);
-                    row.eloff(extent.logical_end);
-                    row.ecoff(extent.end);
-                    row.eroff(extent.records);
-                    row.number_u8(extent.instance_flags);
+                    row.time_sec(state.updated);
+                    row.extent_id(state.id);
+                    row.time_sec(state.created);
+                    row.number_u8(state.deletion.bits());
+                    row.flag(state.sealed);
+                    row.eloff(state.logical_end);
+                    row.ecoff(state.end);
+                    row.eroff(state.records);
+                    row.number_u8(state.instance_flags);
                     replies.push(row.finish(Op::EnInstanceSyncExtent));
                 }
                 emitted += served;
@@ -5970,7 +6734,7 @@ mod tests {
         .request()
         .unwrap();
         assert_eq!(en.delete_instance(&process, &wrong).status, Status::BadRequest);
-        assert!(!disk.held.write().unwrap().extents[0].deletion.deleted());
+        assert!(!disk.held.write().unwrap().extents[0].lock().unwrap().deletion.deleted());
     }
     use super::*;
 
@@ -6095,27 +6859,29 @@ mod tests {
         assert_eq!(response.status, Status::Ok);
         let held = disk.held.write().unwrap();
         let mut replicated = other.held.write().unwrap();
-        assert_eq!(held.extents[0].records, ERoff::new(2));
-        assert_eq!(held.extents[0].logical_end, ELoff::ZERO);
-        assert_eq!(replicated.extents[0].records, ERoff::new(2));
-        assert_eq!(replicated.extents[0].appends.len(), 2);
+        let held_extent = held.extents[0].lock().unwrap();
+        let mut replicated_extent = replicated.extents[0].lock().unwrap();
+        assert_eq!(held_extent.records, ERoff::new(2));
+        assert_eq!(held_extent.logical_end, ELoff::ZERO);
+        assert_eq!(replicated_extent.records, ERoff::new(2));
+        assert_eq!(replicated_extent.appends.len(), 2);
         assert_ne!(
-            held.extents[0].appends[0].blocks[0].sealed,
-            held.extents[0].appends[1].blocks[0].sealed
+            held_extent.appends[0].blocks[0].sealed,
+            held_extent.appends[1].blocks[0].sealed
         );
         assert_eq!(
-            held.extents[0].appends[0].blocks[0].sealed,
-            replicated.extents[0].appends[1].blocks[0].sealed
+            held_extent.appends[0].blocks[0].sealed,
+            replicated_extent.appends[1].blocks[0].sealed
         );
         // Changing the record offset alone breaks decryption.
-        replicated.extents[0].appends[1].blocks[0].first_record = ERoff::new(1);
+        replicated_extent.appends[1].blocks[0].first_record = ERoff::new(1);
         assert!(
-            replicated.extents[0].appends[1].blocks[0]
+            replicated_extent.appends[1].blocks[0]
                 .decrypt(
                     &replica._daily_cache,
                     &other.extent_cache,
                     &process,
-                    &replicated.extents[0],
+                    &replicated_extent,
                     None,
                 )
                 .is_err()
@@ -6149,7 +6915,7 @@ mod tests {
         disk.append(&process, (EnId::FIRST, DiskId::FIRST), block(0, 1, b"\n"), testing::reply())
             .unwrap();
         assert!(disk.pending_fixed.lock().unwrap().is_empty());
-        assert_eq!(disk.held.write().unwrap().extents[0].records, ERoff::new(2));
+        assert_eq!(disk.held.write().unwrap().extents[0].lock().unwrap().records, ERoff::new(2));
     }
 
     #[test]
@@ -6171,10 +6937,11 @@ mod tests {
         }
         {
             let mut held = disk.held.write().unwrap();
-            for append in &mut held.extents[0].appends[..3] {
+            let mut extent = held.extents[0].lock().unwrap();
+            for append in &mut extent.appends[..3] {
                 append.blocks[0].sealed.clear(); // touching these ciphertexts must fail
             }
-            held.extents[0].appends[4].blocks[0].sealed.clear(); // past the requested budget too
+            extent.appends[4].blocks[0].sealed.clear(); // past the requested budget too
         }
         let read = |from, offset, amount| {
             disk.read(
@@ -6232,8 +6999,9 @@ mod tests {
         ];
         assert!(matches!(disk.take(&testing::process(), &batch, ROOM), Ok(Took::Landed(_))));
         let held = disk.held.write().unwrap();
-        assert_eq!(held.extents[0].appends.len(), 1);
-        assert_eq!(held.extents[0].appends[0].blocks.len(), 2);
+        let extent = held.extents[0].lock().unwrap();
+        assert_eq!(extent.appends.len(), 1);
+        assert_eq!(extent.appends[0].blocks.len(), 2);
     }
 
     #[test]
@@ -6503,7 +7271,12 @@ mod tests {
             ROOM,
         )
         .unwrap();
-        assert!(en.disk(DiskId::FIRST).unwrap().held.write().unwrap().extents[0].open_record);
+        assert!(
+            en.disk(DiskId::FIRST).unwrap().held.write().unwrap().extents[0]
+                .lock()
+                .unwrap()
+                .open_record
+        );
     }
 
     #[test]
@@ -6579,7 +7352,7 @@ mod tests {
         let disk = en.disk(DiskId::FIRST).unwrap();
         append(&en, 1, &line("keep"));
         let mut held = disk.held.write().unwrap();
-        let end = ELoff::of_number(held.extents[0].logical_end.number()).unwrap();
+        let end = ELoff::of_number(held.extents[0].lock().unwrap().logical_end.number()).unwrap();
         held.truncate(
             &en._daily_cache,
             &disk.extent_cache,
@@ -6612,7 +7385,7 @@ mod tests {
             _ => panic!("should have landed"),
         };
         let mut held = disk.held.write().unwrap();
-        let mid = held.extents[0].logical_end;
+        let mid = held.extents[0].lock().unwrap().logical_end;
         assert!(
             held.truncate(
                 &en._daily_cache,

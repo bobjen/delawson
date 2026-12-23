@@ -289,6 +289,8 @@ name = "delawson-en"
 version = "0.0.1"
 dependencies = [
  "delawson-common",
+ "delawson-pool",
+ "spookyhash",
 ]
 
 [[package]]

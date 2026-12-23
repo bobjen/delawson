@@ -10145,14 +10145,10 @@ impl Host for SN {
         let local_id = local_ids.map(|ids| ids.extent);
         let local_stage_id = local_stage_create;
         let disks = match action.op {
-            Op::SnEnDiskSync | Op::SnEnInstanceSync => {
+            Op::SnEnDiskSync => {
                 let en = match action.op {
                     Op::SnEnDiskSync => {
                         let command: EnDiskSyncCmd = raft::codec::decode(&action.fields)?;
-                        command.en
-                    }
-                    Op::SnEnInstanceSync => {
-                        let command: EnInstanceSyncCmd = raft::codec::decode(&action.fields)?;
                         command.en
                     }
                     _ => unreachable!(),
@@ -10165,7 +10161,11 @@ impl Host for SN {
                     .copied()
                     .collect()
             }
-            Op::SnCreateStage | Op::SnOpen | Op::SnSeal | Op::SnSealStream => {
+            Op::SnEnInstanceSync
+            | Op::SnCreateStage
+            | Op::SnOpen
+            | Op::SnSeal
+            | Op::SnSealStream => {
                 self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?.clone()
             }
             _ => Vec::new(),

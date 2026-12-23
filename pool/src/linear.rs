@@ -1,14 +1,17 @@
 //! Linear-hash bucket heads stored in a contiguous virtual array.
 //!
-//! The directory starts at at least 256 buckets and grows or shrinks in batches
-//! of 256. It grows above two items per bucket and shrinks when buckets outnumber
-//! items. Pool blocks are mapped into the directory's reserved virtual range
-//! as it grows. Items and their chain links remain owned by the caller.
+//! The directory starts at at least 256 buckets. `LinearHash` grows or shrinks
+//! in batches of 256; `ConcurrentLinearHash` resizes one bucket at a time. The
+//! load thresholds are shared. Pool blocks are mapped into the directory's
+//! reserved virtual range as it grows. Items and their chain links remain
+//! owned by the caller.
 use super::{Block, CHUNK_BYTES, ChunkPool, LockedItem, LockedPool, Mapping};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::ops::Index;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Mutex, RwLock, TryLockError};
 
 const BUCKET_GROUP: u64 = 256;
 const HEAD_BYTES: usize = std::mem::size_of::<u32>();
@@ -246,11 +249,11 @@ impl<'a> HashDir<'a> {
         unsafe { self.heads.base().add(bucket as usize).write(index) };
     }
 
-    /// Split one bucket group, letting the caller repartition each chain by bit.
-    /// The callback rewrites each old and new bucket pair in place.
-    fn grow_batch(&mut self, mut split_chain: impl FnMut(*mut u32, u64, u64, u64)) -> Result<()> {
+    /// Split one bucket, letting the caller repartition its chain by bit.
+    /// The callback rewrites this old and new bucket pair in place.
+    fn grow_one(&mut self, mut split_chain: impl FnMut(*mut u32, u64, u64, u64)) -> Result<()> {
         let old_buckets = self.buckets;
-        let new_buckets = old_buckets + BUCKET_GROUP;
+        let new_buckets = old_buckets + 1;
         if new_buckets > self.max_buckets {
             return Err(Error::new("linear-hash directory reached its item limit"));
         }
@@ -264,14 +267,10 @@ impl<'a> HashDir<'a> {
 
         let bit = 1u64 << old_level;
         let heads = self.heads.base();
-        for offset in 0..BUCKET_GROUP {
-            let old = old_split + offset;
-            let new = old_buckets + offset;
-            split_chain(heads, old, new, bit);
-        }
+        split_chain(heads, old_split, old_buckets, bit);
 
         self.buckets = new_buckets;
-        self.split = old_split + BUCKET_GROUP;
+        self.split = old_split + 1;
         if self.split == 1u64 << old_level {
             self.level += 1;
             self.split = 0;
@@ -279,42 +278,57 @@ impl<'a> HashDir<'a> {
         Ok(())
     }
 
-    /// Merge one bucket group into its partner buckets, then trim directory capacity.
-    fn shrink_batch(
-        &mut self,
-        mut merge_chain: impl FnMut(u64, u64, u32, u32) -> u32,
-    ) -> Result<()> {
-        if self.buckets < BUCKET_GROUP * 2 {
+    /// Split one bucket group. The batch form keeps the exclusive-lock table's
+    /// existing resize behavior; concurrent users can perform the same steps
+    /// individually while holding only the affected bucket locks.
+    fn grow_batch(&mut self, mut split_chain: impl FnMut(*mut u32, u64, u64, u64)) -> Result<()> {
+        for _ in 0..BUCKET_GROUP {
+            self.grow_one(&mut split_chain)?;
+        }
+        Ok(())
+    }
+
+    /// Merge the last bucket into its partner, then trim directory capacity.
+    fn shrink_one(&mut self, mut merge_chain: impl FnMut(u64, u64, u32, u32) -> u32) -> Result<()> {
+        if self.buckets <= BUCKET_GROUP {
             return Err(Error::new("linear-hash directory is at its minimum size"));
         }
         let old_buckets = self.buckets;
         let old_split = self.split;
         let (base, new_split) = if old_split == 0 {
             self.level -= 1;
-            ((1u64 << self.level) - 1, (1u64 << self.level) - BUCKET_GROUP)
+            ((1u64 << self.level) - 1, (1u64 << self.level) - 1)
         } else {
-            (old_split - 1, old_split - BUCKET_GROUP)
+            (old_split - 1, old_split - 1)
         };
-        for offset in 0..BUCKET_GROUP {
-            let removed = old_buckets - 1 - offset;
-            let removed_head = self.head(removed);
-            if removed_head == u32::MAX {
-                continue;
-            }
-            let partner = base - offset;
-            let partner_head = self.head(partner);
-            let head = merge_chain(partner, removed, partner_head, removed_head);
+        let removed = old_buckets - 1;
+        let removed_head = self.head(removed);
+        if removed_head != u32::MAX {
+            let partner_head = self.head(base);
+            let head = merge_chain(base, removed, partner_head, removed_head);
             if head != partner_head {
-                self.set_head(partner, head);
+                self.set_head(base, head);
             }
-            self.set_head(removed, u32::MAX);
         }
+        self.set_head(removed, u32::MAX);
 
-        self.buckets = old_buckets - BUCKET_GROUP;
+        self.buckets = old_buckets - 1;
         self.split = new_split;
         let new_cap = head_cap(self.buckets, self.max_buckets);
         if new_cap < self.head_capacity() {
             self.heads.truncate(new_cap)?;
+        }
+        Ok(())
+    }
+
+    /// Merge a bucket group. Kept for the exclusively locked table's batched
+    /// shrink path; the concurrent EN index can use `shrink_one` per lock step.
+    fn shrink_batch(
+        &mut self,
+        mut merge_chain: impl FnMut(u64, u64, u32, u32) -> u32,
+    ) -> Result<()> {
+        for _ in 0..BUCKET_GROUP {
+            self.shrink_one(&mut merge_chain)?;
         }
         Ok(())
     }
@@ -761,6 +775,305 @@ impl<T: LinearEntry, const A: usize, const L: usize> Index<&T::Key> for LinearHa
     fn index(&self, key: &T::Key) -> &Self::Output {
         self.get(key).expect("linear pool key is present")
     }
+}
+
+const CONCURRENT_STRIPES: usize = 512;
+
+/// A linear-hash index over entries owned by another stable slot pool.
+///
+/// Unlike [`LinearHash`], this type does not own or allocate entries. The
+/// caller supplies a stable array of initialized `T` slots and inserts their
+/// indexes. Bucket chains are protected by 512 striped locks. Resizing moves
+/// one bucket pair at a time; if either stripe is busy, the resize step is
+/// deferred until a later insert or remove.
+///
+/// Call `lookup` while the key's owning slot is protected from retirement. The
+/// callback runs under the bucket's shared lock, so it can safely acquire a
+/// slot handle before a concurrent remove unlinks the entry.
+pub struct ConcurrentLinearHash<T: LinearEntry> {
+    base: NonNull<T>,
+    heads_base: NonNull<u32>,
+    _mapping: Mapping,
+    buckets: AtomicU64,
+    len: AtomicU64,
+    max_items: u32,
+    max_buckets: u64,
+    stripes: Box<[RwLock<()>]>,
+    resize: Mutex<()>,
+    _entry: std::marker::PhantomData<T>,
+}
+
+// SAFETY: entry slots and bucket heads are stable. Chain links and heads are
+// accessed only under their bucket stripe; resize serializes split steps.
+unsafe impl<T: LinearEntry + Send> Send for ConcurrentLinearHash<T> {}
+unsafe impl<T: LinearEntry + Send + Sync> Sync for ConcurrentLinearHash<T> {}
+
+impl<T: LinearEntry> ConcurrentLinearHash<T> {
+    /// Create an index over a caller-owned, stable array of entry slots.
+    /// `max_items` bounds the number of linked entries; the caller owns slot
+    /// allocation, initialization, reference counting, and reclamation.
+    ///
+    /// # Safety
+    /// `base` must point to `max_items` aligned slots that remain allocated for
+    /// this index's lifetime. Every index passed to `insert` must identify a
+    /// live initialized `T`, and it must not be reused until `remove` returns.
+    pub unsafe fn new(base: NonNull<T>, max_items: u32) -> Result<Self> {
+        assert_eq!(T::LINK_NONE, u32::MAX, "ConcurrentLinearHash needs LINK_NONE = u32::MAX");
+        let max_items = max_items.max(1);
+        let max_buckets = batch_cap(u64::from(max_items)).max(BUCKET_GROUP);
+        let bytes = usize::try_from(max_buckets)
+            .ok()
+            .and_then(|count| count.checked_mul(HEAD_BYTES))
+            .ok_or_else(|| Error::new("concurrent linear-hash directory is too large"))?;
+        let mapping = Mapping::new(bytes, std::mem::align_of::<u32>())?;
+        let heads_base = mapping.base.cast::<u32>();
+        unsafe {
+            std::ptr::write_bytes(
+                heads_base.as_ptr().cast::<u8>(),
+                0xff,
+                BUCKET_GROUP as usize * HEAD_BYTES,
+            )
+        };
+        let stripes =
+            (0..CONCURRENT_STRIPES).map(|_| RwLock::new(())).collect::<Vec<_>>().into_boxed_slice();
+        Ok(Self {
+            base,
+            heads_base,
+            _mapping: mapping,
+            buckets: AtomicU64::new(BUCKET_GROUP),
+            len: AtomicU64::new(0),
+            max_items,
+            max_buckets,
+            stripes,
+            resize: Mutex::new(()),
+            _entry: std::marker::PhantomData,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn bucket_count(&self) -> u64 {
+        self.buckets.load(AtomicOrdering::Acquire)
+    }
+
+    /// Find a key and run `acquire` under the bucket read lock. Use this to
+    /// acquire an intrusive handle before a concurrent remove can recycle the
+    /// entry's slot.
+    pub fn lookup<R>(&self, key: &T::Key, acquire: impl FnOnce(u32) -> R) -> Option<R> {
+        let hash = T::hash(key);
+        loop {
+            let buckets = self.bucket_count();
+            let bucket = concurrent_bucket(hash, buckets);
+            let stripe = (bucket as usize) & (CONCURRENT_STRIPES - 1);
+            let _guard = self.stripes[stripe].read().expect("concurrent hash bucket");
+            if concurrent_bucket(hash, self.bucket_count()) != bucket {
+                continue;
+            }
+            let mut index = unsafe { *self.heads_base.as_ptr().add(bucket as usize) };
+            while index != T::LINK_NONE {
+                let item = unsafe { &*self.base.as_ptr().add(index as usize) };
+                match item.key().cmp(key) {
+                    Ordering::Less => index = item.next(),
+                    Ordering::Equal => return Some(acquire(index)),
+                    Ordering::Greater => return None,
+                }
+            }
+            return None;
+        }
+    }
+
+    /// Link an already-initialized caller-owned slot. Returns `false` if the
+    /// key already exists; the caller retains ownership of that slot.
+    pub fn insert(&self, index: u32, key: &T::Key) -> Result<bool> {
+        if index >= self.max_items {
+            return Err(Error::new("concurrent hash entry index exceeds its slot pool"));
+        }
+        let hash = T::hash(key);
+        loop {
+            let buckets = self.bucket_count();
+            let bucket = concurrent_bucket(hash, buckets);
+            let stripe = (bucket as usize) & (CONCURRENT_STRIPES - 1);
+            let _guard = self.stripes[stripe].write().expect("concurrent hash bucket");
+            if concurrent_bucket(hash, self.bucket_count()) != bucket {
+                continue;
+            }
+            let mut link = unsafe { self.heads_base.as_ptr().add(bucket as usize) };
+            let mut current = unsafe { *link };
+            while current != T::LINK_NONE {
+                let item = unsafe { &*self.base.as_ptr().add(current as usize) };
+                match item.key().cmp(key) {
+                    Ordering::Less => {
+                        link = unsafe { (*self.base.as_ptr().add(current as usize)).next_ptr() };
+                        current = item.next();
+                    }
+                    Ordering::Equal => return Ok(false),
+                    Ordering::Greater => break,
+                }
+            }
+            let len = self
+                .len
+                .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |len| {
+                    (len < u64::from(self.max_items)).then_some(len + 1)
+                })
+                .map_err(|_| Error::new("concurrent linear hash reached its item limit"))?
+                + 1;
+            let entry = unsafe { &mut *self.base.as_ptr().add(index as usize) };
+            if entry.key() != key {
+                self.len.fetch_sub(1, AtomicOrdering::AcqRel);
+                return Err(Error::new("concurrent hash key disagrees with its entry"));
+            }
+            entry.set_next(current);
+            unsafe { link.write(index) };
+            drop(_guard);
+            if len > self.bucket_count().saturating_mul(2) {
+                self.help_resize();
+            }
+            return Ok(true);
+        }
+    }
+
+    /// Unlink a key and return its caller-owned slot index. The caller may
+    /// release the slot after dropping any reference held by the hash entry.
+    pub fn remove(&self, key: &T::Key) -> Option<u32> {
+        let hash = T::hash(key);
+        loop {
+            let buckets = self.bucket_count();
+            let bucket = concurrent_bucket(hash, buckets);
+            let stripe = (bucket as usize) & (CONCURRENT_STRIPES - 1);
+            let _guard = self.stripes[stripe].write().expect("concurrent hash bucket");
+            if concurrent_bucket(hash, self.bucket_count()) != bucket {
+                continue;
+            }
+            let mut link = unsafe { self.heads_base.as_ptr().add(bucket as usize) };
+            let mut current = unsafe { *link };
+            while current != T::LINK_NONE {
+                let item = unsafe { &*self.base.as_ptr().add(current as usize) };
+                match item.key().cmp(key) {
+                    Ordering::Less => {
+                        link = unsafe { (*self.base.as_ptr().add(current as usize)).next_ptr() };
+                        current = item.next();
+                    }
+                    Ordering::Greater => return None,
+                    Ordering::Equal => {
+                        let next = item.next();
+                        unsafe { link.write(next) };
+                        unsafe {
+                            (&mut *self.base.as_ptr().add(current as usize)).set_next(T::LINK_NONE)
+                        };
+                        let len = self.len.fetch_sub(1, AtomicOrdering::AcqRel) - 1;
+                        drop(_guard);
+                        if self.bucket_count() > BUCKET_GROUP && self.bucket_count() > len {
+                            self.help_resize();
+                        }
+                        return Some(current);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
+    fn help_resize(&self) {
+        let _resize = match self.resize.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        let buckets = self.bucket_count();
+        let len = self.len();
+        if len > buckets.saturating_mul(2) {
+            self.split_one(buckets);
+        } else if buckets > BUCKET_GROUP && buckets > len {
+            self.merge_one(buckets);
+        }
+    }
+
+    fn split_one(&self, buckets: u64) {
+        if buckets >= self.max_buckets {
+            return;
+        }
+        let (level, split) = bucket_shape(buckets);
+        let old_bucket = split;
+        let new_bucket = buckets;
+        self.with_pair_write(old_bucket, new_bucket, || {
+            if self.bucket_count() != buckets {
+                return;
+            }
+            unsafe { self.heads_base.as_ptr().add(new_bucket as usize).write(T::LINK_NONE) };
+            split_chain::<T>(
+                self.heads_base.as_ptr(),
+                self.base,
+                old_bucket,
+                new_bucket,
+                1u64 << level,
+            );
+            self.buckets.store(buckets + 1, AtomicOrdering::Release);
+        });
+    }
+
+    fn merge_one(&self, buckets: u64) {
+        if buckets <= BUCKET_GROUP {
+            return;
+        }
+        let (level, split) = bucket_shape(buckets);
+        let (partner, new_split) = if split == 0 {
+            let level = level - 1;
+            ((1u64 << level) - 1, (1u64 << level) - 1)
+        } else {
+            (split - 1, split - 1)
+        };
+        let removed = buckets - 1;
+        self.with_pair_write(partner, removed, || {
+            if self.bucket_count() != buckets {
+                return;
+            }
+            let partner_head = unsafe { *self.heads_base.as_ptr().add(partner as usize) };
+            let removed_head = unsafe { *self.heads_base.as_ptr().add(removed as usize) };
+            let head = merge_chain::<T>(self.base, partner_head, removed_head);
+            unsafe {
+                self.heads_base.as_ptr().add(partner as usize).write(head);
+                self.heads_base.as_ptr().add(removed as usize).write(T::LINK_NONE);
+            }
+            debug_assert_eq!(bucket_shape(buckets - 1).1, new_split);
+            self.buckets.store(buckets - 1, AtomicOrdering::Release);
+        });
+    }
+
+    fn with_pair_write(&self, left: u64, right: u64, work: impl FnOnce()) {
+        let left = (left as usize) & (CONCURRENT_STRIPES - 1);
+        let right = (right as usize) & (CONCURRENT_STRIPES - 1);
+        let (first, second) = if left <= right { (left, right) } else { (right, left) };
+        let first_guard = match self.stripes[first].try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if first == second {
+            work();
+            drop(first_guard);
+            return;
+        }
+        let second_guard = match self.stripes[second].try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => {
+                drop(first_guard);
+                return;
+            }
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        work();
+        drop(second_guard);
+        drop(first_guard);
+    }
+}
+
+#[inline]
+fn concurrent_bucket(hash: u64, buckets: u64) -> u64 {
+    let (level, split) = bucket_shape(buckets);
+    let low = hash & ((1u64 << level) - 1);
+    if low < split { hash & ((1u64 << (level + 1)) - 1) } else { low }
 }
 
 fn split_chain<T: LinearEntry>(

@@ -1,13 +1,14 @@
 //! Per-disk EN checkpoint state.
 use super::*;
 
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
 
 pub(super) fn decode(
     data: &[u8],
     frame: u64,
+    disk_id: DiskId,
+    extent_store: Option<Arc<ExtentStore>>,
     stage: Option<Arc<journal::DiskFiles>>,
-    tree_pool: Option<Arc<common::btree::ExtentTreePool>>,
     journal_tree_pool: Option<Arc<common::btree::JournalExtentTreePool>>,
 ) -> Result<Extents> {
     let mut input = ReadCheckpoint { bytes: data, at: 0 };
@@ -15,18 +16,39 @@ pub(super) fn decode(
         return Err(Error::new("unsupported EN checkpoint state version"));
     }
     let extent_count = input.count("EN checkpoint extents")?;
-    let mut extents = Extents::with_tree_pools(tree_pool, journal_tree_pool);
+    let mut extents = Extents::with_indexes(journal_tree_pool, disk_id, extent_store);
     extents.stage = stage;
+    let mut saved_slots: HashMap<InstanceId, InstanceId> = HashMap::with_capacity(extent_count);
     for _ in 0..extent_count {
         input.op(Op::EnCkExtent)?;
+        let saved_slot = InstanceId::new(input.u32()?);
+        if DiskId::new(input.u16()?) != disk_id {
+            return Err(Error::new("EN checkpoint extent names a different disk"));
+        }
         let state = input.extent_state()?;
         let written = input.mark()?;
         let durable = input.mark()?;
-        let place = extents.apply_state(state)?;
+        let marks = Marks { written, durable };
+        let place = if saved_slot.is_none() {
+            extents.restore_tombstone(state, marks)?
+        } else {
+            let place = extents.apply_state(state)?;
+            extents.extents[place].lock().expect("extent").marks = marks;
+            place
+        };
         if place + 1 != extents.extents.len() {
             return Err(Error::new("duplicate extent in EN checkpoint"));
         }
-        extents.extents[place].lock().expect("extent").marks = Marks { written, durable };
+        match (saved_slot.is_none(), &extents.extents[place]) {
+            (true, ExtentCell::Retired(_)) => {}
+            (false, ExtentCell::Live(handle)) => {
+                let current_slot = handle.index;
+                if saved_slots.insert(saved_slot, current_slot).is_some() {
+                    return Err(Error::new("duplicate extent slot in EN checkpoint"));
+                }
+            }
+            _ => return Err(Error::new("EN checkpoint slot does not match extent state")),
+        }
     }
 
     let stage_count = input.count("EN checkpoint stages")?;
@@ -61,10 +83,16 @@ pub(super) fn decode(
     let append_count = input.count("EN checkpoint appends")?;
     for _ in 0..append_count {
         input.op(Op::EnCkAppend)?;
-        let place = input.u32()? as usize;
-        if place >= extents.extents.len() {
-            return Err(Error::new("EN checkpoint append has an invalid extent index"));
-        }
+        let saved_slot = InstanceId::new(input.u32()?);
+        let current_slot = saved_slots
+            .get(&saved_slot)
+            .copied()
+            .ok_or_else(|| Error::new("EN checkpoint append references an unknown extent slot"))?;
+        let place = extents
+            .extent_store
+            .as_ref()
+            .ok_or_else(|| Error::new("EN extent store is unavailable"))?
+            .local_place(current_slot);
         let offset = ECoff::new(input.u32()?);
         let logical = ELoff::new(input.u32()?);
         let first_record = ERoff::new(input.u32()?);
@@ -131,8 +159,14 @@ pub(super) fn decode(
     input.done()?;
 
     for cell in &extents.extents {
-        let extent = cell.lock().expect("extent");
-        extents.batch_index.lock().expect("EN warm-sync index").set(extent.sn_id, extent.id, frame);
+        if let ExtentCell::Live(handle) = cell {
+            let extent = handle.lock().expect("extent");
+            extents.batch_index.lock().expect("EN warm-sync index").set(
+                extent.sn_id,
+                extent.id,
+                frame,
+            );
+        }
     }
     extents.batch_index.lock().expect("EN warm-sync index").set_checkpoint_frame(frame);
     Ok(extents)
@@ -143,34 +177,40 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
     bytes.extend_from_slice(&VERSION.to_le_bytes());
     put_count(&mut bytes, extents.extents.len(), "EN checkpoint extents")?;
     for cell in &extents.extents {
-        let extent = cell.lock().expect("extent");
         bytes.extend_from_slice(&Op::EnCkExtent.code().to_le_bytes());
-        let key = (extent.sn_id, extent.id, extent.created);
-        put_extent_state(
-            &mut bytes,
-            ExtentState {
-                sn: extent.sn_id,
-                id: extent.id,
-                stage_id: extent.stage_id,
-                created: extent.created,
-                updated: extent.updated,
-                deletion: extent.deletion,
-                sealed: extent.sealed,
-                instance_flags: extent.instance_flags,
-                open_record: extent.open_record,
-                end: extent.end,
-                logical_end: extent.logical_end,
-                records: extent.records,
-                retain_until: extents
-                    .extras
-                    .lock()
-                    .expect("extent extras")
-                    .get(&key)
-                    .map_or(TimeSec::EPOCH, |extra| extra.retain_until),
-            },
-        );
-        put_mark(&mut bytes, extent.marks.written);
-        put_mark(&mut bytes, extent.marks.durable);
+        let (saved_slot, state, marks) = match cell {
+            ExtentCell::Live(handle) => {
+                let extent = handle.lock().expect("extent");
+                let key = (extent.sn_id, extent.id, extent.created);
+                let state = ExtentState {
+                    sn: extent.sn_id,
+                    id: extent.id,
+                    stage_id: extent.stage_id,
+                    created: extent.created,
+                    updated: extent.updated,
+                    deletion: extent.deletion,
+                    sealed: extent.sealed,
+                    instance_flags: extent.instance_flags,
+                    open_record: extent.open_record,
+                    end: extent.end,
+                    logical_end: extent.logical_end,
+                    records: extent.records,
+                    retain_until: extents
+                        .extras
+                        .lock()
+                        .expect("extent extras")
+                        .get(&key)
+                        .map_or(TimeSec::EPOCH, |extra| extra.retain_until),
+                };
+                (handle.index, state, extent.marks)
+            }
+            ExtentCell::Retired(retired) => (InstanceId::NONE, retired.state, retired.marks),
+        };
+        put_u32(&mut bytes, saved_slot.get());
+        bytes.extend_from_slice(&extents.disk_id.get().to_le_bytes());
+        put_extent_state(&mut bytes, state);
+        put_mark(&mut bytes, marks.written);
+        put_mark(&mut bytes, marks.durable);
     }
 
     let stage_rosters = extents.stage_rosters.read().expect("stage rosters");
@@ -202,11 +242,18 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
         }
     }
 
-    let append_count: usize =
-        extents.extents.iter().map(|cell| cell.lock().expect("extent").appends.len()).sum();
+    let append_count: usize = extents
+        .extents
+        .iter()
+        .filter_map(|cell| match cell {
+            ExtentCell::Live(handle) => Some(handle.lock().expect("extent").appends.len()),
+            ExtentCell::Retired(_) => None,
+        })
+        .sum();
     put_count(&mut bytes, append_count, "EN checkpoint appends")?;
-    for (place, cell) in extents.extents.iter().enumerate() {
-        let extent = cell.lock().expect("extent");
+    for cell in &extents.extents {
+        let ExtentCell::Live(handle) = cell else { continue };
+        let extent = handle.lock().expect("extent");
         for append in &extent.appends {
             if !append.written || append.stage.is_none() || append.scn.is_none() {
                 return Err(Error::new(
@@ -214,10 +261,7 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
                 ));
             }
             bytes.extend_from_slice(&Op::EnCkAppend.code().to_le_bytes());
-            put_u32(
-                &mut bytes,
-                u32::try_from(place).map_err(|_| Error::new("EN extent index exceeds u32"))?,
-            );
+            put_u32(&mut bytes, handle.index.get());
             put_u32(&mut bytes, append.offset.get());
             put_u32(&mut bytes, append.logical.get());
             put_u32(&mut bytes, append.first_record.get());
@@ -269,18 +313,40 @@ pub(super) fn encode(extents: &Extents) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn write_next(storage: &Arc<journal::DiskFiles>) -> Result<()> {
+pub(super) fn write_next(storage: &Arc<journal::DiskFiles>, disk_id: DiskId) -> Result<()> {
     let boundary = storage.rotate_for_checkpoint()?;
     let previous = storage.latest_checkpoint();
     let mut max_scn = previous.as_ref().and_then(|checkpoint| checkpoint.max_scn);
+    let records = storage.records_since_checkpoint(boundary.cursor)?;
+    let previous_count = previous.as_ref().map_or(0, |checkpoint| {
+        checkpoint
+            .data
+            .get(2..6)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte count")) as usize)
+            .unwrap_or(0)
+    });
+    let capacity = previous_count
+        .saturating_add(records.len())
+        .saturating_add(1)
+        .min(ExtentId::NONE.get() as usize) as u32;
+    // Replaying a checkpoint must not collide with the live EN's entries for
+    // these same persistent identities, so build its temporary slot map apart.
+    let extent_store = Arc::new(ExtentStore::with_capacity(capacity)?);
     let mut state = if let Some(previous) = previous {
-        decode(&previous.data, previous.frame, Some(Arc::clone(storage)), None, None)?
+        decode(
+            &previous.data,
+            previous.frame,
+            disk_id,
+            Some(extent_store),
+            Some(Arc::clone(storage)),
+            None,
+        )?
     } else {
-        let mut empty = Extents::new();
+        let mut empty = Extents::with_indexes(None, disk_id, Some(Arc::clone(&extent_store)));
         empty.stage = Some(Arc::clone(storage));
         empty
     };
-    for record in storage.records_since_checkpoint(boundary.cursor)? {
+    for record in records {
         if max_scn.is_none_or(|max| record.scn.compare(max).is_gt()) {
             max_scn = Some(record.scn);
         }

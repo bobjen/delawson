@@ -143,6 +143,9 @@ id!(RangeId, u64, "a range");
 id!(ObjectId, "an object");
 id!(StreamId, "a stream");
 id!(ExtentId, "an extent");
+// A process-local EN slot for an extent instance. Checkpoints store this slot
+// beside the persistent disk/SN/extent identity, then remap it on load.
+id!(InstanceId, "an EN instance slot");
 id!(StageId, u32, "a staging area");
 
 #[cfg(test)]

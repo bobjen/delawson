@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 mod segmented;
 pub use segmented::*;
 mod linear;
-pub use linear::{LinearEntry, LinearHash};
+pub use linear::{ConcurrentLinearHash, LinearEntry, LinearHash};
 mod bitmap;
 pub use bitmap::*;
 mod delayed;
