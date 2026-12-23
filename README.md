@@ -152,9 +152,10 @@ Will DeLawson get used? I don't know. But even if it doesn't, it serves as a dem
 Implementation in progress. See [DESIGN.md](DESIGN.md) for the architecture. Github issues are
 being used to track bugs I didn't want to address quite yet. For the standard 
 20-million-object ObjectInfo/BatchObjectInfo benchmark, see [BENCHMARKS.md](BENCHMARKS.md).
-On a single 16-core machine running all processes, batch object creation can do 710K/sec, 
+On a single 16-core machine running all processes, batch empty object creation can do 710K/sec, 
 object info can do 83K/sec, and batch object info can do 525K/sec. That's parallel throughput,
-not serial.
+not serial. 1-byte object creation/seal is currently 10K/sec, 10KB incompressible objects 
+are 5K/sec (50MB/sec), 1MB all-zero objects (very compressible) are 4K/sec (4GB/sec logical).
 
 ```sh
 scripts/start-laws              # build debug, start every process in the roster
