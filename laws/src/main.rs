@@ -367,6 +367,13 @@ enum Cmd {
         /// Create each object with one nonempty append that seals it.
         #[arg(long)]
         append_and_seal: bool,
+        /// Payload bytes for --append-and-seal. Contents are generated per object
+        /// from the client thread's RNG and are poorly compressible.
+        #[arg(long, default_value_t = 9)]
+        payload_bytes: usize,
+        /// Fill --append-and-seal payloads with zero bytes instead of random data.
+        #[arg(long)]
+        zero_payload: bool,
         #[arg(long, default_value_t = 16)]
         clients: usize,
         /// Requests in flight per client.
@@ -890,6 +897,8 @@ fn run(cli: Cli) -> Result<()> {
             objects,
             batch,
             append_and_seal,
+            payload_bytes,
+            zero_payload,
             clients,
             depth,
             prefix,
@@ -901,6 +910,8 @@ fn run(cli: Cli) -> Result<()> {
                 objects: *objects,
                 batch: *batch,
                 append_and_seal: *append_and_seal,
+                payload_bytes: *payload_bytes,
+                zero_payload: *zero_payload,
                 clients: *clients,
                 depth: *depth,
                 prefix: prefix.clone(),
@@ -928,6 +939,8 @@ fn run(cli: Cli) -> Result<()> {
                 objects: *objects,
                 batch: *batch,
                 append_and_seal: false,
+                payload_bytes: 0,
+                zero_payload: false,
                 clients: *clients,
                 depth: *depth,
                 prefix: prefix.clone(),
@@ -1154,6 +1167,8 @@ struct Objects {
     objects: u64,
     batch: usize,
     append_and_seal: bool,
+    payload_bytes: usize,
+    zero_payload: bool,
     clients: usize,
     depth: usize,
     prefix: String,
@@ -1193,15 +1208,16 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
     if plan.append_and_seal && plan.batch != 1 {
         return Err(Error::new("--append-and-seal requires --batch 1"));
     }
-    // Line-framed, which is what a benchmark of creating objects wants: a framing
-    // is not what it is measuring, and every object needs one.
-    let (kind, width) = Framing::Lf.wire();
-    let append_template = if plan.append_and_seal {
-        let block = frame(Framing::Lf, b"benchmark")?;
-        Some(append_parts(Framing::Lf, &block)?)
-    } else {
-        None
-    };
+    if plan.append_and_seal && plan.payload_bytes == 0 {
+        return Err(Error::new("--payload-bytes must be positive with --append-and-seal"));
+    }
+    if plan.zero_payload && !plan.append_and_seal {
+        return Err(Error::new("--zero-payload requires --append-and-seal"));
+    }
+    // Byte framing avoids terminator restrictions for generated payloads. Keep
+    // the existing line framing for object-only creation.
+    let framing = if plan.append_and_seal { Framing::Bytes } else { Framing::Lf };
+    let (kind, width) = framing.wire();
     let addr = target.address;
     let identity = target.identity.clone();
     let shared = Arc::new(messaging.clone());
@@ -1212,9 +1228,15 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
         .map(|client| {
             let identity = identity.clone();
             let (messaging, prefix) = (Arc::clone(&shared), plan.prefix.clone());
-            let (batch, depth, keyed, timeout, append_and_seal) =
-                (plan.batch, plan.depth, plan.keyed, plan.timeout, plan.append_and_seal);
-            let append_template = append_template.clone();
+            let (batch, depth, keyed, timeout, append_and_seal, payload_bytes, zero_payload) = (
+                plan.batch,
+                plan.depth,
+                plan.keyed,
+                plan.timeout,
+                plan.append_and_seal,
+                plan.payload_bytes,
+                plan.zero_payload,
+            );
             let mine: Vec<u64> = ((client as u64)..batches).step_by(plan.clients).collect();
             std::thread::spawn(move || -> Result<(u64, Tally)> {
                 let mut conn = Conn::open(addr, &identity, timeout, &messaging)?;
@@ -1228,14 +1250,24 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                         at += 1;
                         let request = if append_and_seal {
                             let name = format!("{prefix}{first}");
-                            let parts = append_template.as_ref().expect("append template");
+                            let mut record = vec![0; payload_bytes];
+                            if !zero_payload {
+                                random::thread_fill_bytes(&mut record);
+                                // Give every random payload a distinct object-number
+                                // tag; the remaining bytes come from this thread's RNG.
+                                if record.len() >= 8 {
+                                    record[..8].copy_from_slice(&first.to_le_bytes());
+                                }
+                            }
+                            let block = frame(framing, &record)?;
+                            let parts = append_parts(framing, &block)?;
                             let mut payload = common::StructWriter::new();
                             payload.text(&name);
                             expecting(&None)?.write(&mut payload);
                             payload.number_u8(kind);
                             payload.number_u32(width);
                             payload.number_u32(parts.len() as u32);
-                            for (holds, stored, _) in parts {
+                            for (holds, stored, _) in &parts {
                                 holds.write(&mut payload);
                                 payload.number_u64(0);
                                 payload.bytes(stored);

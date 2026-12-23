@@ -107,6 +107,11 @@ pub fn thread_u64() -> u64 {
     THREAD_RNG.with(|rng| rng.borrow_mut().next_u64())
 }
 
+/// Fill bytes from a generator owned by the calling thread.
+pub fn thread_fill_bytes(buf: &mut [u8]) {
+    THREAD_RNG.with(|rng| rng.borrow_mut().fill_bytes(buf));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
