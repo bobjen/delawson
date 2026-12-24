@@ -23,7 +23,7 @@ aegis = "0.9.15"
 crc64-nvme.workspace = true
 hkdf = "0.12.4"
 libc = "0.2.189"
-lz4_flex = "0.14.0"
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-decode", "frame", "checked-decode"] }
 zstd = "0.13.3"
 serde.workspace = true
 sha2 = "0.10.8"
