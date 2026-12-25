@@ -17597,16 +17597,24 @@ extent, and ObjectInfo does give enough information to deduce offset within an e
 
 So the mechanism is available and consistent; it is the compression cost in §17.26.2's first row that argues against reaching for it.
 
-### 17.27 Decided: inline while the data is smaller than the reference to it
+### 17.27 Deferred: compare the complete inline representation with the reference
 
 **Bob, 2026-08-20**: *"It's easiest then to inline only if the data is smaller than the stream range
 reference, and not worry about how frequently the metadata is loaded."*
 
 > ### `inline ⟺ n < R`
 
-**§17.25.6 derived `n* = R·(1 + E·G/(f·r))`; this is that formula's limit, and taking the limit is the
-decision.** The residency fraction *f* does not have to be measured, so §16.154 closes — tombstoned
-rather than deleted, so nothing after it moves — and #104 with it.
+**Here, *n* must be the size of the complete inline representation, not just the user's payload.** The
+56-byte budget has to include the data headers and framing, the CRC, and encryption overhead (including
+its authentication tag), as well as any other per-object bytes. A 56-byte reference is the total budget
+available for that representation; it does not imply that a 56-byte plaintext payload can be inlined.
+
+Inline objects are deferred until their representation and full cost are designed. We may decide not to
+implement them at all. This section gives a possible cutoff rule, not a commitment to build the feature.
+
+**§17.25.6 derived `n* = R·(1 + E·G/(f·r))`; this is that formula's limit.** The residency fraction *f*
+does not have to be measured for the theoretical rule, so §16.154 closes — tombstoned rather than
+deleted, so nothing after it moves — and #104 with it.
 
 #### 17.27.1 The error is one-sided, which is why the limit is safe to take
 
@@ -17616,8 +17624,8 @@ rather than deleted, so nothing after it moves — and #104 with it.
 | | |
 |---|---|
 | `n < R` **under**-inlines | by at most the correction — 0.1% when metadata is always resident, 12% at one part in a hundred, and materially only when metadata is nearly always cold |
-| what under-inlining costs | a 56-byte range record pointing at an object slightly smaller than 56 bytes |
-| what **over**-inlining would cost | user bytes in RAM-backed metadata at **~5,000×** disk (§12.2) |
+| what under-inlining costs | a 56-byte range record pointing at a value whose full inline representation is slightly smaller than 56 bytes |
+| what **over**-inlining would cost | the full inline representation in RAM-backed metadata at **~5,000×** disk (§12.2) |
 
 **So the rule errs in the direction where a mistake is cheap**, and the expensive mistake is
 unreachable by construction. That is the whole argument for taking a limit rather than measuring.
