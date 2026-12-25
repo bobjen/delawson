@@ -6180,16 +6180,15 @@ mod tests {
     fn shared_stream_metadata_and_reference_rollback() {
         let dn = DN::new(testing::dn_config(), DnId::FIRST, RangeId::FIRST);
         let id = dn.reserve_stream().unwrap();
-        assert_eq!(id, StreamId::FIRST);
         dn.install_stream(held(id.get(), 0, Some(12)));
         dn.retain_streams(&[id, id]).unwrap();
         {
             let mut table = dn.streams_mut();
-            assert_eq!(table.len(), 1);
-            assert_eq!(counts(&dn, &table[0]).1, 3);
-            table[0].extents = ExtentId::new(2);
-            table[0].logical = SLoff::new(100);
-            table[0].compressed = SCoff::new(80);
+            assert_eq!(table.len(), id.get() as usize + 1);
+            assert_eq!(counts(&dn, &table[id.get() as usize]).1, 3);
+            table[id.get() as usize].extents = ExtentId::new(2);
+            table[id.get() as usize].logical = SLoff::new(100);
+            table[id.get() as usize].compressed = SCoff::new(80);
         }
         let mut first = grown();
         first.streams = vec![id];
@@ -6202,7 +6201,7 @@ mod tests {
         // A failed concat gives back every repeated reference it acquired.
         install_object(&dn, "/failed", second);
         dn.fail_concat("/failed", id, Resp::error(Status::Internal, "test"));
-        assert_eq!(counts(&dn, &dn.streams()[0]).1, 1);
+        assert_eq!(counts(&dn, &dn.streams()[id.get() as usize]).1, 1);
     }
 
     #[test]
@@ -6303,7 +6302,7 @@ mod tests {
         payload.stream_id(stream);
         done.write(&mut payload);
         let request = Req::new(Op::ExtendObject).structure(payload);
-        assert_eq!(extension(&request).unwrap(), ("/x".to_string(), stream, done));
+        assert_eq!(extension(&request).unwrap(), ("/x".to_string(), stream, done, None));
     }
 
     #[test]

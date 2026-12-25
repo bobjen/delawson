@@ -41,6 +41,26 @@ pub fn continuing(so_far: u64, bytes: &[u8]) -> u64 {
     crc().compute(bytes, so_far)
 }
 
+/// Combine CRCs of adjacent pieces without rereading their bytes. Each item is
+/// `(piece_crc, piece_length)` and the result is the CRC of their concatenation.
+pub fn concatenate(pieces: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let mut combined_crc = 0;
+    let mut combined_len = 0;
+    for (piece_crc, piece_len) in pieces {
+        combined_crc = crc().concat(
+            0,
+            0,
+            combined_crc,
+            combined_len,
+            0,
+            piece_crc,
+            piece_len,
+        );
+        combined_len += piece_len;
+    }
+    combined_crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

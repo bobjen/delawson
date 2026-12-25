@@ -1458,7 +1458,7 @@ pub struct AppendBlock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendPiece {
     pub holds: crate::block::Holds,
-    /// CRC of uncompressed user-format bytes; hidden Bytes length prefixes are excluded.
+    /// CRC of the uncompressed user-format bytes.
     pub crc: u64,
     pub bytes: Vec<u8>,
 }

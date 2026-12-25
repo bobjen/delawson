@@ -4,14 +4,11 @@
 //! an EN stores it and hands it back, and the reader that decompresses it is the
 //! same client that compressed it. So compression is not a stage in a pipeline of
 //! machines — it is a representation the data is in from the moment it leaves the
-//! writer's buffer until it reaches a reader's. The `bytes` framing is an exception:
-//! the client wraps each append as a length-prefixed record before compression. FE
-//! passes that representation unchanged and decodes it for logical-byte reads.
+//! writer's buffer until it reaches a reader's. The `bytes` framing stores the raw
+//! append block; its logical length and one-record count travel in metadata.
 //!
-//! **Not in place.** The original buffer survives compression so that it can be
-//! checked against the CRC afterwards, which is what catches a corruption that
-//! happened before or during the compression itself. Compressing over the top of
-//! the evidence would make that check impossible.
+//! **Not in place.** Compression leaves the caller's bytes intact. If compression
+//! does not save space, those original bytes are copied into the stored block.
 //!
 //! ⚠️ **A compressed block is opaque below the client.** Nothing between the writer
 //! and the reader can see records in it, count them, or find a boundary — so what a
@@ -45,6 +42,20 @@ pub struct Holds {
 }
 
 impl Holds {
+    /// Build metadata from a framing pass that already counted records and payload
+    /// bytes, avoiding a second walk over the same piece.
+    pub fn from_measurement(
+        logical: u64,
+        records: u64,
+        user_compressed_len: usize,
+    ) -> Result<Holds> {
+        Ok(Holds {
+            compressed: ECoff::of_len(user_compressed_len + APPEND_OVERHEAD)?,
+            logical: ELoff::of_number(logical)?,
+            records: ERoff::of_number(records)?,
+        })
+    }
+
     pub fn write(&self, payload: &mut StructWriter) {
         payload.nested(crate::wire::Op::AppendBlock, |payload| {
             payload.ecoff(self.compressed);
@@ -73,9 +84,7 @@ impl Holds {
     ) -> Result<Holds> {
         let (records, _) = framing.advance(open, block)?;
         let logical = ELoff::of_number(framing.canonical_size(open, block)?)?;
-        let records = ERoff::of_number(records)?;
-        let compressed = ECoff::of_len(user_compressed_len + APPEND_OVERHEAD)?;
-        Ok(Holds { compressed, logical, records })
+        Holds::from_measurement(logical.number(), records, user_compressed_len)
     }
 }
 

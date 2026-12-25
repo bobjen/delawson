@@ -320,7 +320,7 @@ pub struct Extents {
     /// cluster sets it low so that a stream sealing is the common path.
     pub per_stream: usize,
     /// Maximum payload bytes in a single append, bounded above by ELoff::MAX.
-    /// Framed bytes are also capped at this value plus one four-byte prefix.
+    /// A framed block is also capped at this value plus one four-byte record prefix.
     /// Default is 32 MiB (33,554,432 bytes).
     #[serde(default = "default_max_append_bytes")]
     pub max_append_bytes: u32,

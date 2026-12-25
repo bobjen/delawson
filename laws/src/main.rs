@@ -374,6 +374,12 @@ enum Cmd {
         /// Fill --append-and-seal payloads with zero bytes instead of random data.
         #[arg(long)]
         zero_payload: bool,
+        /// Supply the whole payload's expected CRC64 (decimal or 0x-prefixed hex).
+        #[arg(long)]
+        crc: Option<String>,
+        /// Explicitly verify the supplied whole-payload CRC.
+        #[arg(long)]
+        verify_crc: bool,
         #[arg(long, default_value_t = 16)]
         clients: usize,
         /// Requests in flight per client.
@@ -429,18 +435,23 @@ enum Cmd {
         src: Vec<String>,
     },
 
-    /// Append a record to an unkeyed object, creating it if it is not there.
+    /// Append already-framed records to an unkeyed object, creating it if it is not there.
     Append {
         path: String,
-        /// The object's framing, used to frame this record and to make the object
+        /// The object's framing, used to validate this buffer and to make the object
         /// if it does not exist yet.
         #[arg(long, default_value = "lf")]
         framing: String,
-        /// Send a CRC of each uncompressed user-format piece, which is the store's
-        /// promise back that what it holds is what was sent. Storage-only framing
-        /// such as the hidden Bytes length is not included.
+        /// Require this many records in the supplied framed buffer. It is always validated
+        /// and counted according to its framing; this checks the caller's count against that result.
         #[arg(long)]
-        crc: bool,
+        records: Option<u64>,
+        /// Supply the buffer's expected CRC64 (decimal or 0x-prefixed hex).
+        #[arg(long)]
+        crc: Option<String>,
+        /// Calculate the whole-buffer CRC and compare it with --crc before sending.
+        #[arg(long)]
+        verify_crc: bool,
         /// The object this must still be, as `RANGE:ID:SECOND` from `object-info`. Without
         /// it the path names whatever it points at now, which is what a path means — with
         /// it, a path that was repointed answers "that object was replaced" instead of
@@ -462,6 +473,15 @@ enum Cmd {
         path: String,
         #[arg(long, default_value = "nul")]
         framing: String,
+        /// Require this many records in the supplied framed block.
+        #[arg(long)]
+        records: Option<u64>,
+        /// Supply the block's expected CRC64 (decimal or 0x-prefixed hex).
+        #[arg(long)]
+        crc: Option<String>,
+        /// Calculate the block CRC and compare it with --crc before sending.
+        #[arg(long)]
+        verify_crc: bool,
         #[arg(long)]
         file: PathBuf,
         /// Return the append receipt and metadata instead of status only.
@@ -650,20 +670,87 @@ struct Body {
 }
 
 impl Body {
-    fn bytes(&self) -> Result<Vec<u8>> {
+    fn bytes(&self) -> Result<std::borrow::Cow<'_, [u8]>> {
         use common::Context;
         use std::io::Read;
         match (&self.data, &self.file) {
             (Some(_), Some(_)) => Err(Error::new("--data and --file are exclusive")),
-            (Some(data), None) => Ok(data.as_bytes().to_vec()),
-            (None, Some(path)) => std::fs::read(path).context(path.display()),
+            (Some(data), None) => Ok(std::borrow::Cow::Borrowed(data.as_bytes())),
+            (None, Some(path)) => {
+                std::fs::read(path).context(path.display()).map(std::borrow::Cow::Owned)
+            }
             (None, None) => {
                 let mut bytes = Vec::new();
                 std::io::stdin().read_to_end(&mut bytes)?;
-                Ok(bytes)
+                Ok(std::borrow::Cow::Owned(bytes))
             }
         }
     }
+}
+
+fn parse_crc(expected: Option<&str>) -> Result<Option<u64>> {
+    let Some(expected) = expected else { return Ok(None) };
+    let parsed =
+        if let Some(hex) = expected.strip_prefix("0x").or_else(|| expected.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)
+        } else {
+            expected.parse::<u64>()
+        }
+        .map_err(|_| {
+            Error::new("CRC must be an unsigned decimal value or 0x-prefixed hexadecimal value")
+        })?;
+    Ok(Some(parsed))
+}
+
+fn verify_append_crc(
+    bytes: &[u8],
+    expected: Option<u64>,
+    verify: bool,
+    parts: &[(Holds, Vec<u8>, u64, u64)],
+) -> Result<()> {
+    if verify && expected.is_none() {
+        return Err(Error::new("--verify-crc requires --crc"));
+    }
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let actual = if parts.len() > 1 {
+        common::crc::concatenate(parts.iter().map(|(_, _, piece_crc, byte_len)| {
+            (*piece_crc, *byte_len)
+        }))
+    } else if verify {
+        common::crc::of(bytes)
+    } else {
+        return Ok(());
+    };
+    if expected != actual {
+        return Err(Error::new(format!(
+            "supplied CRC {expected:#018x} does not match calculated CRC {actual:#018x}"
+        )));
+    }
+    Ok(())
+}
+
+fn piece_record_count(parts: &[(Holds, Vec<u8>, u64, u64)]) -> Result<u64> {
+    parts.iter().try_fold(0u64, |count, (holds, _, _, _)| {
+        count
+            .checked_add(holds.records.number())
+            .ok_or_else(|| Error::new("append record count overflow"))
+    })
+}
+
+fn check_record_count(actual: u64, expected: Option<u64>) -> Result<()> {
+    if actual == 0 {
+        return Err(Error::new("append buffer contains no records"));
+    }
+    if let Some(expected) = expected
+        && expected != actual
+    {
+        return Err(Error::new(format!(
+            "append buffer contains {actual} records, not the requested {expected}"
+        )));
+    }
+    Ok(())
 }
 
 fn main() {
@@ -899,6 +986,8 @@ fn run(cli: Cli) -> Result<()> {
             append_and_seal,
             payload_bytes,
             zero_payload,
+            crc,
+            verify_crc,
             clients,
             depth,
             prefix,
@@ -912,6 +1001,8 @@ fn run(cli: Cli) -> Result<()> {
                 append_and_seal: *append_and_seal,
                 payload_bytes: *payload_bytes,
                 zero_payload: *zero_payload,
+                crc: parse_crc(crc.as_deref())?,
+                verify_crc: *verify_crc,
                 clients: *clients,
                 depth: *depth,
                 prefix: prefix.clone(),
@@ -941,6 +1032,8 @@ fn run(cli: Cli) -> Result<()> {
                 append_and_seal: false,
                 payload_bytes: 0,
                 zero_payload: false,
+                crc: None,
+                verify_crc: false,
                 clients: *clients,
                 depth: *depth,
                 prefix: prefix.clone(),
@@ -1169,6 +1262,8 @@ struct Objects {
     append_and_seal: bool,
     payload_bytes: usize,
     zero_payload: bool,
+    crc: Option<u64>,
+    verify_crc: bool,
     clients: usize,
     depth: usize,
     prefix: String,
@@ -1214,6 +1309,12 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
     if plan.zero_payload && !plan.append_and_seal {
         return Err(Error::new("--zero-payload requires --append-and-seal"));
     }
+    if (plan.crc.is_some() || plan.verify_crc) && !plan.append_and_seal {
+        return Err(Error::new("--crc and --verify-crc require --append-and-seal"));
+    }
+    if plan.verify_crc && plan.crc.is_none() {
+        return Err(Error::new("--verify-crc requires --crc"));
+    }
     // Byte framing avoids terminator restrictions for generated payloads. Keep
     // the existing line framing for object-only creation.
     let framing = if plan.append_and_seal { Framing::Bytes } else { Framing::Lf };
@@ -1228,7 +1329,17 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
         .map(|client| {
             let identity = identity.clone();
             let (messaging, prefix) = (Arc::clone(&shared), plan.prefix.clone());
-            let (batch, depth, keyed, timeout, append_and_seal, payload_bytes, zero_payload) = (
+            let (
+                batch,
+                depth,
+                keyed,
+                timeout,
+                append_and_seal,
+                payload_bytes,
+                zero_payload,
+                supplied_crc,
+                verify_crc,
+            ) = (
                 plan.batch,
                 plan.depth,
                 plan.keyed,
@@ -1236,6 +1347,8 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                 plan.append_and_seal,
                 plan.payload_bytes,
                 plan.zero_payload,
+                plan.crc,
+                plan.verify_crc,
             );
             let mine: Vec<u64> = ((client as u64)..batches).step_by(plan.clients).collect();
             std::thread::spawn(move || -> Result<(u64, Tally)> {
@@ -1259,17 +1372,17 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                                     record[..8].copy_from_slice(&first.to_le_bytes());
                                 }
                             }
-                            let block = frame(framing, &record)?;
-                            let parts = append_parts(framing, &block)?;
+                            let parts = append_parts(framing, &record, supplied_crc)?;
+                            verify_append_crc(&record, supplied_crc, verify_crc, &parts)?;
                             let mut payload = common::StructWriter::new();
                             payload.text(&name);
                             expecting(&None)?.write(&mut payload);
                             payload.number_u8(kind);
                             payload.number_u32(width);
                             payload.number_u32(parts.len() as u32);
-                            for (holds, stored, _) in &parts {
+                            for (holds, stored, piece_crc, _) in &parts {
                                 holds.write(&mut payload);
-                                payload.number_u64(0);
+                                payload.number_u64(if supplied_crc.is_some() { *piece_crc } else { 0 });
                                 payload.bytes(stored);
                             }
                             AppendFlags::SEAL.write(&mut payload);
@@ -1379,14 +1492,16 @@ fn create_one_extent(
     messaging: &Messaging,
 ) -> Result<()> {
     let mut conn = Conn::open(target.address, &target.identity, timeout, messaging)?;
-    let append = Cmd::Append {
+        let append = Cmd::Append {
         path: path.to_string(),
         framing: "lf".to_string(),
-        crc: false,
+        records: Some(1),
+        crc: None,
+        verify_crc: false,
         expect: None,
         return_metadata: false,
         flags: MutFlags::default(),
-        body: Body { data: Some("benchmark".to_string()), file: None },
+        body: Body { data: Some("benchmark\n".to_string()), file: None },
     };
     let answer = conn.call(&build(&append)?)?;
     if answer.status != Status::Ok {
@@ -1629,73 +1744,64 @@ fn info_once(target: &Target, plan: &Objects, messaging: &Messaging, flags: u64)
     Ok(asked as f64 / seconds)
 }
 
-/// Frame one record, and refuse data the framing cannot carry.
-///
-/// This is the only place that holds a record *as a record* before it becomes a
-/// byte stream. After this a stray terminator is not a violation anybody can
-/// detect — it is simply two records — so the check belongs here or nowhere.
-///
-/// Framing here also means what the client sends always ends on a record boundary,
-/// which is what keeps a writer clear of the awkward corners around sealing.
-fn frame(framing: Framing, record: &[u8]) -> Result<Vec<u8>> {
-    let mark: &[u8] = match framing {
-        Framing::Bytes => return Ok(record.to_vec()),
-        Framing::Nul => &[0],
-        Framing::Lf => b"\n",
-        Framing::CrLf => b"\r\n",
-        Framing::Fixed(width) => {
-            if record.len() != width as usize {
-                return Err(Error::new(format!(
-                    "a fixed:{width} record is {width} bytes, and that one is {}",
-                    record.len()
-                )));
-            }
-            return Ok(record.to_vec());
-        }
-        Framing::Length => {
-            let length = u32::try_from(record.len())
-                .map_err(|_| Error::new("a record longer than a length field can say"))?;
-            let mut framed = length.to_le_bytes().to_vec();
-            framed.extend_from_slice(record);
-            return Ok(framed);
-        }
-    };
-    if record.windows(mark.len()).any(|window| window == mark) {
-        return Err(Error::new(format!(
-            "{framing} records cannot contain their terminator, and that one does"
-        )));
-    }
-    let mut framed = record.to_vec();
-    framed.extend_from_slice(mark);
-    Ok(framed)
-}
-
 /// Prepare one logical append as independently readable pieces. Bytes framing is
-/// wrapped as one length-prefixed record before compression; other framings may be
-/// split at record boundaries to fit EN's one-megabyte read unit.
-fn append_parts(framing: Framing, block: &[u8]) -> Result<Vec<(Holds, Vec<u8>, u64)>> {
-    if framing == Framing::Bytes {
-        let length = u32::try_from(block.len())
-            .map_err(|_| Error::new("a bytes append is longer than a length field can say"))?;
-        let mut framed = Vec::with_capacity(block.len().saturating_add(4));
-        framed.extend_from_slice(&length.to_le_bytes());
-        framed.extend_from_slice(block);
-        let stored = squeeze(Compress::Lz4, &framed).unwrap_or_else(|| framed.clone());
-        return Ok(vec![(
-            Holds::of(Framing::Length, b"", &framed, stored.len())?,
-            stored,
-            common::crc::of(&framed[4..]),
-        )]);
-    }
+/// stored raw because its logical length is in metadata; a large Bytes record may span
+/// pieces, with only the final piece completing the record. Other framings split at
+/// record boundaries to fit EN's one-megabyte read unit.
+fn append_parts(
+    framing: Framing,
+    block: &[u8],
+    supplied_crc: Option<u64>,
+) -> Result<Vec<(Holds, Vec<u8>, u64, u64)>> {
     const COMPRESSED_TARGET: usize = 1 << 20;
+    if framing == Framing::Bytes {
+        let raw_target = COMPRESSED_TARGET.saturating_sub(APPEND_OVERHEAD);
+        if raw_target == 0 {
+            return Err(Error::new("append overhead exceeds the one-megabyte piece limit"));
+        }
+        let chunks: Vec<&[u8]> = if block.is_empty() {
+            vec![block]
+        } else {
+            block.chunks(raw_target).collect()
+        };
+        let multiple = chunks.len() > 1;
+        let mut parts = Vec::with_capacity(chunks.len());
+        let count = chunks.len();
+        for (index, plain) in chunks.into_iter().enumerate() {
+            let last = index + 1 == count;
+            let stored = squeeze(Compress::Lz4, plain).unwrap_or_else(|| plain.to_vec());
+            let piece_crc = if !multiple {
+                supplied_crc.unwrap_or_else(|| common::crc::of(plain))
+            } else {
+                common::crc::of(plain)
+            };
+            parts.push((
+                Holds::from_measurement(plain.len() as u64, u64::from(last), stored.len())?,
+                stored,
+                piece_crc,
+                plain.len() as u64,
+            ));
+        }
+        return Ok(parts);
+    }
     let logical_target = estimated_logical_target(block, COMPRESSED_TARGET);
     if block.len() > logical_target && likely_fits(block, COMPRESSED_TARGET) {
         let stored = squeeze(Compress::Lz4, block).unwrap_or_else(|| block.to_vec());
         if stored.len() + APPEND_OVERHEAD <= COMPRESSED_TARGET {
+            let (records, used, logical) = framing.measure_with_logical(block);
+            if used != block.len() {
+                return Err(Error::new(format!(
+                    "{} bytes end {} bytes into a record",
+                    block.len(),
+                    block.len() - used
+                )));
+            }
+            let piece_crc = supplied_crc.unwrap_or_else(|| common::crc::of(block));
             return Ok(vec![(
-                Holds::of(framing, b"", block, stored.len())?,
+                Holds::from_measurement(logical, records, stored.len())?,
                 stored,
-                common::crc::of(block),
+                piece_crc,
+                block.len() as u64,
             )]);
         }
     }
@@ -1703,22 +1809,29 @@ fn append_parts(framing: Framing, block: &[u8]) -> Result<Vec<(Holds, Vec<u8>, u
     let mut at = 0;
     while at < block.len() {
         let mut end = (at + logical_target).min(block.len());
-        let mut used = framing.measure(&block[at..end]).1;
+        let (mut records, mut used, mut logical) =
+            framing.measure_with_logical(&block[at..end]);
         // If the estimate landed inside a record, include bytes through the next
         // boundary. A large record is therefore kept whole rather than forcing a
         // later reader to reconstruct it from adjacent pieces.
         while used == 0 && end < block.len() {
             end = (end + logical_target / 4).min(block.len());
-            used = framing.measure(&block[at..end]).1;
+            (records, used, logical) = framing.measure_with_logical(&block[at..end]);
         }
         if used == 0 {
             return Err(Error::new("append does not end on a complete record"));
         }
         end = at + used;
         let plain = &block[at..end];
+        let is_whole_buffer = at == 0 && end == block.len();
+        let piece_crc = if is_whole_buffer {
+            supplied_crc.unwrap_or_else(|| common::crc::of(plain))
+        } else {
+            common::crc::of(plain)
+        };
         let stored = squeeze(Compress::Lz4, plain).unwrap_or_else(|| plain.to_vec());
-        let holds = Holds::of(framing, b"", plain, stored.len())?;
-        parts.push((holds, stored, common::crc::of(plain)));
+        let holds = Holds::from_measurement(logical, records, stored.len())?;
+        parts.push((holds, stored, piece_crc, plain.len() as u64));
         at = end;
     }
     Ok(parts)
@@ -2060,13 +2173,23 @@ fn records_of(framing: Framing, pieces: &[Piece]) -> Result<Vec<(u64, Vec<u8>)>>
         } else {
             common::crc::of(&block)
         };
-        if piece.crc != 0 && piece.crc != block_crc {
+        if piece.crc != block_crc {
             return Err(Error::new(format!(
                 "{} bytes came back and do not match the CRC they were written with",
                 block.len()
             )));
         }
         carry.extend_from_slice(&block);
+        if byte_view {
+            if piece.records.number() > 1 {
+                return Err(Error::new("a Bytes piece completes more than one record"));
+            }
+            if piece.records.number() == 1 {
+                found.push((numbering, std::mem::take(&mut carry)));
+                numbering += 1;
+            }
+            continue;
+        }
         // Whole records out of what has accumulated; whatever is left over stays.
         // `measure` says how many bytes those took, which is the only way to know
         // for a framing whose boundary is not a fixed width.
@@ -2546,15 +2669,27 @@ fn build(cmd: &Cmd) -> Result<Req> {
             Req::new(Op::ConcatObjects).structure(payload)
         }
 
-        Cmd::Append { path, framing, crc, body, expect, return_metadata, flags } => {
+        Cmd::Append {
+            path,
+            framing,
+            records,
+            crc,
+            verify_crc: verify,
+            body,
+            expect,
+            return_metadata,
+            flags,
+        } => {
             let framing = Framing::parse(framing)?;
             let (kind, width) = framing.wire();
-            let block = frame(framing, &body.bytes()?)?;
-
+            let body = body.bytes()?;
+            let supplied_crc = parse_crc(crc.as_deref())?;
             // Compressed here and nowhere below: the client is as far upstream as
             // compression goes, so the bytes are smaller across the internet and no
             // tier in the middle spends CPU on them.
-            let parts = append_parts(framing, &block)?;
+            let parts = append_parts(framing, &body, supplied_crc)?;
+            verify_append_crc(&body, supplied_crc, *verify, &parts)?;
+            check_record_count(piece_record_count(&parts)?, records.as_ref().copied())?;
 
             let mut payload = common::StructWriter::new();
             payload.text(path);
@@ -2562,9 +2697,9 @@ fn build(cmd: &Cmd) -> Result<Req> {
             payload.number_u8(kind);
             payload.number_u32(width);
             payload.number_u32(parts.len() as u32);
-            for (holds, stored, piece_crc) in parts {
+            for (holds, stored, piece_crc, _) in parts {
                 holds.write(&mut payload);
-                payload.number_u64(if *crc { piece_crc } else { 0 });
+                payload.number_u64(piece_crc);
                 payload.bytes(&stored);
             }
             let mut flags = flags.value()?;
@@ -2579,22 +2714,33 @@ fn build(cmd: &Cmd) -> Result<Req> {
             payload.text(path);
             Req::new(Op::SealObject).structure(payload)
         }
-        Cmd::AppendBlock { path, framing, file, return_metadata, flags } => {
+        Cmd::AppendBlock {
+            path,
+            framing,
+            records,
+            crc,
+            verify_crc: verify,
+            file,
+            return_metadata,
+            flags,
+        } => {
             let framing = Framing::parse(framing)?;
             let block = std::fs::read(file)
                 .map_err(|e| Error::new(format!("reading append block {}: {e}", file.display())))?;
-            framing.whole(&block)?;
+            let supplied_crc = parse_crc(crc.as_deref())?;
             let (kind, width) = framing.wire();
-            let parts = append_parts(framing, &block)?;
+            let parts = append_parts(framing, &block, supplied_crc)?;
+            verify_append_crc(&block, supplied_crc, *verify, &parts)?;
+            check_record_count(piece_record_count(&parts)?, records.as_ref().copied())?;
             let mut payload = common::StructWriter::new();
             payload.text(path);
             expecting(&None)?.write(&mut payload);
             payload.number_u8(kind);
             payload.number_u32(width);
             payload.number_u32(parts.len() as u32);
-            for (holds, stored, _piece_crc) in parts {
+            for (holds, stored, piece_crc, _) in parts {
                 holds.write(&mut payload);
-                payload.number_u64(0);
+                payload.number_u64(piece_crc);
                 payload.bytes(&stored);
             }
             let mut flags = flags.value()?;
@@ -2754,24 +2900,25 @@ mod tests {
     }
 
     #[test]
-    fn compressed_and_unchecksummed_records_are_readable() {
+    fn compressed_records_are_readable_and_crc_is_required() {
         let plain = format!("{}\n", "compress me ".repeat(1000)).into_bytes();
-        let (holds, stored, crc) = append_parts(Framing::Lf, &plain).unwrap().remove(0);
+        let (holds, stored, crc, _) = append_parts(Framing::Lf, &plain, None).unwrap().remove(0);
         assert!(stored.len() < plain.len());
-        for checksum in [crc, 0] {
-            let piece = Piece {
-                logical: holds.logical,
-                first_record: ORoff::new(1 << 32),
-                records: holds.records,
-                crc: checksum,
-                bytes: stored.clone(),
-            };
-            let pieces = Piece::all_of_args(&piece.args()).unwrap();
-            assert_eq!(
-                records_of(Framing::Lf, &pieces).unwrap(),
-                vec![(1 << 32, plain[..plain.len() - 1].to_vec())]
-            );
-        }
+        let piece = Piece {
+            logical: holds.logical,
+            first_record: ORoff::new(1 << 32),
+            records: holds.records,
+            crc,
+            bytes: stored,
+        };
+        let pieces = Piece::all_of_args(&piece.args()).unwrap();
+        assert_eq!(
+            records_of(Framing::Lf, &pieces).unwrap(),
+            vec![(1 << 32, plain[..plain.len() - 1].to_vec())]
+        );
+        let unchecksummed = Piece { crc: 0, ..piece };
+        let pieces = Piece::all_of_args(&unchecksummed.args()).unwrap();
+        assert!(records_of(Framing::Lf, &pieces).is_err());
     }
 
     /// ⚠️ **The plain request must stay byte-identical to what it was before `--want` existed**,
@@ -2851,21 +2998,21 @@ mod tests {
         let framing = Framing::Lf;
         let body1 = b"hello";
         let body2 = b"world";
-        let block1 = frame(framing, body1).unwrap();
-        let block2 = frame(framing, body2).unwrap();
+        let block1 = b"hello\n";
+        let block2 = b"world\n";
         let piece1 = Piece {
-            logical: ELoff::new(framing.canonical_size(b"", &block1).unwrap() as u32),
+            logical: ELoff::new(framing.canonical_size(b"", block1).unwrap() as u32),
             first_record: ORoff::ZERO,
             records: ERoff::new(1),
-            crc: common::crc::of(&block1),
-            bytes: block1.clone(),
+            crc: common::crc::of(block1),
+            bytes: block1.to_vec(),
         };
         let piece2 = Piece {
-            logical: ELoff::new(framing.canonical_size(b"", &block2).unwrap() as u32),
+            logical: ELoff::new(framing.canonical_size(b"", block2).unwrap() as u32),
             first_record: ORoff::new(1),
             records: ERoff::new(1),
-            crc: common::crc::of(&block2),
-            bytes: block2.clone(),
+            crc: common::crc::of(block2),
+            bytes: block2.to_vec(),
         };
         let found = records_of(framing, &[piece1.clone(), piece2]).unwrap();
         assert_eq!(found, vec![(0, body1.to_vec()), (1, body2.to_vec())]);

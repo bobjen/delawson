@@ -2087,11 +2087,11 @@ fn read_bytes(
             if piece.logical.get() > process.cluster.extents.max_append_bytes {
                 return Err(common::Error::new("oversized byte-read block"));
             }
-            let expected = Framing::Length
+            let expected = Framing::Bytes
                 .visible_length(piece.logical.number(), piece.records.number())
                 .ok_or_else(|| common::Error::new("byte-read size overflow"))?;
-            if expected > process.cluster.extents.max_append_bytes as u64 + 4 {
-                return Err(common::Error::new("oversized framed byte-read block"));
+            if expected > process.cluster.extents.max_append_bytes as u64 {
+                return Err(common::Error::new("oversized byte-read block"));
             }
             let block = expand(
                 Compress::Lz4,
@@ -2099,18 +2099,16 @@ fn read_bytes(
                 usize::try_from(expected)
                     .map_err(|_| common::Error::new("byte-read size overflow"))?,
             )?;
-            // Bytes appends, including coalesced ones, preserve complete records.
-            if Framing::Length.whole(&block)? != piece.records.number() {
-                return Err(common::Error::new("byte-read record count mismatch"));
+            // A Bytes record may span pieces. Holds carries each piece's logical
+            // length, and only the final piece completes the record.
+            if piece.records.number() > 1 {
+                return Err(common::Error::new("byte-read piece completes multiple records"));
             }
-            let mut block_crc = 0;
-            for bytes in Framing::Length.records(&block) {
-                block_crc = common::crc::continuing(block_crc, bytes);
-            }
-            if piece.crc != 0 && block_crc != piece.crc {
+            let block_crc = common::crc::of(&block);
+            if block_crc != piece.crc {
                 return Err(common::Error::new("byte-read CRC mismatch"));
             }
-            for bytes in Framing::Length.records(&block) {
+            for bytes in Framing::Bytes.records(&block) {
                 if skip >= bytes.len() as u64 {
                     skip -= bytes.len() as u64;
                 } else {
@@ -2147,12 +2145,18 @@ impl ParsedAppend {
         if self.framing != Framing::Bytes {
             return Ok(());
         }
+        let parts: Vec<&AppendPart> = std::iter::once(&self.first).chain(&self.tail).collect();
         let mut total = 0u64;
-        for part in std::iter::once(&self.first).chain(&self.tail) {
-            if part.holds.records != ERoff::new(1) {
+        for (index, part) in parts.iter().enumerate() {
+            let completes_record = index + 1 == parts.len();
+            let expected_records = if completes_record { 1 } else { 0 };
+            if part.holds.records.number() != expected_records {
                 return Err(common::Error::new(
-                    "a bytes append block must declare exactly one record",
+                    "a Bytes append must complete its single record on the final piece",
                 ));
+            }
+            if !completes_record && part.holds.logical == common::offset::ELoff::ZERO {
+                return Err(common::Error::new("an intermediate Bytes piece must contain data"));
             }
             total += part.holds.logical.number();
             if total > maximum as u64 {
@@ -3380,17 +3384,15 @@ mod tests {
     #[test]
     fn bytes_append_metadata_is_validated_without_rewriting_the_body() {
         for plain in [b"".as_slice(), b"a\0\n\xff", &[42; 4096]] {
-            let mut framed = (plain.len() as u32).to_le_bytes().to_vec();
-            framed.extend_from_slice(plain);
             let stored =
-                common::block::squeeze(Compress::Lz4, &framed).unwrap_or_else(|| framed.clone());
-            let mut append = ParsedAppend {
+                common::block::squeeze(Compress::Lz4, plain).unwrap_or_else(|| plain.to_vec());
+            let append = ParsedAppend {
                 path: "/bytes".into(),
                 expect: Expecting::whatever(),
                 framing: Framing::Bytes,
                 flags: AppendFlags::default(),
                 first: AppendPart {
-                    holds: Holds::of(Framing::Length, b"", &framed, stored.len()).unwrap(),
+                    holds: Holds::of(Framing::Bytes, b"", plain, stored.len()).unwrap(),
                     crc: common::crc::of(plain),
                     body: stored,
                 },

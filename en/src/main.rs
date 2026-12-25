@@ -2584,6 +2584,16 @@ impl Extents {
         maximum: common::time::TimeIntSec64,
         now: TimeSec,
     ) -> Result<()> {
+        if let Some(place) = self.retired.get(&(sn, id)).copied() {
+            let retired = match &self.extents[place] {
+                ExtentCell::Retired(retired) => retired,
+                ExtentCell::Live(_) => panic!("retired extent index points to a live slot"),
+            };
+            if retired.state.created == created {
+                return Ok(());
+            }
+            return Err(Error::new("wrong extent creation second"));
+        }
         let place = if let Some(place) = self.extent_place(sn, id) {
             let extent = self.extents[place].lock().expect("extent");
             if extent.created != created {
@@ -3415,8 +3425,8 @@ impl Extents {
                 &extent,
                 self.stage.as_deref(),
             )?;
-            if framing != Framing::Length {
-                return Err(Error::new("payload seek requires length-framed storage"));
+            if framing != Framing::Bytes {
+                return Err(Error::new("payload seek requires raw Bytes storage"));
             }
             seek.next = end;
             pieces.push(Piece {
@@ -4331,8 +4341,29 @@ impl Disk {
     }
 
     fn check_size(appending: &AppendBlock, maximum: u32) -> Result<()> {
-        // Payload accounting must not turn a compressed run of empty records into
-        // an unbounded decompression. Allow one hidden bytes-mode prefix beyond the cap.
+        // Bytes has no hidden prefix: each piece's exact logical length is in Holds.
+        // The single record completes on the final piece, while earlier pieces carry
+        // bytes but do not advance the record count.
+        if appending.framing == Framing::Bytes {
+            if appending.pieces.is_empty() {
+                if appending.holds.records != ERoff::new(1) {
+                    return Err(Error::new("a raw Bytes append must hold exactly one record"));
+                }
+            } else {
+                let last = appending.pieces.len() - 1;
+                for (index, piece) in appending.pieces.iter().enumerate() {
+                    let expected_records = u64::from(index == last);
+                    if piece.holds.records.number() != expected_records {
+                        return Err(Error::new(
+                            "a Bytes append must complete its single record on the final piece",
+                        ));
+                    }
+                    if index != last && piece.holds.logical == ELoff::ZERO {
+                        return Err(Error::new("an intermediate Bytes piece must contain data"));
+                    }
+                }
+            }
+        }
         let framed = appending
             .framing
             .visible_length(appending.holds.logical.number(), appending.holds.records.number());
@@ -4502,7 +4533,7 @@ impl Disk {
                     reply.send(bad("append extent disappeared"));
                     return Ok(Vec::new());
                 };
-                let extent = held.extents[place].lock().expect("extent");
+                let mut extent = held.extents[place].lock().expect("extent");
                 if !extent.deletion.readable(false) {
                     reply.send(bad("extent was deleted"));
                     return Ok(Vec::new());
@@ -4518,8 +4549,8 @@ impl Disk {
                             .push((appending, reply));
                         return Ok(Vec::new());
                     }
+                    extent = held.extents[place].lock().expect("extent");
                 }
-                let extent = held.extents[place].lock().expect("extent");
                 if extent.sealed {
                     let filled = Filled {
                         records: extent.records,
@@ -6858,7 +6889,7 @@ mod tests {
         let response = other.write_append(&process, (EnId::FIRST, DiskId::FIRST), next);
         assert_eq!(response.status, Status::Ok);
         let held = disk.held.write().unwrap();
-        let mut replicated = other.held.write().unwrap();
+        let replicated = other.held.write().unwrap();
         let held_extent = held.extents[0].lock().unwrap();
         let mut replicated_extent = replicated.extents[0].lock().unwrap();
         assert_eq!(held_extent.records, ERoff::new(2));
@@ -6869,12 +6900,29 @@ mod tests {
             held_extent.appends[0].blocks[0].sealed,
             held_extent.appends[1].blocks[0].sealed
         );
-        assert_eq!(
-            held_extent.appends[0].blocks[0].sealed,
-            replicated_extent.appends[1].blocks[0].sealed
-        );
+        let primary_bytes = held_extent.appends[0].blocks[0]
+            .decrypt(
+                &primary._daily_cache,
+                &disk.extent_cache,
+                &process,
+                &held_extent,
+                None,
+            )
+            .unwrap()
+            .2;
+        let replica_bytes = replicated_extent.appends[1].blocks[0]
+            .decrypt(
+                &replica._daily_cache,
+                &other.extent_cache,
+                &process,
+                &replicated_extent,
+                None,
+            )
+            .unwrap()
+            .2;
+        assert_eq!(primary_bytes, replica_bytes);
         // Changing the record offset alone breaks decryption.
-        replicated_extent.appends[1].blocks[0].first_record = ERoff::new(1);
+        replicated_extent.appends[1].blocks[0].first_record = ERoff::ZERO;
         assert!(
             replicated_extent.appends[1].blocks[0]
                 .decrypt(
@@ -6886,6 +6934,8 @@ mod tests {
                 )
                 .is_err()
         );
+        drop(replicated_extent);
+        drop(held_extent);
         drop(replicated);
         drop(held);
         // A following nonempty append at the same byte offset remains possible.
@@ -6924,19 +6974,18 @@ mod tests {
         let disk = en.disk(DiskId::FIRST).unwrap();
         let process = testing::process();
         for payload in [b"a".as_slice(), b"", b"", b"bc", b"tail"] {
-            let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
-            bytes.extend_from_slice(payload);
+            let bytes = payload.to_vec();
             let append = AppendBlock {
-                framing: Framing::Length,
-                holds: Holds::of(Framing::Length, b"", &bytes, bytes.len()).unwrap(),
-                crc: common::crc::of(&bytes),
+                framing: Framing::Bytes,
+                holds: Holds::from_measurement(payload.len() as u64, 1, bytes.len()).unwrap(),
+                crc: common::crc::of(payload),
                 bytes,
                 ..block(0, 1, b"")
             };
             assert!(matches!(disk.take(&process, &append, ROOM).unwrap(), Took::Landed(_)));
         }
         {
-            let mut held = disk.held.write().unwrap();
+            let held = disk.held.write().unwrap();
             let mut extent = held.extents[0].lock().unwrap();
             for append in &mut extent.appends[..3] {
                 append.blocks[0].sealed.clear(); // touching these ciphertexts must fail
@@ -6963,7 +7012,7 @@ mod tests {
         let pieces = Piece::all_of_args(rest).unwrap();
         assert_eq!(pieces.len(), 1);
         assert_eq!(pieces[0].first_record, ERoff::new(3));
-        assert_eq!(pieces[0].bytes, b"\x02\0\0\0bc");
+        assert_eq!(pieces[0].bytes, b"bc");
         // Starting inside a payload returns only its containing block.
         assert_eq!(read(0, 2, 1).status, Status::Ok);
         assert_eq!(read(3, 1, 1).status, Status::Ok);
@@ -7322,11 +7371,15 @@ mod tests {
     fn the_same_bytes_at_the_same_offset_are_a_retry_not_a_clash() {
         let en = EN::new(testing::en_config());
         let disk = en.disk(DiskId::FIRST).unwrap();
-        let mut held = disk.held.write().unwrap();
         let mut same = block(0, 1, b"once\n");
         same.logical_offset = Some(ELoff::ZERO);
         same.record_offset = Some(ERoff::ZERO);
+        let mut held = disk.held.write().unwrap();
+        let place = held
+            .place(same.sn, same.extent, same.stage_id.unwrap(), same.created)
+            .unwrap();
         let result = held.write_append(
+            place,
             &en._daily_cache,
             &disk.extent_cache,
             &testing::process(),
@@ -7336,6 +7389,7 @@ mod tests {
         );
         assert!(matches!(result, Ok(Written::Stored)));
         let result = held.write_append(
+            place,
             &en._daily_cache,
             &disk.extent_cache,
             &testing::process(),
@@ -7351,7 +7405,7 @@ mod tests {
         let en = EN::new(testing::en_config());
         let disk = en.disk(DiskId::FIRST).unwrap();
         append(&en, 1, &line("keep"));
-        let mut held = disk.held.write().unwrap();
+        let held = disk.held.write().unwrap();
         let end = ELoff::of_number(held.extents[0].lock().unwrap().logical_end.number()).unwrap();
         held.truncate(
             &en._daily_cache,
@@ -7384,7 +7438,7 @@ mod tests {
             Took::Landed(_landed) => (),
             _ => panic!("should have landed"),
         };
-        let mut held = disk.held.write().unwrap();
+        let held = disk.held.write().unwrap();
         let mid = held.extents[0].lock().unwrap().logical_end;
         assert!(
             held.truncate(

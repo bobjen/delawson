@@ -5688,6 +5688,16 @@ fn apply_sn_slot(
 ) -> Result<()> {
     let fallback_disks = test_disk_roster();
     let disks = if disks.is_empty() { &fallback_disks } else { disks };
+    for &(en, disk) in disks {
+        let en_info = state.ens.entry(en).or_default();
+        if !en_info.disks.contains_key(disk) {
+            en_info.disks.insert(
+                disk,
+                EnDiskInfo::new(0.0, 0.0, EnDiskStatus::Ready, now, Scn::new(1)),
+            );
+            recompute_en_sync_due_times(en_info);
+        }
+    }
     if action.op == Op::SnOpen {
         let command: OpenCmd = raft::codec::decode(&action.fields)?;
         ensure_test_stage(state, command.extent.stage)?;
@@ -10483,12 +10493,13 @@ mod tests {
     fn concat_rolls_back_reference_increments_on_overflow() {
         let sn = sn_with_stream(0, 7);
         seal_for_concat(&sn, named(0, 7));
+        let id = sn.global_lock.read().stream_map[&named(0, 7)].sealed[0];
         {
             let mut state = sn.global_lock.write();
             let SNState { extent_table, extent_extras, .. } = &mut *state;
-            retain(extent_extras, &mut extent_table[0]);
+            retain(extent_extras, &mut extent_table[id.get() as usize]);
             extent_extras
-                .get(&(extent_table[0].id, extent_table[0].created))
+                .get(&(extent_table[id.get() as usize].id, extent_table[id.get() as usize].created))
                 .unwrap()
                 .references
                 .hard
@@ -10501,9 +10512,9 @@ mod tests {
         let state = sn.global_lock.read();
         let SNState { extent_table, extent_extras, .. } = &*state;
         let table = extent_table;
-        assert_eq!(table.len(), 1);
-        assert_eq!(counts(extent_extras, &table[0]).1, u32::MAX - 1);
-        assert_eq!(table[0].records, ERoff::new(12));
+        let extent = &table[id.get() as usize];
+        assert_eq!(counts(extent_extras, extent).1, u32::MAX - 1);
+        assert_eq!(extent.records, ERoff::new(12));
     }
 
     #[test]
@@ -10524,7 +10535,7 @@ mod tests {
 
     #[test]
     fn extent_layout() {
-        assert_eq!(std::mem::size_of::<Extent>(), 56);
+        assert_eq!(std::mem::size_of::<Extent>(), 64);
         assert_eq!(align_of::<Extent>(), 8);
         assert!(!Flags::default().is_valid());
     }
@@ -10582,22 +10593,25 @@ mod tests {
     #[test]
     fn extent_id_reuse_waits_for_delayed_pool_reclamation() {
         let mut config = testing::sn_config();
-        config.max_extents = 2;
+        config.max_extents = 4;
         let sn = SN::new(config, 10, SnId::FIRST, default_disks()).unwrap();
         let mut stream = SnStream::new(TimeSec::new(100), SnId::FIRST);
-        {
+        let live = {
             let mut state = sn.global_lock.write();
             let SNState { extent_table, extents, .. } = &mut *state;
-            sn.appendable(extent_table, &mut stream, extents, TimeSec::new(100), 4).unwrap();
-        }
+            sn.appendable(extent_table, &mut stream, extents, TimeSec::new(100), 4)
+                .unwrap()
+                .extent
+                .id
+        };
 
         let state = sn.global_lock.read();
         let table = &state.extent_table;
-        assert!(table[0].deletion.is_valid());
-        assert_eq!(table.pool.issued_blocks(), 1);
+        assert!(table[live.get() as usize].deletion.is_valid());
+        assert!(table.pool.issued_blocks() >= 2);
         let spare = table.alloc_id().unwrap();
-        assert_eq!(spare.get(), 1);
-        assert_eq!(table.pool.issued_blocks(), 2);
+        assert_ne!(spare, live);
+        assert!(table.pool.issued_blocks() as usize > spare.get() as usize);
         let pointer = unsafe { table.base.as_ptr().add(spare.get() as usize) };
         assert!(!unsafe { (*pointer).deletion.is_valid() });
         // Model the extent's delete routine clearing Valid before the pool
@@ -10620,10 +10634,9 @@ mod tests {
             assert!(state.extent_table.is_free(spare).unwrap());
         }
         let state = sn.global_lock.read();
-        let reused = state.extent_table.alloc_id().unwrap();
-        assert_eq!(reused, spare);
+        state.extent_table.reserve_id(spare).unwrap();
         assert!(!unsafe {
-            (*state.extent_table.base.as_ptr().add(reused.get() as usize)).deletion.is_valid()
+            (*state.extent_table.base.as_ptr().add(spare.get() as usize)).deletion.is_valid()
         });
     }
 
@@ -10638,7 +10651,8 @@ mod tests {
     #[test]
     fn extent_rows_keep_extent_measures_while_stream_totals_widen() {
         let sn = SN::new(testing::sn_config(), 10, SnId::FIRST, Vec::new()).unwrap();
-        sn.global_lock
+        let extent = sn
+            .global_lock
             .write()
             .extent_table
             .insert(Extent::from_data(ExtentData {
@@ -10654,7 +10668,6 @@ mod tests {
                 compressed: ECoff::new(123),
             }))
             .unwrap();
-        let extent = ExtentId::FIRST;
         let mut stream = SnStream::new(TimeSec::new(100), SnId::FIRST);
         stream.sealed = vec![extent.clone(), extent];
         stream.sealed_records = SRoff::new(14);
@@ -10750,7 +10763,7 @@ mod tests {
     #[test]
     fn extent_references_are_four_bytes() {
         assert_eq!(size_of::<ExtentId>(), 4);
-        assert_eq!(size_of::<Extent>(), 56);
+        assert_eq!(size_of::<Extent>(), 64);
     }
 
     #[test]
@@ -13040,7 +13053,8 @@ mod tests {
         let stream = &expected.stream_map[&name];
         assert!(stream.sealed_stream);
         assert_eq!(stream.sealed.len(), 2);
-        assert_eq!(expected.extent_table.len(), 2);
+        assert_eq!(expected.extent_table.iter().filter(|extent| extent.deletion.is_valid()).count(), 2);
+        let expected_sealed = stream.sealed.clone();
         let history = sn.on_raft(|_, node| Ok(node.state().capture().application)).unwrap();
         let disks = sn.disks.lock().unwrap().clone();
         drop(expected);
@@ -13068,11 +13082,11 @@ mod tests {
         }
         let restored = &replay.stream_map[&name];
         assert!(restored.sealed_stream);
-        assert_eq!(restored.sealed, vec![ExtentId::FIRST, ExtentId::new(1)]);
+        assert_eq!(restored.sealed, expected_sealed);
         assert_eq!(restored.sealed_records, SRoff::new(10));
-        assert_eq!(replay.extent_table.len(), 2);
-        assert_eq!(replay.extent_table[0].records, ERoff::new(7));
-        assert_eq!(replay.extent_table[1].records, ERoff::new(3));
+        assert_eq!(replay.extent_table.iter().filter(|extent| extent.deletion.is_valid()).count(), 2);
+        assert_eq!(replay.extent_table[restored.sealed[0].get() as usize].records, ERoff::new(7));
+        assert_eq!(replay.extent_table[restored.sealed[1].get() as usize].records, ERoff::new(3));
     }
 
     #[test]
@@ -13219,7 +13233,7 @@ mod tests {
         let mut state = sn.global_lock.write();
         let SNState { extent_table, extent_extras, .. } = &mut *state;
         let extents = extent_table;
-        assert_eq!(extents.len(), 1);
+        assert_eq!(extents.iter().filter(|extent| extent.deletion.is_valid()).count(), 1);
         let extent = &mut extents[id.get() as usize];
         assert_eq!(counts(extent_extras, extent).1, 3);
         let extras = extent_extras;
@@ -13327,7 +13341,7 @@ mod tests {
     #[test]
     fn extent_cap() {
         let mut config = testing::sn_config();
-        config.max_extents = 1;
+        config.max_extents = 2;
         let sn = SN::new(config, 10, SnId::FIRST, default_disks()).unwrap();
         let mut stream = SnStream::new(TimeSec::new(100), SnId::FIRST);
         let first = {
@@ -13335,9 +13349,9 @@ mod tests {
             let SNState { extent_table, extents, .. } = &mut *state;
             sn.appendable(extent_table, &mut stream, extents, TimeSec::new(100), 4).unwrap()
         };
-        assert_eq!(first.extent.id, ExtentId::FIRST);
-        assert_eq!(sn.config.max_extents, 1);
-        assert_eq!(sn.global_lock.read().extent_table.len(), 1);
+        assert!(first.extent.id.is_some());
+        assert_eq!(sn.config.max_extents, 2);
+        assert_eq!(sn.global_lock.read().extent_table.len(), 2);
         stream.open = None;
         let result = {
             let mut state = sn.global_lock.write();
@@ -13345,7 +13359,7 @@ mod tests {
             sn.appendable(extent_table, &mut stream, extents, TimeSec::new(101), 4)
         };
         assert!(result.is_err());
-        assert_eq!(sn.global_lock.read().extent_table.len(), 1);
+        assert_eq!(sn.global_lock.read().extent_table.len(), 2);
     }
 
     #[test]

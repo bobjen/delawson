@@ -6801,9 +6801,10 @@ is not enough for the user's**, because it only ever covers a byte range the sys
 What the user wants to know is that the bytes DeLawson stored are the bytes the user's *buffer* held,
 including through everything that happened between the two.
 
-**So an append takes the CRC of its logical append block, in the user's chosen row format, as an
-optional argument** (Asserted, Bob, 2026-08-17). Optional, because a caller that does not care should
-not pay; given, it is a promise the store then keeps.
+**The client always stores a CRC for each uncompressed append piece.** It calculates piece CRCs as
+needed; if the append remains one piece, it can use a caller-supplied whole-buffer CRC instead. A
+caller may request an extra whole-buffer calculation and comparison with `--verify-crc`; the default
+does not do that redundant pass.
 
 #### 7.5.1 What the CRC is over, and what that buys
 
@@ -6815,25 +6816,25 @@ end-to-end rather than hop-to-hop.
 The sequence a caller gets is worth spelling out, because it is what makes the guarantee stronger than
 a checksum computed by the store:
 
-1. The caller computes the CRC **on its own buffer**.
+1. The caller may compute a CRC **on its own buffer**.
 2. The caller does **its own validation** of that buffer — whatever it means by correct.
-3. It passes **both the buffer and the CRC** to append.
+3. It passes the buffer and, optionally, that CRC to append. The caller can opt into comparing it
+   with a client calculation before sending; otherwise it is trusted as input.
 
 Step 2 is the one that matters. A checksum the store computes on arrival certifies whatever arrived; a
 checksum the caller computes before its own checks certifies what the caller *meant*, and any
 corruption between the caller's memory and the store's acceptance shows up as a mismatch instead of as
 durable wrong data.
 
-#### 7.5.2 The client compresses out of place, then re-verifies
+#### 7.5.2 The client compresses out of place and records per-piece CRCs
 
-**The `laws` client compresses the buffer — not in place — and then verifies that the buffer still
-matches the CRC** (Asserted, Bob, 2026-08-17). Compression belongs to the client rather than to an FE
-(§8.1.4.1), which is what makes this possible at all. The order is the point: compressing out of place leaves
-the original intact to be re-read, so **a corruption that happened before or during compression is
-caught by the mismatch.** Compressing in place would destroy the evidence.
+**The `laws` client compresses the buffer — not in place — and stores a CRC for each uncompressed
+piece.** Compression belongs to the client rather than to an FE (§8.1.4.1). A caller-supplied CRC is
+trusted by default; `--verify-crc` requests an additional CRC calculation over the whole input before
+the client splits and compresses it. If the buffer becomes multiple pieces, the client calculates
+their individual CRCs for storage.
 
-That places one CRC computation and one verification on the client's append path, which is affordable
-because the CRC is far faster than anything it sits beside. The implementation is
+The implementation is
 [crc64nvme](https://github.com/bobjen/crc64nvme) — a port of the Cosmos 64-bit CRC, authorized by
 Microsoft, bitwise compatible with the CRC Azure uses — taken as a dependency rather than copied, and
 one we own, so an ARM branch is our work to do rather than somebody's to wait for.
@@ -9150,10 +9151,12 @@ extent holds; what it may not do is send one of them larger than 32 MB.
 32 MB, that is fine — nothing needs to hold the extent under the cap once the bytes are in it. See
 §6.2, because anything that reads the cap as an invariant is reading it wrongly.
 
-**And the check belongs in two places, for different reasons.** The `laws` client frames the record it
-is given, so what it sends always ends on a boundary and the rule is satisfied by construction. The
-primary EN checks it anyway, because the rule is what makes sealing simple and a writer talking to the
-protocol directly must not be able to break that.
+**And the check belongs in two places, for different reasons.** `laws append` receives already-framed
+bytes, validates them and determines their record count according to the framing, and can compare that
+count with an optional `--records` value. Fixed-width records are counted arithmetically, length
+records by stepping over each prefix, and delimiter records by scanning for boundaries. The primary EN
+checks the boundary rule too, because it is what makes sealing simple and a writer talking to the
+protocol directly must not be able to break it.
 
 ### 8.3 The three mutations
 
@@ -15886,7 +15889,7 @@ tracked in the issue for this work.
 
 ### 17.8 Append: three hops, and the first bytes to reach an EN
 
-Built, 2026-08-17. `laws append /notes/first --data "…"` works, which makes this the first
+Built, 2026-08-17. `laws append /notes/first --data $'record\n'` works, which makes this the first
 operation that reaches an EN and the first that needs an extent.
 
 | Hop | Asked | Answers |
@@ -15939,7 +15942,7 @@ means by packaging the code so a test can call it. The whole suite is 67 tests i
 
 ### 17.9 Read: framing, record numbers, and an append that makes the object
 
-Built, 2026-08-17, on the same day as append. `laws append /notes/journal --data "…"` creates the
+Built, 2026-08-17, on the same day as append. `laws append /notes/journal --data $'record\n'` creates the
 object if it is not there, and `laws read /notes/journal --record 0` gives the record back.
 
 **A read is by record number, because that is the only durable reference** (§8.1.1a-9). So records
@@ -15953,11 +15956,11 @@ declares one at creation and `object-info` reports it, and it travels with every
 read — because the primary EN is what counts the records and what parses them, and an instance that
 decided a framing for itself would be deciding something the object did not.
 
-**The client frames the record it is given**, which does two jobs at once:
+**The client receives an already-framed buffer and validates it**, which does two jobs at once:
 
-- **It checks what only it can check.** A terminator framing forbids its terminator inside a record
-  (§8.2.3 rule 3), and the client is the last place holding a record *as a record* — after that a
-  stray `\n` in `lf` data is not a violation anybody can detect, it is simply two records.
+- **The caller supplies delimiters and prefixes.** The client scans the bytes using the declared
+  framing, rejects an incomplete final record, and can check an optional `--records` count against
+  the actual count. A delimiter in a terminator-framed buffer is a boundary by definition.
 - **What it sends always ends on a record boundary**, so a writer using `laws` never meets the
   awkward corners of §8.2.4.
 
@@ -16300,15 +16303,16 @@ measurement passes. What made it visible was running more than one of something,
 §17.11.1's bugs needed eight writers: **a single instance of a thing cannot exhibit the disagreements
 between instances.**
 
-### 17.15 The CRC, as far as it can go before compression exists
+### 17.15 CRCs travel with every compressed piece
 
-Built, 2026-08-17. `laws append --crc` computes the CRC of the framed block and sends it; the FE carries
-it; the primary EN stores it with the block and broadcasts it to the other instances. `status` on an EN
-reports how many blocks it holds a CRC for.
+Built, 2026-08-17. `laws append` computes the CRC of each supplied framed block piece and sends it;
+the FE carries it; the primary EN stores it with the block and broadcasts it to the other instances.
+The caller may supply a CRC, which is trusted by default and reused when there is one piece; `--verify-crc`
+opts into comparing it with a whole-input calculation. `status` on an EN reports how many blocks it
+holds a CRC for.
 
-**Everything the design asks for except the checking**, and that is not an omission: §7.5.3 puts the
-check where a compressed block becomes logical bytes again, and **nothing compresses yet**. So there is
-nowhere honest to check it.
+The optional caller CRC is checked against the complete input before splitting. On reads, §7.5.3 puts
+the stored piece CRC check where compressed bytes become logical bytes again.
 
 ⚠️ **A check at the EN would have worked today and been wrong tomorrow**, which is worth recording as a
 kind of mistake rather than as a fact about CRCs. An EN currently holds exactly the bytes the writer
@@ -16337,9 +16341,15 @@ are nobody's business.
 
 ### 17.16 The client compresses, and the tiers below stop understanding records
 
-Built, 2026-08-17. `laws append` frames the record, computes its CRC, **compresses out of place**,
-re-checks the buffer against the CRC, and sends the stored bytes. `laws read` gets the **whole block**
-back, decompresses it, checks the CRC, and takes the record out. Nothing in between looks inside.
+Built, 2026-08-17. `laws append` validates and counts an already-framed buffer, computes the CRC for
+each stored piece (or reuses a supplied CRC when there is one piece), **compresses out of place**, and
+sends the result. For non-Bytes framing, record counts and logical lengths are collected during the
+same framing walks that find piece boundaries. `--verify-crc` opts into a whole-buffer check against a
+caller-supplied CRC. Large non-Bytes buffers may split internally at record boundaries. A Bytes
+record may span pieces; each piece carries its logical byte length and only the final piece
+completes the record. Stored pieces, including overhead, fit within 1 MiB. `laws read`
+decompresses pieces, checks their CRCs, and takes the records out. Nothing between the client and the
+reader looks inside.
 
 **Measured here, by content:**
 
@@ -17798,7 +17808,7 @@ can pass by accident, because it comes back from the thing that knows it.
 
 ```
 laws create /h --flavor unkeyed
-for i in 1 2 3 4 5; do laws append /h --data "seq $i"; done
+for i in 1 2 3 4 5; do laws append /h --framing lf --data "$(printf 'seq %s\n' "$i")"; done
   → record 0, record 0, record 0, record 1, record 1
 laws read /h --record 0  → seq 3
 laws read /h --record 2  → not found
@@ -19281,7 +19291,7 @@ OLoff::MAX saturation. The existing cache-refresh and record-count semantics are
 unchanged. Byte offsets remain stable under append and coalescing, but not
 length-changing updates/deletes.
 
-Regression coverage includes empty appends, hidden-prefix checksums, exact byte
+Regression coverage includes empty appends, raw Bytes checksums, exact byte
 lookup around empty records, multi-response binary reads, seals, concatenation,
 and metadata-only objects exceeding the byte-offset space. The integration command
 is scripts/test-bytes; the workspace suite requires --features delawson-common/testing.
@@ -19290,8 +19300,10 @@ is scripts/test-bytes; the workspace suite requires --features delawson-common/t
 
 Canonical logical lengths exclude all framing bytes. Holds retains the existing
 logical-length and record-count fields; no extra block length is stored. A complete
-block decompresses to `logical + records * stored_framing.overhead()`. Re-framing
-happens after decompression. For a fragmented length-prefixed record, the reader
+block decompresses to `logical + records * stored_framing.overhead()`. A current
+Bytes append block is one raw record, so its exact decompressed length is `logical`;
+the append metadata also carries its record count. Re-framing happens after
+decompression. For a fragmented length-prefixed record, the reader
 accounts for its prefix in the block that starts it, using the preceding carry.
 The framing helper uses actual carry bytes when counting completed records.
 Record payload may cross blocks; the current helper requires a length prefix or
@@ -19318,9 +19330,9 @@ SN/DN caches keep canonical payload sizes. ObjectInfo adds the object's framing
 for all object, stream and extent summaries; bytes mode uses the payload total
 directly. Overflow saturates at the corresponding maximum and never invalidates
 the object or its record access. Extent sealing checks both payload and record-count
-limits. The append payload cap remains max_append_bytes; the framed-buffer cap is
-that value plus four bytes, allowing the hidden prefix on a maximum-sized bytes
-append. This also bounds decompression of batches of empty records. Record reads
+limits. The append payload cap remains max_append_bytes. Bytes has no hidden prefix,
+so its logical length is the exact decompressed size. A small framing allowance also
+bounds decompression of runs of empty length-prefixed records. Record reads
 have a stored-byte response budget as well as their requested budget, so zero-byte
 records cannot make a logical-byte budget accumulate an unbounded response.
 

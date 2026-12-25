@@ -1,8 +1,8 @@
 //! Where one record ends and the next begins.
 //!
 //! An object declares its framing when it is created, and appends are stored in
-//! the format the writer gave them, except `bytes`, stored as `length`. Six modes differ in the
-//! boundary and what that costs per record:
+//! the format the writer gave them. Six modes differ in the boundary and what that costs per
+//! record:
 //!
 //! | Framing | Boundary | Overhead |
 //! |---|---|---|
@@ -27,7 +27,7 @@ use crate::{Error, Result};
 pub enum Framing {
     /// Every record the declared width, so a boundary is arithmetic.
     Fixed(u32),
-    /// User-visible byte stream; each append is one hidden length-prefixed record.
+    /// User-visible byte stream; each append block is one record, with its length in metadata.
     Bytes,
     Nul,
     Lf,
@@ -37,9 +37,11 @@ pub enum Framing {
 }
 
 impl Framing {
-    /// The byte-stream view uses length-prefixed records on the storage path.
+    /// Current append blocks use the same framing as the user view. Bytes blocks are raw;
+    /// their logical length and record count are already in the append metadata. Coalescing may
+    /// later choose a different internal framing per block.
     pub fn storage(self) -> Framing {
-        if self == Framing::Bytes { Framing::Length } else { self }
+        self
     }
 
     /// Translate canonical length without pretending unknown/invalid counts are zero.
@@ -115,21 +117,40 @@ impl Framing {
         Records { framing: self, block, at: 0, bytes_done: false }
     }
 
-    /// How many whole records are in a block, and how many bytes they took. The
-    /// remainder is a fragment of a record that has not all arrived.
-    pub fn measure(self, block: &[u8]) -> (u64, usize) {
+    /// How many whole records are in a block, how many stored bytes they use, and
+    /// how many logical payload bytes they contain. Fixed framing uses division;
+    /// length framing jumps by each prefix; delimiters scan for each boundary. The
+    /// remainder is a fragment of a record.
+    pub fn measure_with_logical(self, block: &[u8]) -> (u64, usize, u64) {
+        if let Framing::Fixed(width) = self {
+            let width = width as usize;
+            if width == 0 {
+                return (0, 0, 0);
+            }
+            let used = block.len() / width * width;
+            return ((used / width) as u64, used, used as u64);
+        }
         let mut records = self.records(block);
         let mut count = 0;
-        while records.next().is_some() {
+        let mut logical = 0;
+        while let Some(record) = records.next() {
             count += 1;
+            logical += record.len() as u64;
         }
-        (count, records.at)
+        (count, records.at, logical)
+    }
+
+    /// How many whole records are in a block and how many bytes they use. The
+    /// remainder is a fragment of a record that has not all arrived.
+    pub fn measure(self, block: &[u8]) -> (u64, usize) {
+        let (records, used, _) = self.measure_with_logical(block);
+        (records, used)
     }
 
     /// Every byte accounted for, or an error saying how much was left over. What an
     /// extent must be, and what the client's own appends always are.
     pub fn whole(self, block: &[u8]) -> Result<u64> {
-        let (count, used) = self.measure(block);
+        let (count, used, _) = self.measure_with_logical(block);
         if used != block.len() {
             return Err(Error::new(format!(
                 "{} bytes end {} bytes into a record",
@@ -296,20 +317,12 @@ mod tests {
         assert_eq!(Framing::parse("bytes").unwrap(), Framing::Bytes);
         assert_eq!(Framing::of_wire(5, 0).unwrap(), Framing::Bytes);
         assert!(Framing::of_wire(5, 1).is_err());
-        assert_eq!(Framing::Bytes.storage(), Framing::Length);
+        assert_eq!(Framing::Bytes.storage(), Framing::Bytes);
         assert_eq!(Framing::Bytes.whole(b"").unwrap(), 1);
         assert_eq!(Framing::Bytes.whole(b"a\0\n").unwrap(), 1);
         assert_eq!(Framing::Bytes.canonical_size(b"", b"").unwrap(), 0);
         assert_eq!(Framing::Bytes.visible_length(3, 4), Some(3));
-        let mut stored = Vec::new();
-        for block in [b"a".as_slice(), b"", b"", b"bc"] {
-            stored.extend_from_slice(&(block.len() as u32).to_le_bytes());
-            stored.extend_from_slice(block);
-        }
-        assert_eq!(
-            Framing::Length.records(&stored).collect::<Vec<_>>(),
-            vec![b"a".as_slice(), b"", b"", b"bc"]
-        );
+        assert_eq!(Framing::Bytes.block_size(3, 1, &[]), Some(3));
     }
 
     #[test]
