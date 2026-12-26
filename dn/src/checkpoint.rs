@@ -3,7 +3,8 @@ use super::{DNState, Object, Stream};
 use common::deletion::{Extra, Extras, Flags, ReferenceCounts, SharedExtras};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, SnId, StreamId};
-use common::offset::{SCoff, SLoff, SRoff};
+use common::info::PackedSlice;
+use common::offset::{ELoff, SCoff, SLoff, SRoff};
 use common::time::{TimeIntSec32, TimeSec};
 use common::{Error, Op, Result};
 use raft::codec;
@@ -98,9 +99,19 @@ struct ObjectRow {
     stream_count: u64,
     keyed: bool,
     created: u64,
+    sealed: bool,
+    packed: bool,
+    stream_record_offset: u64,
+    packed_records: u64,
+    packed_logical: u64,
+    packed_compressed: u64,
+    packed_extent: u64,
+    packed_extent_created: u64,
+    extent_logical_offset: u64,
 }
 raft::wire_struct!(ObjectRow, DnCkObject, {
-    name,flags,purge_only,id,framing,width,stream_count,keyed,created
+    name,flags,purge_only,id,framing,width,stream_count,keyed,created,sealed,packed,stream_record_offset,
+    packed_records,packed_logical,packed_compressed,packed_extent,packed_extent_created,extent_logical_offset
 });
 
 struct RefRow {
@@ -238,6 +249,17 @@ fn object_row(name: &str, object: &Object) -> ObjectRow {
         stream_count: object.streams.len() as u64,
         keyed: object.keyed,
         created: object.created.number(),
+        sealed: object.sealed,
+        packed: object.packed.is_some(),
+        stream_record_offset: object.packed.map_or(0, |slice| slice.stream_record_offset.number()),
+        packed_records: object.packed.map_or(0, |slice| slice.records.number()),
+        packed_logical: object.packed.map_or(0, |slice| slice.logical_length.number()),
+        packed_compressed: object.packed.map_or(0, |slice| slice.compressed_length.number()),
+        packed_extent: object.packed.map_or(0, |slice| slice.extent.number()),
+        packed_extent_created: object.packed.map_or(0, |slice| slice.extent_created.number()),
+        extent_logical_offset: object
+            .packed
+            .map_or(0, |slice| slice.extent_logical_offset.number() as u64),
     }
 }
 
@@ -868,6 +890,20 @@ fn read_object(
         id,
         framing,
         streams: references,
+        sealed: row.sealed,
+        packed: if row.packed {
+            Some(PackedSlice {
+                stream_record_offset: SRoff::of_number(row.stream_record_offset)?,
+                records: SRoff::of_number(row.packed_records)?,
+                logical_length: SLoff::of_number(row.packed_logical)?,
+                compressed_length: SCoff::of_number(row.packed_compressed)?,
+                extent: ExtentId::of_number(row.packed_extent)?,
+                extent_created: TimeSec::new(row.packed_extent_created),
+                extent_logical_offset: ELoff::of_number(row.extent_logical_offset)?,
+            })
+        } else {
+            None
+        },
         localflags: AtomicU8::new(0),
         keyed: row.keyed,
         created,

@@ -5691,10 +5691,9 @@ fn apply_sn_slot(
     for &(en, disk) in disks {
         let en_info = state.ens.entry(en).or_default();
         if !en_info.disks.contains_key(disk) {
-            en_info.disks.insert(
-                disk,
-                EnDiskInfo::new(0.0, 0.0, EnDiskStatus::Ready, now, Scn::new(1)),
-            );
+            en_info
+                .disks
+                .insert(disk, EnDiskInfo::new(0.0, 0.0, EnDiskStatus::Ready, now, Scn::new(1)));
             recompute_en_sync_due_times(en_info);
         }
     }
@@ -13053,7 +13052,10 @@ mod tests {
         let stream = &expected.stream_map[&name];
         assert!(stream.sealed_stream);
         assert_eq!(stream.sealed.len(), 2);
-        assert_eq!(expected.extent_table.iter().filter(|extent| extent.deletion.is_valid()).count(), 2);
+        assert_eq!(
+            expected.extent_table.iter().filter(|extent| extent.deletion.is_valid()).count(),
+            2
+        );
         let expected_sealed = stream.sealed.clone();
         let history = sn.on_raft(|_, node| Ok(node.state().capture().application)).unwrap();
         let disks = sn.disks.lock().unwrap().clone();
@@ -13084,7 +13086,10 @@ mod tests {
         assert!(restored.sealed_stream);
         assert_eq!(restored.sealed, expected_sealed);
         assert_eq!(restored.sealed_records, SRoff::new(10));
-        assert_eq!(replay.extent_table.iter().filter(|extent| extent.deletion.is_valid()).count(), 2);
+        assert_eq!(
+            replay.extent_table.iter().filter(|extent| extent.deletion.is_valid()).count(),
+            2
+        );
         assert_eq!(replay.extent_table[restored.sealed[0].get() as usize].records, ERoff::new(7));
         assert_eq!(replay.extent_table[restored.sealed[1].get() as usize].records, ERoff::new(3));
     }

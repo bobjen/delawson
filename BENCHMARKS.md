@@ -1837,3 +1837,50 @@ answered and found. BatchObjectInfo returned to the earlier SSD-backed rate on
 the repeat; the initial 380,433 names/s result was unusually low. Repeat run
 logs and data:
 `/tmp/delawson-objectinfo-depth128-repeat-mmz6law0/`.
+
+
+## Streamless empty objects, sealed and unsealed, 2026-12-25
+
+Repeated the standard 20M-object workload on the four-instance configuration.
+Creation used batches of 1,000, 16 clients × depth 16, and one trial. The
+unsealed run used the default empty `bench-create` path; the sealed-empty run
+used the new `--seal-empty` option, which sets the object seal flag on the same
+empty create request. Neither run uses append-and-seal or creates an SN stream.
+ObjectInfo used 16 clients × depth 128; BatchObjectInfo used 16 × depth 16;
+both used the default rich flags (23) and three 5-second trials.
+
+| Workload | Unsealed empty | Sealed empty | Sealed vs. unsealed |
+| --- | ---: | ---: | ---: |
+| Create, batch 1,000 | 1,348,867 objects/s (20M in 14.83 s) | 1,357,105 objects/s (20M in 14.74 s) | +0.6% |
+| ObjectInfo, batch 1 | 233,289 names/s | 233,589 names/s | +0.1% |
+| BatchObjectInfo, batch 1,000 | 1,254,577 names/s | 1,250,055 names/s | -0.4% |
+
+Unsealed ObjectInfo trials were 235,018, 232,177, and 232,672 names/s (range
+232,177–235,018; 1.2% spread); BatchObjectInfo trials were 1,232,702,
+1,259,896, and 1,271,134 names/s (range 1,232,702–1,271,134; 3.1% spread).
+Sealed ObjectInfo trials were 235,571, 233,034, and 232,162 names/s (range
+232,162–235,571; 1.5% spread); BatchObjectInfo trials were 1,255,959,
+1,255,570, and 1,238,637 names/s (range 1,238,637–1,255,959; 1.4% spread).
+Every lookup was answered and found. Sample responses had 162 bytes for one
+object and 147,053 bytes for 1,000 objects, including the four-byte frame; both
+contained zero streams, extents, and instances.
+
+The increase in create and lookup rates over the stream-creating benchmark
+comes from removing stream work: empty CreateObject and BatchCreateObject now
+store the object metadata in DN without creating a stream, so SN is not
+involved in this benchmark. The prior stream-creating workload made an SN
+stream-creation call for each object. The new ObjectInfo samples confirm there
+are no stream rows.
+For context, the 2026-12-10 repeat measured 766,453 creates/s, 134,638
+ObjectInfo names/s, and 525,559 BatchObjectInfo names/s. These are sequential
+runs across revisions, so the rates show the observed change rather than a
+controlled before/after comparison. This run still configures four extent
+instances, but creates no extents, so there is no EN data-write work either.
+
+Both detached runs used a temporary config copy setting
+`dn.common_object_small_append_bytes = 4096` to satisfy DN startup validation
+against the cluster's 4 KiB `seal_bytes`; the benchmark creates no appends, and
+the checked-in configuration was not changed for this adjustment. The detached
+runners exited 0 after cleanup. Logs and run data:
+`/tmp/delawson-object-bench-9ycr4hgy/` (unsealed) and
+`/tmp/delawson-sealed-empty-bench-foqg95oo/` (sealed).

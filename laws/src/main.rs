@@ -367,6 +367,9 @@ enum Cmd {
         /// Create each object with one nonempty append that seals it.
         #[arg(long)]
         append_and_seal: bool,
+        /// Seal each empty object at creation, without creating an SN stream.
+        #[arg(long, conflicts_with = "append_and_seal")]
+        seal_empty: bool,
         /// Payload bytes for --append-and-seal. Contents are generated per object
         /// from the client thread's RNG and are poorly compressible.
         #[arg(long, default_value_t = 9)]
@@ -715,9 +718,9 @@ fn verify_append_crc(
         return Ok(());
     };
     let actual = if parts.len() > 1 {
-        common::crc::concatenate(parts.iter().map(|(_, _, piece_crc, byte_len)| {
-            (*piece_crc, *byte_len)
-        }))
+        common::crc::concatenate(
+            parts.iter().map(|(_, _, piece_crc, byte_len)| (*piece_crc, *byte_len)),
+        )
     } else if verify {
         common::crc::of(bytes)
     } else {
@@ -984,6 +987,7 @@ fn run(cli: Cli) -> Result<()> {
             objects,
             batch,
             append_and_seal,
+            seal_empty,
             payload_bytes,
             zero_payload,
             crc,
@@ -1011,7 +1015,7 @@ fn run(cli: Cli) -> Result<()> {
                 trials: *trials,
                 timeout,
             };
-            bench_create(&target, &plan, &cluster.messaging)
+            bench_create(&target, &plan, *seal_empty, &cluster.messaging)
         }
         Cmd::BenchInfo {
             objects,
@@ -1287,21 +1291,34 @@ fn trial_prefix(prefix: &str, trial: usize) -> String {
     format!("{prefix}{trial}/")
 }
 
-fn bench_create(target: &Target, plan: &Objects, messaging: &Messaging) -> Result<()> {
+fn bench_create(
+    target: &Target,
+    plan: &Objects,
+    seal_empty: bool,
+    messaging: &Messaging,
+) -> Result<()> {
     let mut trial = 0;
     trials(&target.identity, plan.trials, || {
         trial += 1;
         let mine = Objects { prefix: trial_prefix(&plan.prefix, trial), ..plan.clone() };
-        create_once(target, &mine, messaging)
+        create_once(target, &mine, seal_empty, messaging)
     })
 }
 
-fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result<f64> {
+fn create_once(
+    target: &Target,
+    plan: &Objects,
+    seal_empty: bool,
+    messaging: &Messaging,
+) -> Result<f64> {
     if plan.batch == 0 || plan.clients == 0 || plan.depth == 0 {
         return Err(Error::new("--batch, --clients and --depth must all be positive"));
     }
     if plan.append_and_seal && plan.batch != 1 {
         return Err(Error::new("--append-and-seal requires --batch 1"));
+    }
+    if seal_empty && plan.append_and_seal {
+        return Err(Error::new("--seal-empty cannot be combined with --append-and-seal"));
     }
     if plan.append_and_seal && plan.payload_bytes == 0 {
         return Err(Error::new("--payload-bytes must be positive with --append-and-seal"));
@@ -1335,6 +1352,7 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                 keyed,
                 timeout,
                 append_and_seal,
+                seal_empty,
                 payload_bytes,
                 zero_payload,
                 supplied_crc,
@@ -1345,6 +1363,7 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                 plan.keyed,
                 plan.timeout,
                 plan.append_and_seal,
+                seal_empty,
                 plan.payload_bytes,
                 plan.zero_payload,
                 plan.crc,
@@ -1382,7 +1401,11 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                             payload.number_u32(parts.len() as u32);
                             for (holds, stored, piece_crc, _) in &parts {
                                 holds.write(&mut payload);
-                                payload.number_u64(if supplied_crc.is_some() { *piece_crc } else { 0 });
+                                payload.number_u64(if supplied_crc.is_some() {
+                                    *piece_crc
+                                } else {
+                                    0
+                                });
                                 payload.bytes(stored);
                             }
                             AppendFlags::SEAL.write(&mut payload);
@@ -1402,6 +1425,9 @@ fn create_once(target: &Target, plan: &Objects, messaging: &Messaging) -> Result
                                     payload.text("");
                                     payload.flag(false);
                                 }
+                            }
+                            if seal_empty {
+                                AppendFlags::SEAL.write(&mut payload);
                             }
                             Req::new(if batch == 1 { Op::CreateObject } else { Op::BatchCreate })
                                 .structure(payload)
@@ -1492,7 +1518,7 @@ fn create_one_extent(
     messaging: &Messaging,
 ) -> Result<()> {
     let mut conn = Conn::open(target.address, &target.identity, timeout, messaging)?;
-        let append = Cmd::Append {
+    let append = Cmd::Append {
         path: path.to_string(),
         framing: "lf".to_string(),
         records: Some(1),
@@ -1759,11 +1785,8 @@ fn append_parts(
         if raw_target == 0 {
             return Err(Error::new("append overhead exceeds the one-megabyte piece limit"));
         }
-        let chunks: Vec<&[u8]> = if block.is_empty() {
-            vec![block]
-        } else {
-            block.chunks(raw_target).collect()
-        };
+        let chunks: Vec<&[u8]> =
+            if block.is_empty() { vec![block] } else { block.chunks(raw_target).collect() };
         let multiple = chunks.len() > 1;
         let mut parts = Vec::with_capacity(chunks.len());
         let count = chunks.len();
@@ -1809,8 +1832,7 @@ fn append_parts(
     let mut at = 0;
     while at < block.len() {
         let mut end = (at + logical_target).min(block.len());
-        let (mut records, mut used, mut logical) =
-            framing.measure_with_logical(&block[at..end]);
+        let (mut records, mut used, mut logical) = framing.measure_with_logical(&block[at..end]);
         // If the estimate landed inside a record, include bytes through the next
         // boundary. A large record is therefore kept whole rather than forcing a
         // later reader to reconstruct it from adjacent pieces.

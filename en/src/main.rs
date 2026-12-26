@@ -6901,23 +6901,11 @@ mod tests {
             held_extent.appends[1].blocks[0].sealed
         );
         let primary_bytes = held_extent.appends[0].blocks[0]
-            .decrypt(
-                &primary._daily_cache,
-                &disk.extent_cache,
-                &process,
-                &held_extent,
-                None,
-            )
+            .decrypt(&primary._daily_cache, &disk.extent_cache, &process, &held_extent, None)
             .unwrap()
             .2;
         let replica_bytes = replicated_extent.appends[1].blocks[0]
-            .decrypt(
-                &replica._daily_cache,
-                &other.extent_cache,
-                &process,
-                &replicated_extent,
-                None,
-            )
+            .decrypt(&replica._daily_cache, &other.extent_cache, &process, &replicated_extent, None)
             .unwrap()
             .2;
         assert_eq!(primary_bytes, replica_bytes);
@@ -7375,9 +7363,7 @@ mod tests {
         same.logical_offset = Some(ELoff::ZERO);
         same.record_offset = Some(ERoff::ZERO);
         let mut held = disk.held.write().unwrap();
-        let place = held
-            .place(same.sn, same.extent, same.stage_id.unwrap(), same.created)
-            .unwrap();
+        let place = held.place(same.sn, same.extent, same.stage_id.unwrap(), same.created).unwrap();
         let result = held.write_append(
             place,
             &en._daily_cache,

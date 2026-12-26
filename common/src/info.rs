@@ -44,6 +44,47 @@ pub struct Described {
     /// The object-local number of that stream's first record, which is what makes
     /// an object's numbering continuous across the streams it is made of.
     pub first_record: ORoff,
+    /// Present when this object is a sealed slice of a shared common-object stream.
+    /// The shared stream and its current extent can still be open.
+    pub packed: Option<PackedSlice>,
+}
+
+/// One sealed small object inside a shared stream and its physical extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedSlice {
+    pub stream_record_offset: SRoff,
+    pub records: SRoff,
+    pub logical_length: SLoff,
+    pub compressed_length: SCoff,
+    pub extent: ExtentId,
+    pub extent_created: TimeSec,
+    /// The object's first logical byte within the backing EN extent. This is
+    /// what ObjectInfo exposes so callers can distinguish packed object slices.
+    pub extent_logical_offset: ELoff,
+}
+
+impl PackedSlice {
+    pub fn write(self, payload: &mut StructWriter) {
+        payload.sroff(self.stream_record_offset);
+        payload.sroff(self.records);
+        payload.sloff(self.logical_length);
+        payload.scoff(self.compressed_length);
+        payload.extent_id(self.extent);
+        payload.time_sec(self.extent_created);
+        payload.eloff(self.extent_logical_offset);
+    }
+
+    pub fn read(payload: &mut StructReader<'_>) -> Result<Self> {
+        Ok(Self {
+            stream_record_offset: payload.sroff()?,
+            records: payload.sroff()?,
+            logical_length: payload.sloff()?,
+            compressed_length: payload.scoff()?,
+            extent: payload.extent_id()?,
+            extent_created: payload.time_sec()?,
+            extent_logical_offset: payload.eloff()?,
+        })
+    }
 }
 
 impl Described {
@@ -74,6 +115,7 @@ impl Described {
         payload.number_u8(0);
         payload.number_u32(0);
         payload.number_u64(0);
+        payload.flag(false);
         payload.finish(Op::DescribedResp)
     }
 
@@ -96,6 +138,10 @@ impl Described {
         payload.number_u8(kind);
         payload.number_u32(width);
         payload.oroff(self.first_record);
+        payload.flag(self.packed.is_some());
+        if let Some(packed) = self.packed {
+            packed.write(&mut payload);
+        }
         payload.finish(Op::DescribedResp)
     }
 
@@ -120,6 +166,8 @@ impl Described {
             let kind = payload.number_u8()?;
             let width = payload.number_u32()?;
             let first_record = payload.oroff()?;
+            let packed =
+                if payload.flag()? { Some(PackedSlice::read(&mut payload)?) } else { None };
             payload.done()?;
             if object.object.is_none() {
                 return Ok((None, rest));
@@ -133,6 +181,7 @@ impl Described {
                     keyed,
                     framing: Framing::of_wire(kind, width)?,
                     first_record,
+                    packed,
                 }),
                 rest,
             ));
@@ -589,6 +638,9 @@ pub struct StreamRow {
     pub sn: SnId,
     /// The object-local number of this stream's first record.
     pub first_record: ORoff,
+    /// The stream-local record corresponding to `first_record`. Usually zero;
+    /// packed objects start at a record offset inside their shared stream.
+    pub stream_record_offset: SRoff,
     /// Records in it once sealed, and **`UNKNOWN` while it is the one being appended
     /// to** — how far that one reaches is not the DN's to say (§6.3).
     pub records: SRoff,
@@ -613,6 +665,7 @@ impl StreamRow {
         payload.stream_id(self.stream);
         payload.sn_id(self.sn);
         payload.oroff(self.first_record);
+        payload.sroff(self.stream_record_offset);
         payload.sroff(self.records);
         payload.time_sec(self.created);
         payload.extent_id(self.totals.extents);
@@ -628,6 +681,7 @@ impl StreamRow {
             stream: payload.stream_id()?,
             sn: payload.sn_id()?,
             first_record: payload.oroff()?,
+            stream_record_offset: payload.sroff()?,
             records: payload.sroff()?,
             created: payload.time_sec()?,
             totals: Totals {
@@ -1056,6 +1110,7 @@ mod tests {
             keyed: false,
             framing: Framing::Lf,
             first_record: ORoff::new(400),
+            packed: None,
         }
     }
 
@@ -1126,6 +1181,7 @@ mod tests {
             stream,
             sn: SnId::new(0),
             first_record: ORoff::new(first_record),
+            stream_record_offset: SRoff::ZERO,
             records: SRoff::new(records),
             created: TimeSec::new(1_000_000),
             totals: Totals::unknown(),

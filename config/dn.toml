@@ -17,9 +17,6 @@ max_concat_sources = 1024
 # self-sealing object creation and substitutes fixed stream totals.
 send_append_to_sn = true
 
-# Diagnostic benchmark switch. False skips SN stream creation for empty-object creates.
-send_stream_create_to_sn = true
-
 # Raft consensus for this DN. With no members listed, this process is a singleton.
 # To replicate the DN group, configure the same ring and member map on every member.
 [raft]

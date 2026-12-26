@@ -24,8 +24,8 @@ use common::deletion::{
 use common::framing::Framing;
 use common::ids::{DnId, ExtentId, ObjectId, RangeId, SnId, StreamId};
 use common::info::{
-    AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, Listing, ObjectName, Shape,
-    StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
+    AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, Listing, ObjectName,
+    PackedSlice, Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
 };
 use common::logw;
 use common::offset::{OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
@@ -34,7 +34,8 @@ use common::routing;
 use common::server::{self, Process, Reply, Service};
 use common::time::TimeSec;
 use common::{
-    AppendIntent, AppendPayloadMetadata, Arg, Op, Req, Resp, Status, StructWriter, structure,
+    AppendIntent, AppendPayloadMetadata, Arg, EnReceipt, Op, Req, Resp, Status, StructWriter,
+    structure,
 };
 #[cfg(test)]
 use parking_lot::{
@@ -169,17 +170,27 @@ fn detailed(
         let streams = object.streams_from(table).skip(first);
         let streams = streams.take(room as usize);
         for (at, held) in streams {
+            let packed = object.packed;
             rows.push(StreamRow {
                 stream: held.id,
                 sn: held.sn,
                 first_record: at,
+                stream_record_offset: packed
+                    .map_or(SRoff::ZERO, |slice| slice.stream_record_offset),
                 // ⚠️ UNKNOWN, not zero: how far the stream being appended to reaches is
                 // not the DN's to say (§6.3), and a sealed stream may hold nothing.
-                records: held.records,
+                records: packed.map_or(held.records, |slice| slice.records),
                 created: held.created,
                 // Logical totals are exact once sealed; compressed totals can change later.
                 // ObjectInfo reads SN totals for its reply without changing this cache.
-                totals: visible_totals(object.framing, held.totals(), held.records),
+                totals: packed.map_or_else(
+                    || visible_totals(object.framing, held.totals(), held.records),
+                    |slice| Totals {
+                        extents: ExtentId::FIRST,
+                        logical: slice.logical_length,
+                        compressed: slice.compressed_length,
+                    },
+                ),
                 given: ExtentId::FIRST,
             });
         }
@@ -272,11 +283,17 @@ struct Object {
     /// changed: everything that reads or writes this object's records needs it.
     framing: Framing,
     /// The streams this object is made of, in order. SN commits the first stream
-    /// before the DN action publishes the object that refers to it.
+    /// before the DN action publishes the object that refers to it. Empty objects
+    /// have none until their first nonempty append.
     ///
     /// A stream fills, so an object grows more of them; the last is the one appends
     /// go to and the record ranges say which holds what.
     streams: Vec<StreamId>,
+    /// The object-level seal is independent of its tail stream and remains
+    /// meaningful for an empty object with no stream.
+    sealed: bool,
+    /// A sealed object stored as a slice inside a shared, still-open stream.
+    packed: Option<PackedSlice>,
     /// Transient flags, separate from persisted flags in deletion. Most objects
     /// only have this zeroed byte; append coordination uses bit 0x1.
     localflags: AtomicU8,
@@ -292,6 +309,13 @@ struct ObjectEvent {
 struct ObjectEventState {
     answer: Option<Resp>,
     waiters: Vec<(Respond, bool)>,
+}
+
+#[derive(Clone, Copy)]
+struct CommonStream {
+    name: StreamName,
+    sn: SnId,
+    logical_bytes: u64,
 }
 
 impl ObjectEvent {
@@ -1188,6 +1212,8 @@ impl Object {
             id: ObjectId::NONE,
             framing: Framing::Bytes,
             streams: Vec::new(),
+            sealed: false,
+            packed: None,
             localflags: AtomicU8::new(0),
             keyed: false,
             created: TimeSec::EPOCH,
@@ -1240,12 +1266,6 @@ impl Object {
         })
     }
 
-    /// Nothing here can be appended to or read yet: it has no stream, or the next
-    /// one is being asked for. Waiting is better than a transient missing-stream answer.
-    fn between_streams(&self) -> bool {
-        self.streams.is_empty() || self.append_blocked()
-    }
-
     /// What this object is, at one of its streams: the last for an append, or the one
     /// holding a record for a read.
     fn args(
@@ -1255,6 +1275,24 @@ impl Object {
         dn: DnId,
         record: Option<ORoff>,
     ) -> Option<Vec<Arg>> {
+        if self.streams.is_empty() {
+            if record.is_some() {
+                return None;
+            }
+            return Some(
+                Described {
+                    object: self.named(range),
+                    dn,
+                    stream: StreamName { range, stream: StreamId::NONE, created: TimeSec::EPOCH },
+                    sn: SnId::NONE,
+                    keyed: self.keyed,
+                    framing: self.framing,
+                    first_record: ORoff::ZERO,
+                    packed: None,
+                }
+                .args(),
+            );
+        }
         // ⚠️ The position comes back *with* the stream, because the stream does not carry
         // it (§17.33.1) — the same shape as `sn::Placed`, and for the same reason.
         let (first, held) = match record {
@@ -1270,6 +1308,7 @@ impl Object {
                 keyed: self.keyed,
                 framing: self.framing,
                 first_record: first,
+                packed: self.packed,
             }
             .args(),
         )
@@ -1286,6 +1325,9 @@ impl Object {
     /// ⚠️ **`ORoff::NONE` while the last stream is open**, because how far that one reaches is
     /// not the DN's to say (§6.3).
     fn records(&self, table: &[Stream]) -> ORoff {
+        if let Some(packed) = self.packed {
+            return ORoff::from_stream(packed.records);
+        }
         match self.streams_from(table).last() {
             Some((_, last)) if last.records.is_none() => ORoff::NONE,
             Some((at, last)) => {
@@ -1309,6 +1351,9 @@ impl Object {
     }
 
     fn cached_extents(&self, table: &[Stream]) -> OEoff {
+        if self.packed.is_some() {
+            return OEoff::new(1);
+        }
         self.streams.iter().map(|id| &table[id.get() as usize]).fold(
             OEoff::ZERO,
             |total, stream| {
@@ -1322,6 +1367,9 @@ impl Object {
     }
 
     fn logical(&self, table: &[Stream]) -> OLoff {
+        if let Some(packed) = self.packed {
+            return OLoff::from_stream(packed.logical_length);
+        }
         // Sum in the visible space, before any canonical total can overflow.
         // An unrepresentable byte count does not restrict the object's records.
         let mut total = OLoff::ZERO;
@@ -1342,6 +1390,9 @@ impl Object {
     }
 
     fn compressed(&self, table: &[Stream]) -> OCoff {
+        if let Some(packed) = self.packed {
+            return OCoff::from_stream(packed.compressed_length);
+        }
         self.streams.iter().map(|id| &table[id.get() as usize]).fold(
             OCoff::ZERO,
             |total, stream| {
@@ -1362,6 +1413,10 @@ impl Object {
     /// The stream holding an object-local record number: the sealed one whose range
     /// covers it, or the last, whose reach is not known here.
     fn holding<'a>(&'a self, table: &'a [Stream], record: ORoff) -> Option<(ORoff, &'a Stream)> {
+        if let Some(packed) = self.packed {
+            return (record < ORoff::from_stream(packed.records))
+                .then(|| (ORoff::ZERO, &table[self.streams[0].get() as usize]));
+        }
         for (at, held) in self.streams_from(table) {
             if held.records.is_none()
                 || record < at.plus(ORoff::from_stream(held.records)).expect("record fits")
@@ -1421,7 +1476,10 @@ fn extent_asks(range: RangeId, rows: &[StreamRow], from: ORoff) -> HashMap<SnId,
         groups.entry(row.sn).or_default().push(ExtentAsk {
             row: at,
             name: StreamName { range, stream: row.stream, created: row.created },
-            from: stream_start(from, row.first_record),
+            from: row
+                .stream_record_offset
+                .plus(stream_start(from, row.first_record))
+                .expect("stream record offset fits"),
         });
     }
     groups
@@ -1501,19 +1559,38 @@ fn visible_totals(framing: Framing, mut totals: Totals, records: SRoff) -> Total
 
 /// Assemble each reference independently: sharing a stream does not consume its summary.
 fn merge_object_info(mut held: Levelled, runs: &[Option<ExtentReply>], limit: u64) -> Vec<Arg> {
-    let framing =
-        Described::of_args(&held.head).ok().and_then(|(row, _)| row).map(|row| row.framing);
+    let described = Described::of_args(&held.head).ok().and_then(|(row, _)| row);
+    let framing = described.map(|row| row.framing);
+    let packed = described.and_then(|row| row.packed);
     let mut body = Vec::new();
     let mut extents = OEoff::ZERO;
     let mut given = 0;
     assert_eq!(held.rows.len(), runs.len());
     for (row, reply) in held.rows.iter_mut().zip(runs) {
         if let Some((run, rows)) = reply {
-            row.totals =
-                visible_totals(framing.unwrap_or(Framing::Length), run.totals, row.records);
+            let rows: Vec<_> = if let Some(slice) = packed {
+                rows.iter()
+                    .filter(|extent| {
+                        extent.id == slice.extent && extent.created == slice.extent_created
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                rows.clone()
+            };
+            if let Some(slice) = packed {
+                row.totals = Totals {
+                    extents: ExtentId::FIRST,
+                    logical: slice.logical_length,
+                    compressed: slice.compressed_length,
+                };
+            } else {
+                row.totals =
+                    visible_totals(framing.unwrap_or(Framing::Length), run.totals, row.records);
+            }
 
             row.given = ExtentId::of_number(rows.len() as u64).expect("extent row count fits");
-            if run.next.is_some() {
+            if packed.is_none() && run.next.is_some() {
                 held.shape.next = held.shape.next.min(
                     row.first_record
                         .plus(ORoff::from_stream(run.next))
@@ -1521,7 +1598,7 @@ fn merge_object_info(mut held: Levelled, runs: &[Option<ExtentReply>], limit: u6
                 );
             }
             body.push(row.arg());
-            for extent in rows {
+            for extent in &rows {
                 let mut extent = extent.clone();
                 if let Some(framing) = framing.filter(|f| f.overhead() != 0) {
                     extent.logical = if extent.logical.is_none() || extent.records.is_none() {
@@ -1683,6 +1760,9 @@ struct DN {
     retired_objects: Mutex<std::collections::HashSet<String>>,
     create_rejects: Mutex<CreateRejects>,
     pending_events: PendingEvents,
+    /// The one shared stream currently receiving packed small objects. On restart
+    /// this is recovered lazily from the packed objects in the DN table.
+    common_stream: Mutex<Option<CommonStream>>,
     /// This DN's own identity.
     dn: DnId,
     /// The RangeId managed by this DN (#109, `routing::range_of_dn`).
@@ -1851,6 +1931,93 @@ impl DN {
         self.common.global_lock.write()
     }
 
+    /// Return the current shared stream, creating its reserved identity before
+    /// sending the first AppendIntent. Concurrent first writers join SN's pending
+    /// stream open, so only one DN identity is needed.
+    fn common_stream_for_append(
+        &self,
+        process: &Process,
+        append_bytes: u64,
+    ) -> common::Result<(CommonStream, bool, bool)> {
+        let mut current = self.common_stream.lock().expect("DN common stream");
+        if let Some(stream) = *current {
+            let state = self.state_read();
+            let slot = stream.name.stream.get() as usize;
+            let live = state.stream_table.get(slot).is_some_and(|held| {
+                held.id == stream.name.stream
+                    && held.created == stream.name.created
+                    && held.sn == stream.sn
+                    && held.records.is_none()
+                    && held.deletion.readable(false)
+            });
+            if live || state.stream_table.get(slot).is_none_or(|held| held.id != stream.name.stream)
+            {
+                drop(state);
+                let mut stream = stream;
+                stream.logical_bytes = stream.logical_bytes.saturating_add(append_bytes);
+                let seal_after = stream.logical_bytes >= self.config.common_object_bytes;
+                *current = Some(stream);
+                return Ok((stream, false, seal_after));
+            }
+            *current = None;
+        }
+
+        let recovered = {
+            let state = self.state_read();
+            let mut recovered: Option<CommonStream> = None;
+            state.object_table.for_each(|object| {
+                if !object.deletion.readable(false) || object.packed.is_none() {
+                    return;
+                }
+                let Some(id) = object.streams.last().copied() else { return };
+                let Some(held) = state.stream_table.get(id.get() as usize) else { return };
+                if held.id == id && held.records.is_none() && held.deletion.readable(false) {
+                    let stream = recovered.get_or_insert(CommonStream {
+                        name: StreamName {
+                            range: self.mine,
+                            stream: held.id,
+                            created: held.created,
+                        },
+                        sn: held.sn,
+                        logical_bytes: 0,
+                    });
+                    if stream.name.stream == held.id && stream.name.created == held.created {
+                        stream.logical_bytes = stream.logical_bytes.saturating_add(
+                            object.packed.expect("checked packed object").logical_length.number(),
+                        );
+                    }
+                }
+            });
+            recovered
+        };
+        if let Some(mut stream) = recovered {
+            stream.logical_bytes = stream.logical_bytes.saturating_add(append_bytes);
+            let seal_after = stream.logical_bytes >= self.config.common_object_bytes;
+            *current = Some(stream);
+            return Ok((stream, false, seal_after));
+        }
+
+        let sn =
+            process.pick(ServiceKind::Sn).map_err(|error| common::Error::new(error.to_string()))?;
+        let sn_id =
+            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
+        let id = self.reserve_stream()?;
+        let stream = CommonStream {
+            name: StreamName { range: self.mine, stream: id, created: TimeSec::now() },
+            sn: sn_id,
+            logical_bytes: append_bytes,
+        };
+        *current = Some(stream);
+        Ok((stream, true, stream.logical_bytes >= self.config.common_object_bytes))
+    }
+
+    fn clear_common_stream(&self, name: StreamName) {
+        let mut current = self.common_stream.lock().expect("DN common stream");
+        if current.is_some_and(|stream| stream.name == name) {
+            *current = None;
+        }
+    }
+
     #[cfg(test)]
     fn objects(&self) -> MappedRwLockReadGuard<'_, ObjectTable> {
         RwLockReadGuard::map(self.common.global_lock.read(), |state: &DNState| &state.object_table)
@@ -1949,7 +2116,7 @@ impl DN {
                     Err(Resp::error(Status::NotFound, "no object"))
                 };
             };
-            if object.append_blocked() || object.streams.is_empty() {
+            if object.append_blocked() {
                 return Err(bad("object extension is in progress; retry deletion"));
             }
             // `purge_only` is an object's persistent deletion policy. On its first
@@ -2582,6 +2749,8 @@ impl DN {
                     id: object_id,
                     framing: framing.expect("at least two sources"),
                     streams: Vec::new(),
+                    sealed: false,
+                    packed: None,
                     localflags: AtomicU8::new(0),
                     keyed: keyed.expect("at least two sources"),
                     created,
@@ -2694,6 +2863,8 @@ impl DN {
                 id: object_id,
                 framing: framing.expect("at least two sources"),
                 streams: copied,
+                sealed: false,
+                packed: None,
                 localflags: AtomicU8::new(0),
                 keyed: keyed.expect("at least two sources"),
                 created,
@@ -3003,6 +3174,7 @@ impl DN {
         enum Target {
             Missing(bool),
             Existing(Described),
+            Streamless(Described),
             Wait(Arc<ObjectEvent>),
         }
 
@@ -3047,33 +3219,42 @@ impl DN {
                         return reply
                             .send(bad(format!("could not overwrite object {}", wanted.name)));
                     }
+                    if object.sealed || object.packed.is_some() {
+                        return reply.send(bad("object is sealed"));
+                    }
                     if object.framing != wanted.framing {
                         return reply.send(bad(format!(
                             "that object is framed {} because it was made that way, not {}",
                             object.framing, wanted.framing
                         )));
                     }
-                    let Some((first_record, stream)) =
-                        object.streams_from(&state.stream_table).last()
-                    else {
-                        return reply.send(Resp::error(
-                            Status::Internal,
-                            format!("{} has no stream", wanted.name),
-                        ));
-                    };
-                    Target::Existing(Described {
-                        object: object.named(self.mine),
-                        dn: self.dn,
-                        stream: StreamName {
-                            range: self.mine,
-                            stream: stream.id,
-                            created: stream.created,
-                        },
-                        sn: stream.sn,
-                        keyed: object.keyed,
-                        framing: object.framing,
-                        first_record,
-                    })
+                    if object.streams.is_empty() {
+                        Target::Streamless(
+                            object
+                                .args(&state.stream_table, self.mine, self.dn, None)
+                                .and_then(|args| Described::of_args(&args).ok()?.0)
+                                .expect("streamless object description"),
+                        )
+                    } else {
+                        let (first_record, stream) = object
+                            .streams_from(&state.stream_table)
+                            .last()
+                            .expect("nonempty streams");
+                        Target::Existing(Described {
+                            object: object.named(self.mine),
+                            dn: self.dn,
+                            stream: StreamName {
+                                range: self.mine,
+                                stream: stream.id,
+                                created: stream.created,
+                            },
+                            sn: stream.sn,
+                            keyed: object.keyed,
+                            framing: object.framing,
+                            first_record,
+                            packed: object.packed,
+                        })
+                    }
                 }
             }
         };
@@ -3111,6 +3292,11 @@ impl DN {
             Target::Existing(described) => {
                 self.append_existing(process, wanted.name, described, metadata, reply);
             }
+            Target::Streamless(described) => {
+                self.append_to_streamless(
+                    process, wanted, flags, expect, described, metadata, reply,
+                );
+            }
             Target::Wait(event) => {
                 let dn = Arc::clone(self);
                 let process = Arc::clone(process);
@@ -3122,6 +3308,331 @@ impl DN {
                     true,
                 );
             }
+        }
+    }
+
+    /// An empty object gets its first stream only when a nonempty append arrives.
+    /// The object gate keeps two first appends from publishing competing streams.
+    fn append_to_streamless(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        wanted: Wanted,
+        flags: AppendFlags,
+        expect: Expecting,
+        described: Described,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        if metadata.payload_len() == 0 && !flags.seal() {
+            return reply.send(Resp::from_args(Status::Ok, described.args()).id(0));
+        }
+
+        enum Gate {
+            Started,
+            Wait(Arc<ObjectEvent>),
+            Retry,
+            Error(Resp),
+        }
+        let gate = {
+            let state = self.state_write();
+            let Some(object) = state.object_table.get(wanted.name.as_str()) else {
+                return reply.send(Resp::error(Status::NotFound, "object disappeared"));
+            };
+            if object.id != described.object.object || object.created != described.object.created {
+                Gate::Retry
+            } else if !expect.holds(object.named(self.mine)) {
+                Gate::Error(Resp::error(Status::NotFound, "object identity changed"))
+            } else if object.sealed {
+                Gate::Error(bad("object is sealed"))
+            } else if !object.streams.is_empty() {
+                Gate::Retry
+            } else if object.append_blocked() {
+                Gate::Wait(
+                    self.pending_events
+                        .get(object.pending_key())
+                        .expect("blocked object has a pending event"),
+                )
+            } else {
+                self.pending_events.start(
+                    object.pending_key(),
+                    &object.localflags,
+                    APPEND_IN_PROGRESS,
+                );
+                Gate::Started
+            }
+        };
+        match gate {
+            Gate::Error(error) => return reply.send(error),
+            Gate::Retry => {
+                return self.create_or_append_one(process, wanted, flags, expect, metadata, reply);
+            }
+            Gate::Wait(event) => {
+                let dn = Arc::clone(self);
+                let process = Arc::clone(process);
+                return self.park_event(
+                    event,
+                    Respond::new(move |_| {
+                        dn.create_or_append_one(&process, wanted, flags, expect, metadata, reply)
+                    }),
+                    true,
+                );
+            }
+            Gate::Started => {}
+        }
+
+        let row_base = DnCreateRow {
+            name: wanted.name.clone(),
+            id: described.object.object,
+            keyed: described.keyed,
+            framing: described.framing,
+            created: described.object.created,
+            stream: StreamId::NONE,
+            sn: SnId::NONE,
+            packed: None,
+        };
+
+        if metadata.payload_len() == 0 {
+            let action = match dn_action(&DnCreateCmd { rows: vec![row_base], flags, done: None }) {
+                Ok(action) => action,
+                Err(error) => {
+                    let answer = Resp::error(Status::Internal, error.to_string());
+                    self.finish_streamless_append(
+                        wanted.name.as_str(),
+                        described.object,
+                        answer.clone(),
+                    );
+                    return reply.send(answer);
+                }
+            };
+            return self.commit_streamless_append(
+                action,
+                wanted.name,
+                described.object,
+                Vec::new(),
+                process,
+                reply,
+            );
+        }
+
+        let sn = match process.pick(ServiceKind::Sn) {
+            Ok(sn) => sn.to_string(),
+            Err(error) => {
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.finish_streamless_append(
+                    wanted.name.as_str(),
+                    described.object,
+                    answer.clone(),
+                );
+                return reply.send(answer);
+            }
+        };
+        let sn_number =
+            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
+        let stream = match self.reserve_stream() {
+            Ok(stream) => stream,
+            Err(error) => {
+                let answer = Resp::error(Status::Internal, error.to_string());
+                self.finish_streamless_append(
+                    wanted.name.as_str(),
+                    described.object,
+                    answer.clone(),
+                );
+                return reply.send(answer);
+            }
+        };
+        let mut row = row_base;
+        row.stream = stream;
+        row.sn = sn_number;
+        let stream_name = StreamName { range: self.mine, stream, created: row.created };
+        let intent = AppendIntent {
+            stream: stream_name,
+            new_stream: true,
+            sealed: None,
+            framing: metadata.framing,
+            pieces: metadata.pieces.clone(),
+            seal_after: metadata.seal_after,
+            return_metadata: metadata.return_metadata,
+            fe: metadata.fe.clone(),
+            ticket: metadata.ticket,
+        };
+        let identity = sn.clone();
+        let dn = Arc::clone(self);
+        let callback_process = Arc::clone(process);
+        let failed_name = wanted.name.clone();
+        let failed_reply = reply.clone();
+        let finish_append = move |appended: Resp| {
+            if appended.status != Status::Ok {
+                dn.cancel_stream_ids(&[stream]);
+                dn.finish_streamless_append(
+                    wanted.name.as_str(),
+                    described.object,
+                    appended.clone(),
+                );
+                return reply.send(appended);
+            }
+            let done = if flags.seal() {
+                match appended.args().last().and_then(|arg| {
+                    StreamDone::of_args(std::slice::from_ref(arg)).ok().map(|value| value.0)
+                }) {
+                    Some(done) => Some(done),
+                    None => {
+                        dn.cancel_stream_ids(&[stream]);
+                        let answer = Resp::error(
+                            Status::Internal,
+                            "self-sealing append returned invalid stream totals",
+                        );
+                        dn.finish_streamless_append(
+                            wanted.name.as_str(),
+                            described.object,
+                            answer.clone(),
+                        );
+                        return reply.send(answer);
+                    }
+                }
+            } else {
+                None
+            };
+            let appended_args = appended.into_args();
+            let action = match dn_action(&DnCreateCmd { rows: vec![row], flags, done }) {
+                Ok(action) => action,
+                Err(error) => {
+                    dn.cancel_stream_ids(&[stream]);
+                    let answer = Resp::error(Status::Internal, error.to_string());
+                    dn.finish_streamless_append(
+                        wanted.name.as_str(),
+                        described.object,
+                        answer.clone(),
+                    );
+                    return reply.send(answer);
+                }
+            };
+            dn.commit_streamless_append(
+                action,
+                wanted.name,
+                described.object,
+                appended_args,
+                &callback_process,
+                reply,
+            );
+        };
+        if self.config.send_append_to_sn {
+            if let Err(error) = process.ask(&identity, &intent.request(), finish_append) {
+                self.cancel_stream_ids(&[stream]);
+                self.finish_streamless_append(
+                    failed_name.as_str(),
+                    described.object,
+                    Resp::error(Status::Internal, error.to_string()),
+                );
+                failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        } else {
+            // Match the existing isolated benchmark path, which only supports a
+            // one-record self-sealing append.
+            if !flags.seal() || !metadata.seal_after {
+                self.cancel_stream_ids(&[stream]);
+                let answer = Resp::error(
+                    Status::BadRequest,
+                    "DN append bypass only supports self-sealing benchmark creates",
+                );
+                self.finish_streamless_append(
+                    failed_name.as_str(),
+                    described.object,
+                    answer.clone(),
+                );
+                return failed_reply.send(answer);
+            }
+            let fixed = StreamDone {
+                records: SRoff::new(1),
+                totals: Totals {
+                    extents: ExtentId::new(1),
+                    logical: SLoff::new(1),
+                    compressed: SCoff::new(1),
+                },
+            };
+            finish_append(Resp::from_args(Status::Ok, vec![fixed.arg()]).id(0));
+        }
+    }
+
+    fn commit_streamless_append(
+        self: &Arc<Self>,
+        action: raft::Action,
+        name: String,
+        object: ObjectName,
+        appended: Vec<Arg>,
+        process: &Process,
+        reply: Respond,
+    ) {
+        let workers = process.worker_queue();
+        let dn = Arc::clone(self);
+        let proposal_dn = Arc::clone(self);
+        let error_name = name.clone();
+        let queue_dn = Arc::clone(&dn);
+        queue_dn.queue_client_async(action, move |proposal| match proposal {
+            Ok(index) => {
+                let completed_dn = Arc::clone(&proposal_dn);
+                proposal_dn.when_applied(index, move |applied| {
+                    workers.run(move || {
+                        let answer = match applied {
+                            Err(error) => Resp::error(Status::Internal, error.to_string()),
+                            Ok(()) => {
+                                let rejected = completed_dn
+                                    .create_rejects
+                                    .lock()
+                                    .expect("create rejects")
+                                    .take(object.object);
+                                if let Some(answer) = rejected {
+                                    answer
+                                } else {
+                                    match completed_dn.look(&name) {
+                                        Some(mut args) => {
+                                            let (described, _) =
+                                                Described::of_args(&args).unwrap_or((None, &[]));
+                                            if described.is_none_or(|row| row.object != object) {
+                                                Resp::error(
+                                                    Status::NotFound,
+                                                    "object identity changed",
+                                                )
+                                            } else {
+                                                args.extend(appended);
+                                                Resp::from_args(Status::Ok, args).id(0)
+                                            }
+                                        }
+                                        None => Resp::error(
+                                            Status::Internal,
+                                            format!("{error_name} went missing"),
+                                        ),
+                                    }
+                                }
+                            }
+                        };
+                        completed_dn.finish_streamless_append(&name, object, answer.clone());
+                        reply.send(answer);
+                    });
+                });
+            }
+            Err(error) => {
+                let answer = Resp::error(Status::Internal, error.to_string());
+                dn.finish_streamless_append(&name, object, answer.clone());
+                reply.send(answer);
+            }
+        });
+    }
+
+    fn finish_streamless_append(&self, name: &str, object: ObjectName, answer: Resp) {
+        let event = {
+            let state = self.state_write();
+            state.object_table.get(name).and_then(|held| {
+                (held.id == object.object && held.created == object.created).then(|| {
+                    self.pending_events.finish(
+                        held.pending_key(),
+                        &held.localflags,
+                        APPEND_IN_PROGRESS,
+                    )
+                })?
+            })
+        };
+        if let Some(event) = event {
+            self.wake(event, answer);
         }
     }
 
@@ -3284,6 +3795,14 @@ impl DN {
         metadata: AppendPayloadMetadata,
         reply: Respond,
     ) {
+        let logical = metadata.logical_len();
+        if flags.seal()
+            && self.config.common_object_small_append_bytes != 0
+            && logical <= u64::from(self.config.common_object_small_append_bytes)
+            && metadata.payload_len() <= u64::from(self.config.common_object_small_append_bytes)
+        {
+            return self.create_packed_object_after_append(process, wanted, flags, metadata, reply);
+        }
         if flags.seal() != metadata.seal_after {
             return reply.send(Resp::error(
                 Status::BadRequest,
@@ -3316,6 +3835,7 @@ impl DN {
             created: TimeSec::now(),
             stream,
             sn: sn_number,
+            packed: None,
         };
         let stream_name = StreamName { range: self.mine, stream, created: row.created };
         let intent = AppendIntent {
@@ -3461,6 +3981,197 @@ impl DN {
         }
     }
 
+    /// Create a sealed object as a slice of the shared open stream. The EN receipt
+    /// supplies the exact extent-local logical and record offsets for ObjectInfo and
+    /// read routing; the backing stream itself remains open for later small objects.
+    fn create_packed_object_after_append(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        wanted: Wanted,
+        flags: AppendFlags,
+        metadata: AppendPayloadMetadata,
+        reply: Respond,
+    ) {
+        let return_metadata = metadata.return_metadata;
+        let append_bytes = metadata.logical_len();
+        let (common, new_stream, seal_after) =
+            match self.common_stream_for_append(process, append_bytes) {
+                Ok(common) => common,
+                Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
+            };
+        let id = match self.reserve_object_id() {
+            Ok(id) => id,
+            Err(error) => {
+                if new_stream {
+                    self.clear_common_stream(common.name);
+                    self.cancel_stream_ids(&[common.name.stream]);
+                }
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        };
+        let row = DnCreateRow {
+            name: wanted.name.clone(),
+            id,
+            keyed: wanted.keyed,
+            framing: wanted.framing,
+            created: common.name.created,
+            stream: common.name.stream,
+            sn: common.sn,
+            packed: None,
+        };
+        let mut intent_metadata = metadata.clone();
+        // The caller seals the small object. SN and EN must leave the common
+        // backing stream and extent open for the next packed object, unless this
+        // append reaches the configured common-object size limit.
+        intent_metadata.seal_after = seal_after;
+        intent_metadata.return_metadata = true;
+        let intent = AppendIntent {
+            stream: common.name,
+            new_stream,
+            sealed: None,
+            framing: intent_metadata.framing,
+            pieces: intent_metadata.pieces.clone(),
+            seal_after,
+            return_metadata: true,
+            fe: intent_metadata.fe.clone(),
+            ticket: intent_metadata.ticket,
+        };
+        let identity = format!("SN{}", common.sn);
+        let dn = Arc::clone(self);
+        let callback_process = Arc::clone(process);
+        let workers = callback_process.worker_queue();
+        let failed_reply = reply.clone();
+        let reserved = vec![row.clone()];
+        let reserved_on_error = reserved.clone();
+        let metadata_for_retry = metadata.clone();
+        let wanted_for_retry = wanted.clone();
+        let flags_for_retry = flags;
+        let retry_reply = reply.clone();
+        let finish_append = move |appended: Resp| {
+            if appended.status == Status::Sealed {
+                dn.clear_common_stream(common.name);
+                dn.cancel_pending_ids(&reserved);
+                return dn.create_packed_object_after_append(
+                    &callback_process,
+                    wanted_for_retry,
+                    flags_for_retry,
+                    metadata_for_retry,
+                    retry_reply,
+                );
+            }
+            if appended.status != Status::Ok {
+                dn.cancel_pending_ids(&reserved);
+                dn.clear_common_stream(common.name);
+                if new_stream {
+                    dn.cancel_stream_ids(&[common.name.stream]);
+                }
+                return reply.send(appended);
+            }
+            let (packed, done) =
+                match packed_slice_of_append(appended.args(), &metadata, seal_after) {
+                    Ok(packed) => packed,
+                    Err(error) => {
+                        dn.cancel_pending_ids(&reserved);
+                        if new_stream {
+                            dn.clear_common_stream(common.name);
+                            dn.cancel_stream_ids(&[common.name.stream]);
+                        }
+                        return reply.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                };
+            let mut row = row;
+            row.packed = Some(packed);
+            let rows = vec![row];
+            let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags, done }) {
+                Ok(action) => action,
+                Err(error) => {
+                    dn.cancel_pending_ids(&rows);
+                    return reply.send(Resp::error(Status::Internal, error.to_string()));
+                }
+            };
+            let applied_dn = Arc::clone(&dn);
+            let mut appended_args = appended.into_args();
+            if done.is_some() {
+                appended_args.pop();
+            }
+            let name = wanted.name.clone();
+            let queued_dn = Arc::clone(&dn);
+            queued_dn.queue_client_async(action, move |proposal| match proposal {
+                Ok(index) => {
+                    let completed_dn = Arc::clone(&applied_dn);
+                    dn.when_applied(index, move |applied| {
+                        workers.run(move || match applied {
+                            Err(error) => {
+                                completed_dn.cancel_pending_ids(&rows);
+                                logw!(
+                                    "DN packed object create action did not finish",
+                                    "error {error}"
+                                );
+                                reply.send(Resp::error(Status::Internal, error.to_string()));
+                            }
+                            Ok(()) => {
+                                if done.is_some() {
+                                    completed_dn.clear_common_stream(common.name);
+                                }
+                                if let Some(answer) = completed_dn
+                                    .create_rejects
+                                    .lock()
+                                    .expect("create rejects")
+                                    .take(id)
+                                {
+                                    completed_dn.cancel_pending_ids(&rows);
+                                    return reply.send(answer);
+                                }
+                                let made = match completed_dn
+                                    .create_targets(std::slice::from_ref(&wanted), &rows)
+                                {
+                                    Ok((_, made)) => made,
+                                    Err(error) => {
+                                        return reply.send(Resp::error(
+                                            Status::Internal,
+                                            error.to_string(),
+                                        ));
+                                    }
+                                };
+                                if made != 1 {
+                                    completed_dn.cancel_pending_ids(&rows);
+                                    return reply.send(Resp::error(
+                                        Status::BadRequest,
+                                        format!("object {name} already exists"),
+                                    ));
+                                }
+                                if !return_metadata {
+                                    return reply.send(Resp::ok());
+                                }
+                                let Some(mut args) = completed_dn.look(&name) else {
+                                    return reply.send(Resp::error(
+                                        Status::Internal,
+                                        format!("{name} went missing after packed create"),
+                                    ));
+                                };
+                                args.extend(appended_args);
+                                reply.send(Resp::from_args(Status::Ok, args).id(0));
+                            }
+                        });
+                    });
+                }
+                Err(error) => {
+                    applied_dn.cancel_pending_ids(&rows);
+                    workers
+                        .run(move || reply.send(Resp::error(Status::Internal, error.to_string())));
+                }
+            });
+        };
+        if let Err(error) = process.ask(&identity, &intent.request(), finish_append) {
+            self.cancel_pending_ids(&reserved_on_error);
+            if new_stream {
+                self.clear_common_stream(common.name);
+                self.cancel_stream_ids(&[common.name.stream]);
+            }
+            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        }
+    }
+
     fn create_many_async(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
         let (mut payload, rest) =
             match structure(&request.args(), Op::BatchCreate, "a batch-create request") {
@@ -3520,34 +4231,22 @@ impl DN {
             return reply.send(say(self, 0));
         }
         let created = TimeSec::now();
-        let sn = match process.pick(ServiceKind::Sn) {
-            Ok(sn) => sn.to_string(),
-            Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
-        };
-        let sn_number =
-            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
         let objects = match self.reserve_object_ids(wanted.len()) {
             Ok(ids) => ids,
             Err(error) => return reply.send(Resp::error(Status::Internal, error.to_string())),
         };
-        let streams = match self.allocate_stream_ids(wanted.len()) {
-            Ok(streams) => streams,
-            Err(error) => {
-                self.cancel_object_ids(&objects);
-                return reply.send(Resp::error(Status::Internal, error.to_string()));
-            }
-        };
         let rows: Vec<_> = wanted
             .iter()
-            .zip(objects.into_iter().zip(streams))
-            .map(|(one, (id, stream))| DnCreateRow {
+            .zip(objects)
+            .map(|(one, id)| DnCreateRow {
                 name: one.name.clone(),
                 id,
                 keyed: one.keyed,
                 framing: one.framing,
                 created,
-                stream,
-                sn: sn_number,
+                stream: StreamId::NONE,
+                sn: SnId::NONE,
+                packed: None,
             })
             .collect();
         if append.as_ref().is_some_and(|metadata| metadata.payload_len() != 0) {
@@ -3564,102 +4263,58 @@ impl DN {
                 "create seal flag disagrees with append metadata",
             ));
         }
-        let done = flags.seal().then_some(StreamDone::empty());
-        let stream_names: Vec<_> = rows
-            .iter()
-            .map(|row| StreamName { range: self.mine, stream: row.stream, created: row.created })
-            .collect();
-        let stream_create = create_streams_with_done(&stream_names, done);
+        // Empty objects have no stream. The seal bit belongs to the object row.
         let first_object = rows[0].id;
         let reserved_rows = rows.clone();
-        let dn = Arc::clone(self);
         let process = Arc::clone(process);
         let workers = process.worker_queue();
-        let failed_reply = reply.clone();
-        let sn_identity = sn.clone();
-        let reserved_on_error = reserved_rows.clone();
-        let finish_create_streams = move |created_streams: Resp| {
-            if created_streams.status != Status::Ok {
-                dn.cancel_pending_ids(&reserved_rows);
-                return reply.send(created_streams);
-            }
-            if let Some(done) = done {
-                match StreamDone::of_args(created_streams.args()) {
-                    Ok((created_done, [])) if created_done == done => {}
-                    _ => {
-                        dn.cancel_pending_ids(&reserved_rows);
-                        return reply.send(Resp::error(
-                            Status::Internal,
-                            "SN did not confirm the empty stream seal",
-                        ));
-                    }
-                }
-            }
-            let action = match dn_action(&DnCreateCmd { rows: reserved_rows.clone(), flags, done })
-            {
+        let action =
+            match dn_action(&DnCreateCmd { rows: reserved_rows.clone(), flags, done: None }) {
                 Ok(action) => action,
                 Err(error) => {
-                    dn.cancel_pending_ids(&reserved_rows);
+                    self.cancel_pending_ids(&reserved_rows);
                     return reply.send(Resp::error(Status::Internal, error.to_string()));
                 }
             };
-            let queued_dn = Arc::clone(&dn);
-            let proposal_dn = Arc::clone(&queued_dn);
-            queued_dn.queue_client_async(action, move |proposal| match proposal {
-                Ok(index) => {
-                    let applied_dn = Arc::clone(&proposal_dn);
-                    dn.when_applied(index, move |applied| {
-                        workers.run(move || match applied {
-                            Err(error) => {
+        let queue_dn = Arc::clone(self);
+        let proposal_dn = Arc::clone(self);
+        queue_dn.queue_client_async(action, move |proposal| match proposal {
+            Ok(index) => {
+                let applied_dn = Arc::clone(&proposal_dn);
+                proposal_dn.when_applied(index, move |applied| {
+                    workers.run(move || match applied {
+                        Err(error) => {
+                            applied_dn.cancel_pending_ids(&reserved_rows);
+                            logw!("DN create action did not finish", "error {error}");
+                            reply.send(Resp::error(Status::Internal, error.to_string()));
+                        }
+                        Ok(()) => {
+                            if let Some(answer) = applied_dn
+                                .create_rejects
+                                .lock()
+                                .expect("create rejects")
+                                .take(first_object)
+                            {
                                 applied_dn.cancel_pending_ids(&reserved_rows);
-                                logw!("DN create action did not finish", "error {error}");
-                                reply.send(Resp::error(Status::Internal, error.to_string()));
+                                return reply.send(answer);
                             }
-                            Ok(()) => {
-                                if let Some(answer) = applied_dn
-                                    .create_rejects
-                                    .lock()
-                                    .expect("create rejects")
-                                    .take(first_object)
-                                {
-                                    applied_dn.cancel_pending_ids(&reserved_rows);
-                                    return reply.send(answer);
+                            let (_, made) = match applied_dn.create_targets(&wanted, &rows) {
+                                Ok(targets) => targets,
+                                Err(error) => {
+                                    return reply
+                                        .send(Resp::error(Status::Internal, error.to_string()));
                                 }
-                                let (_, made) = match applied_dn.create_targets(&wanted, &rows) {
-                                    Ok(targets) => targets,
-                                    Err(error) => {
-                                        return reply.send(Resp::error(
-                                            Status::Internal,
-                                            error.to_string(),
-                                        ));
-                                    }
-                                };
-                                reply.send(say(&applied_dn, made));
-                            }
-                        });
+                            };
+                            reply.send(say(&applied_dn, made));
+                        }
                     });
-                }
-                Err(error) => {
-                    dn.cancel_pending_ids(&reserved_rows);
-                    workers
-                        .run(move || reply.send(Resp::error(Status::Internal, error.to_string())))
-                }
-            });
-        };
-        if self.config.send_stream_create_to_sn {
-            if let Err(error) = process.ask(&sn_identity, &stream_create, finish_create_streams) {
-                self.cancel_pending_ids(&reserved_on_error);
-                failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+                });
             }
-        } else {
-            // Diagnostic isolation path for empty-object benchmarks: DN still
-            // publishes its object/stream metadata, but SN is not contacted.
-            let synthetic = match done {
-                Some(done) => Resp::from_args(Status::Ok, vec![done.arg()]).id(0),
-                None => Resp::ok(),
-            };
-            finish_create_streams(synthetic);
-        }
+            Err(error) => {
+                proposal_dn.cancel_pending_ids(&reserved_rows);
+                workers.run(move || reply.send(Resp::error(Status::Internal, error.to_string())))
+            }
+        });
     }
 
     fn create_one(&self, process: &Process, request: &Req) -> Resp {
@@ -3764,12 +4419,10 @@ impl DN {
         self.record(process, wanted, flags, |_, made| Resp::number(Status::Ok, made))
     }
 
-    /// Create the SN streams before committing the DN object that refers to them.
-    /// The SN call is outside the global lock; a failed DN action may leave an
-    /// unreferenced SN stream for later cleanup.
+    /// Create empty objects directly in DN metadata without allocating streams.
     fn record(
         &self,
-        process: &Process,
+        _process: &Process,
         wanted: Vec<Wanted>,
         flags: AppendFlags,
         say: impl FnOnce(&DN, u64) -> Resp,
@@ -3778,61 +4431,26 @@ impl DN {
             return say(self, 0);
         }
         let created = TimeSec::now();
-        let sn = match process.pick(ServiceKind::Sn) {
-            Ok(sn) => sn.to_string(),
-            Err(error) => return Resp::error(Status::Internal, error.to_string()),
-        };
-        let sn_number =
-            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
         let objects = match self.reserve_object_ids(wanted.len()) {
             Ok(ids) => ids,
             Err(error) => return Resp::error(Status::Internal, error.to_string()),
         };
-        let streams = match self.allocate_stream_ids(wanted.len()) {
-            Ok(streams) => streams,
-            Err(error) => {
-                self.cancel_object_ids(&objects);
-                return Resp::error(Status::Internal, error.to_string());
-            }
-        };
         let rows: Vec<_> = wanted
             .iter()
-            .zip(objects.into_iter().zip(streams))
-            .map(|(one, (id, stream))| DnCreateRow {
+            .zip(objects)
+            .map(|(one, id)| DnCreateRow {
                 name: one.name.clone(),
                 id,
                 keyed: one.keyed,
                 framing: one.framing,
                 created,
-                stream,
-                sn: sn_number,
+                stream: StreamId::NONE,
+                sn: SnId::NONE,
+                packed: None,
             })
             .collect();
-        let done = flags.seal().then_some(StreamDone::empty());
-        let stream_names: Vec<_> = rows
-            .iter()
-            .map(|row| StreamName { range: self.mine, stream: row.stream, created: row.created })
-            .collect();
-        let stream_answer = match process.call(&sn, &create_streams_with_done(&stream_names, done))
-        {
-            Ok(answer) => answer,
-            Err(error) => {
-                self.cancel_pending_ids(&rows);
-                return Resp::error(Status::Internal, error.to_string());
-            }
-        };
-        if stream_answer.status != Status::Ok {
-            self.cancel_pending_ids(&rows);
-            return stream_answer;
-        }
-        if let Some(done) = done
-            && !matches!(StreamDone::of_args(stream_answer.args()), Ok((received, [])) if received == done)
-        {
-            self.cancel_pending_ids(&rows);
-            return Resp::error(Status::Internal, "SN did not confirm the empty stream seal");
-        }
         let first_object = rows[0].id;
-        let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags, done }) {
+        let action = match dn_action(&DnCreateCmd { rows: rows.clone(), flags, done: None }) {
             Ok(action) => action,
             Err(error) => {
                 self.cancel_pending_ids(&rows);
@@ -4422,7 +5040,7 @@ impl DN {
                 }
                 match describe_at(object, streams, self.mine, self.dn, record, &want, limit) {
                     Some(answering) => Some(Ok(answering)),
-                    None if object.between_streams() => None,
+                    None if object.append_blocked() => None,
                     None => Some(Err(Resp::error(Status::NotFound, format!("no object {name}")))),
                 }
             };
@@ -4847,6 +5465,9 @@ impl DN {
             self.streams.fetch_add(1, Ordering::Relaxed);
         }
         stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
+        if cmd.next.is_none() {
+            object.sealed = true;
+        }
         Ok(())
     }
 
@@ -4929,14 +5550,29 @@ impl DN {
         enum Choice {
             New,
             Same,
+            Attach,
+            SealEmpty,
             Keep,
         }
 
         if cmd.rows.is_empty() {
             return Err(common::Error::new("empty DN create action"));
         }
-        if cmd.flags.seal() != cmd.done.is_some() {
+        let packed_create = cmd.rows.len() == 1 && cmd.rows[0].packed.is_some() && cmd.flags.seal();
+        let all_streamless = cmd.rows.iter().all(|row| row.stream.is_none());
+        if cmd.rows.iter().any(|row| row.stream.is_none()) && !all_streamless {
+            return Err(common::Error::new(
+                "DN create action mixes objects with and without streams",
+            ));
+        }
+        if all_streamless && cmd.done.is_some() {
+            return Err(common::Error::new("streamless DN create action has stream totals"));
+        }
+        if !all_streamless && cmd.flags.seal() != cmd.done.is_some() && !packed_create {
             return Err(common::Error::new("DN create seal flag and stream totals disagree"));
+        }
+        if cmd.rows.iter().any(|row| row.packed.is_some()) && !packed_create {
+            return Err(common::Error::new("packed DN create must be one sealed object"));
         }
         if cmd.rows.len() > 1 && cmd.done.is_some_and(|done| done != StreamDone::empty()) {
             return Err(common::Error::new("a batch DN create can only seal empty streams"));
@@ -4946,60 +5582,95 @@ impl DN {
         let mut choices = Vec::with_capacity(cmd.rows.len());
         let mut add_objects = 0usize;
         stream_table.reclaim();
-        let objects = &*object_table;
-        for row in &cmd.rows {
-            if row.id.is_none() || row.stream.is_none() || row.sn.is_none() {
-                return Err(common::Error::new("DN create action has a sentinel id"));
-            }
-            if !names.insert(row.name.as_str()) {
-                return Err(common::Error::new("DN create action repeats an object name"));
-            }
-            let choice = match objects.get(row.name.as_str()) {
-                None => {
-                    if cmd.flags.require_exists() {
+        {
+            let objects = &*object_table;
+            for row in &cmd.rows {
+                if row.id.is_none() || row.stream.is_none() != row.sn.is_none() {
+                    return Err(common::Error::new("DN create action has a sentinel id"));
+                }
+                if !names.insert(row.name.as_str()) {
+                    return Err(common::Error::new("DN create action repeats an object name"));
+                }
+                let choice = match objects.get(row.name.as_str()) {
+                    None => {
+                        if cmd.flags.require_exists() {
+                            return Ok(Some(CreateReject {
+                                status: Status::NotFound,
+                                message: format!("required object {} does not exist", row.name),
+                            }));
+                        }
+                        add_objects += 1;
+                        Choice::New
+                    }
+                    Some(object)
+                        if object.id == row.id
+                            && object.created == row.created
+                            && object.keyed == row.keyed
+                            && object.purge_only == cmd.flags.purge_only()
+                            && object.framing == row.framing
+                            && if row.stream.is_none() {
+                                object.streams.is_empty()
+                            } else {
+                                object.streams.as_slice() == [row.stream]
+                            }
+                            && object.sealed == cmd.flags.seal()
+                            && object.packed == row.packed =>
+                    {
+                        Choice::Same
+                    }
+                    Some(object)
+                        if row.stream.is_none()
+                            && object.id == row.id
+                            && object.created == row.created
+                            && object.keyed == row.keyed
+                            && object.purge_only == cmd.flags.purge_only()
+                            && object.framing == row.framing
+                            && object.streams.is_empty()
+                            && !object.sealed
+                            && cmd.flags.seal()
+                            && row.packed.is_none() =>
+                    {
+                        Choice::SealEmpty
+                    }
+                    Some(object)
+                        if !row.stream.is_none()
+                            && object.id == row.id
+                            && object.created == row.created
+                            && object.keyed == row.keyed
+                            && object.purge_only == cmd.flags.purge_only()
+                            && object.framing == row.framing
+                            && object.streams.is_empty()
+                            && !object.sealed
+                            && row.packed.is_none() =>
+                    {
+                        Choice::Attach
+                    }
+                    Some(_object) if cmd.flags.require_new() => {
                         return Ok(Some(CreateReject {
-                            status: Status::NotFound,
-                            message: format!("required object {} does not exist", row.name),
+                            status: Status::BadRequest,
+                            message: format!("object {} already exists", row.name),
                         }));
                     }
-                    add_objects += 1;
-                    Choice::New
-                }
-                Some(object)
-                    if object.id == row.id
-                        && object.created == row.created
-                        && object.keyed == row.keyed
-                        && object.purge_only == cmd.flags.purge_only()
-                        && object.framing == row.framing
-                        && object.streams.as_slice() == [row.stream] =>
-                {
-                    Choice::Same
-                }
-                Some(_object) if cmd.flags.require_new() => {
-                    return Ok(Some(CreateReject {
-                        status: Status::BadRequest,
-                        message: format!("object {} already exists", row.name),
-                    }));
-                }
-                Some(object) if cmd.flags.overwrite() && object.deletion.soft_deleted() => {
-                    Choice::New
-                }
-                Some(_) if !cmd.flags.overwrite() => Choice::Keep,
-                Some(_) => {
-                    return Ok(Some(CreateReject {
-                        status: Status::BadRequest,
-                        message: format!("could not overwrite object {}", row.name),
-                    }));
-                }
-            };
-            choices.push(choice);
+                    Some(object) if cmd.flags.overwrite() && object.deletion.soft_deleted() => {
+                        Choice::New
+                    }
+                    Some(_) if !cmd.flags.overwrite() => Choice::Keep,
+                    Some(_) => {
+                        return Ok(Some(CreateReject {
+                            status: Status::BadRequest,
+                            message: format!("could not overwrite object {}", row.name),
+                        }));
+                    }
+                };
+                choices.push(choice);
+            }
         }
         object_table
             .try_reserve(add_objects)
             .map_err(|error| common::Error::new(format!("reserve DN objects: {error}")))?;
         let table = &*stream_table;
         for (row, choice) in cmd.rows.iter().zip(&choices) {
-            if matches!(choice, Choice::Keep) {
+            if matches!(choice, Choice::Keep) || row.stream.is_none() {
                 continue;
             }
             let slot = row.stream.get() as usize;
@@ -5026,7 +5697,10 @@ impl DN {
                 && table[slot].created == row.created
                 && table[slot].sn == row.sn
                 && !table[slot].deletion.retired();
-            if matches!(choice, Choice::New) && !same_live && !table.can_reserve(row.stream) {
+            if matches!(choice, Choice::New | Choice::Attach)
+                && !same_live
+                && !table.can_reserve(row.stream)
+            {
                 return Err(common::Error::new(format!(
                     "DN create action cannot reserve stream {}",
                     row.stream
@@ -5034,16 +5708,37 @@ impl DN {
             }
         }
 
+        let packed_retains: Vec<_> = cmd
+            .rows
+            .iter()
+            .zip(&choices)
+            .filter_map(|(row, choice)| {
+                (row.packed.is_some()
+                    && matches!(choice, Choice::New)
+                    && table.get(row.stream.get() as usize).is_some_and(|held| {
+                        held.id == row.stream && held.created == row.created && held.sn == row.sn
+                    }))
+                .then_some(row.stream)
+            })
+            .collect();
+        if !packed_retains.is_empty() {
+            self.retain_streams_in(state, &packed_retains)?;
+        }
+        let DNState { object_table, stream_table } = state;
+
         let mut added = 0u64;
+        let mut added_streams = 0u64;
         let table = &mut *stream_table;
         let done = cmd.done;
         for (row, choice) in cmd.rows.into_iter().zip(choices) {
             if matches!(choice, Choice::Keep) {
                 object_table.cancel_pending(row.id.get());
-                table.cancel_pending(row.stream.get());
+                if !row.stream.is_none() {
+                    table.cancel_pending(row.stream.get());
+                }
                 continue;
             }
-            if !matches!(choice, Choice::New) {
+            if matches!(choice, Choice::Same) {
                 if matches!(choice, Choice::Same)
                     && let Some(done) = done
                 {
@@ -5051,21 +5746,35 @@ impl DN {
                 }
                 continue;
             }
-            let slot = row.stream.get() as usize;
-            let same_live = slot < table.len()
-                && table[slot].id == row.stream
-                && table[slot].created == row.created
-                && table[slot].sn == row.sn
-                && !table[slot].deletion.retired();
-            if !same_live {
-                let mut stream = Stream::new(row.stream, row.sn, row.created);
-                stream.deletion = Flags::live();
-                if let Some(done) = done {
-                    stream.set_done(done)?;
+            if matches!(choice, Choice::SealEmpty) {
+                object_table.get_mut(row.name.as_str()).expect("sealed streamless object").sealed =
+                    true;
+                continue;
+            }
+            if !row.stream.is_none() {
+                let slot = row.stream.get() as usize;
+                let same_live = slot < table.len()
+                    && table[slot].id == row.stream
+                    && table[slot].created == row.created
+                    && table[slot].sn == row.sn
+                    && !table[slot].deletion.retired();
+                if !same_live {
+                    let mut stream = Stream::new(row.stream, row.sn, row.created);
+                    stream.deletion = Flags::live();
+                    if let Some(done) = done {
+                        stream.set_done(done)?;
+                    }
+                    table.install(stream).expect("prechecked DN stream slot");
+                    added_streams += 1;
+                } else if let Some(done) = done {
+                    table[slot].set_done(done)?;
                 }
-                table.install(stream).expect("prechecked DN stream slot");
-            } else if let Some(done) = done {
-                table[slot].set_done(done)?;
+            }
+            if matches!(choice, Choice::Attach) {
+                let object = object_table.get_mut(row.name.as_str()).expect("attached object");
+                object.streams.push(row.stream);
+                object.sealed = cmd.flags.seal();
+                continue;
             }
             object_table
                 .insert_value(
@@ -5076,7 +5785,9 @@ impl DN {
                         purge_only: cmd.flags.purge_only(),
                         id: row.id,
                         framing: row.framing,
-                        streams: vec![row.stream],
+                        streams: if row.stream.is_none() { Vec::new() } else { vec![row.stream] },
+                        sealed: cmd.flags.seal(),
+                        packed: row.packed,
                         localflags: AtomicU8::new(0),
                         keyed: row.keyed,
                         created: row.created,
@@ -5089,7 +5800,7 @@ impl DN {
             added += 1;
         }
         self.objects.fetch_add(added, Ordering::Relaxed);
-        self.streams.fetch_add(added, Ordering::Relaxed);
+        self.streams.fetch_add(added_streams, Ordering::Relaxed);
         Ok(None)
     }
 
@@ -5098,10 +5809,6 @@ impl DN {
             .into_iter()
             .next()
             .ok_or_else(|| common::Error::new("no stream was reserved"))
-    }
-
-    fn allocate_stream_ids(&self, count: usize) -> common::Result<Vec<StreamId>> {
-        self.reserve_streams(count)
     }
 
     fn reserve_streams(&self, count: usize) -> common::Result<Vec<StreamId>> {
@@ -5127,7 +5834,9 @@ impl DN {
         let state = self.state_read();
         for row in rows {
             state.object_table.cancel_pending(row.id.get());
-            state.stream_table.cancel_pending(row.stream.get());
+            if !row.stream.is_none() {
+                state.stream_table.cancel_pending(row.stream.get());
+            }
         }
     }
 
@@ -5294,6 +6003,7 @@ impl DN {
             retired_objects: Mutex::new(std::collections::HashSet::new()),
             create_rejects: Mutex::new(CreateRejects::default()),
             pending_events: PendingEvents::new(),
+            common_stream: Mutex::new(None),
             dn,
             mine,
             parked: AtomicU64::new(0),
@@ -5460,6 +6170,8 @@ struct DnCreateRow {
     created: TimeSec,
     stream: StreamId,
     sn: SnId,
+    /// Present only when this sealed object is a slice of an open shared stream.
+    packed: Option<PackedSlice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5540,6 +6252,10 @@ impl Wire for DnCreateCmd {
                     w.time_sec(row.created);
                     w.stream_id(row.stream);
                     w.sn_id(row.sn);
+                    w.flag(row.packed.is_some());
+                    if let Some(packed) = row.packed {
+                        packed.write(w);
+                    }
                 });
             }
             w.flag(self.done.is_some());
@@ -5564,6 +6280,7 @@ impl Wire for DnCreateCmd {
                         created: r.time_sec()?,
                         stream: r.stream_id()?,
                         sn: r.sn_id()?,
+                        packed: if r.flag()? { Some(PackedSlice::read(r)?) } else { None },
                     })
                 })?);
             }
@@ -5572,6 +6289,57 @@ impl Wire for DnCreateCmd {
             Ok(DnCreateCmd { rows, flags, done })
         })
     }
+}
+
+fn packed_slice_of_append(
+    args: &[Arg],
+    metadata: &AppendPayloadMetadata,
+    stream_sealed: bool,
+) -> common::Result<(PackedSlice, Option<StreamDone>)> {
+    let (mut route, rest) = structure(args, Op::AppendRouteResp, "a packed-object append route")?;
+    let extent = route.extent_id()?;
+    let extent_created = route.time_sec()?;
+    let stream_first = route.sroff()?;
+    let _extent_records = route.eroff()?;
+    let _primary = route.en_id()?;
+    let _disk = route.disk_id()?;
+    route.done()?;
+    let receipt_args = rest
+        .split_first()
+        .ok_or_else(|| common::Error::new("packed-object append returned no EN receipt"))?;
+    let receipt = EnReceipt::read(std::slice::from_ref(receipt_args.0))?;
+    let done = if stream_sealed {
+        let (done, trailing) = StreamDone::of_args(receipt_args.1)?;
+        if !trailing.is_empty() {
+            return Err(common::Error::new("packed-object seal has trailing response fields"));
+        }
+        Some(done)
+    } else {
+        if !receipt_args.1.is_empty() {
+            return Err(common::Error::new(
+                "open packed-object append has trailing response fields",
+            ));
+        }
+        None
+    };
+    if receipt.extent != extent || receipt.created != extent_created {
+        return Err(common::Error::new("packed-object append receipt disagrees with its route"));
+    }
+    let stream_record_offset = stream_first
+        .plus(SRoff::from_extent(receipt.first_record))
+        .map_err(|_| common::Error::new("packed-object stream record offset overflow"))?;
+    Ok((
+        PackedSlice {
+            stream_record_offset,
+            records: SRoff::from_extent(receipt.records),
+            logical_length: SLoff::of_number(metadata.logical_len())?,
+            compressed_length: SCoff::of_number(metadata.payload_len())?,
+            extent,
+            extent_created,
+            extent_logical_offset: receipt.logical,
+        },
+        done,
+    ))
 }
 
 fn dn_action(cmd: &DnCreateCmd) -> common::Result<raft::Action> {
@@ -5761,6 +6529,21 @@ impl Host for DN {
 fn main() {
     let result = server::main(|process| {
         let config = DNConfig::load(&process.config.service_config)?;
+        if u64::from(config.common_object_small_append_bytes)
+            > u64::from(process.cluster.extents.seal_bytes)
+        {
+            return Err(common::Error::new(format!(
+                "dn.common_object_small_append_bytes {} exceeds extents.seal_bytes {}",
+                config.common_object_small_append_bytes, process.cluster.extents.seal_bytes
+            )));
+        }
+        if config.common_object_bytes == 0
+            || u64::from(config.common_object_small_append_bytes) > config.common_object_bytes
+        {
+            return Err(common::Error::new(
+                "dn.common_object_bytes must be positive and at least common_object_small_append_bytes",
+            ));
+        }
         let runtime = RaftSettings::for_process(process, &config.raft)?;
         let dn = DnId::new(process.entry.number());
         DN::with_runtime(
@@ -5807,8 +6590,9 @@ mod tests {
                     keyed: false,
                     framing: Framing::Bytes,
                     created: TimeSec::new(500),
-                    stream: StreamId::new(4),
-                    sn: SnId::new(2),
+                    stream: StreamId::NONE,
+                    sn: SnId::NONE,
+                    packed: None,
                 },
                 DnCreateRow {
                     name: "/two".into(),
@@ -5816,8 +6600,9 @@ mod tests {
                     keyed: true,
                     framing: Framing::Fixed(12),
                     created: TimeSec::new(500),
-                    stream: StreamId::new(6),
-                    sn: SnId::new(2),
+                    stream: StreamId::NONE,
+                    sn: SnId::NONE,
+                    packed: None,
                 },
             ],
             flags: AppendFlags::PURGE_ONLY,
@@ -5834,17 +6619,12 @@ mod tests {
         assert_eq!(dn.objects.load(Ordering::Relaxed), 2);
         assert!(dn.objects()["/one"].purge_only);
         assert!(dn.objects()["/two"].purge_only);
-        let table = dn.streams();
-        assert_eq!(table.len(), 7);
-        assert_eq!(table[4].id, StreamId::new(4));
-        assert_eq!(table[4].sn, SnId::new(2));
-        assert_eq!(table[6].id, StreamId::new(6));
-        drop(table);
-        for (name, id, stream) in [("/one", 3, 4), ("/two", 5, 6)] {
+        assert!(dn.streams().is_empty());
+        for (name, id) in [("/one", 3), ("/two", 5)] {
             let objects = dn.objects();
             let object = objects.get(name).unwrap();
             assert_eq!(object.id, ObjectId::new(id));
-            assert_eq!(object.streams, [StreamId::new(stream)]);
+            assert!(object.streams.is_empty());
         }
     }
 
@@ -5859,6 +6639,7 @@ mod tests {
             created: TimeSec::new(500),
             stream: StreamId::new(0),
             sn: SnId::new(1),
+            packed: None,
         };
         let initial =
             DnCreateCmd { rows: vec![existing.clone()], flags: AppendFlags::default(), done: None };
@@ -5875,6 +6656,7 @@ mod tests {
                     created: TimeSec::new(500),
                     stream: StreamId::new(2),
                     sn: SnId::new(1),
+                    packed: None,
                 },
             ],
             flags: AppendFlags::REQUIRE_NEW,
@@ -5897,6 +6679,7 @@ mod tests {
                     created: TimeSec::new(500),
                     stream: StreamId::new(4),
                     sn: SnId::new(1),
+                    packed: None,
                 },
             ],
             flags: AppendFlags::REQUIRE_EXISTS,
@@ -5920,6 +6703,7 @@ mod tests {
             created: TimeSec::new(500),
             stream: StreamId::new(0),
             sn: SnId::new(1),
+            packed: None,
         };
         assert!(
             dn.apply_create(DnCreateCmd {
@@ -5983,8 +6767,9 @@ mod tests {
                     keyed: false,
                     framing: Framing::Bytes,
                     created: TimeSec::new(800),
-                    stream: StreamId::new(0),
-                    sn: SnId::new(1),
+                    stream: StreamId::NONE,
+                    sn: SnId::NONE,
+                    packed: None,
                 },
                 DnCreateRow {
                     name: "/raft/two".into(),
@@ -5992,8 +6777,9 @@ mod tests {
                     keyed: true,
                     framing: Framing::Lf,
                     created: TimeSec::new(800),
-                    stream: StreamId::new(1),
-                    sn: SnId::new(1),
+                    stream: StreamId::NONE,
+                    sn: SnId::NONE,
+                    packed: None,
                 },
             ],
             flags: AppendFlags::default(),
@@ -6003,6 +6789,7 @@ mod tests {
         let index = dn.queue_client(action).unwrap().wait().unwrap();
         dn.wait_applied(index).unwrap();
         assert_eq!(dn.objects.load(Ordering::Relaxed), 2);
+        assert!(dn.streams().is_empty());
         assert!(dn.look("/raft/one").is_some());
         assert!(dn.look("/raft/two").is_some());
         let status = dn.raft_status();
@@ -6261,6 +7048,8 @@ mod tests {
             keyed: false,
             created: TimeSec::new(100),
             streams: vec![StreamId::new(0), StreamId::new(1)],
+            sealed: false,
+            packed: None,
         };
         let extents: OEoff = object.cached_extents(&table);
         let logical: OLoff = object.logical(&table);
@@ -6338,6 +7127,7 @@ mod tests {
             created: TimeSec::new(5),
             stream: StreamId::new(7),
             sn: SnId::new(1),
+            packed: None,
         };
         dn.apply_create(DnCreateCmd { rows: vec![row], flags: AppendFlags::default(), done: None })
             .unwrap();
@@ -6400,6 +7190,8 @@ mod tests {
                 id: ObjectId::new(2),
                 framing: Framing::Lf,
                 streams: vec![stream],
+                sealed: false,
+                packed: None,
                 localflags: AtomicU8::new(0),
                 keyed: false,
                 created: TimeSec::new(100),
@@ -6447,6 +7239,8 @@ mod tests {
                     id: ObjectId::new(next_id.fetch_add(1, Ordering::Relaxed)),
                     framing: Framing::Lf,
                     streams: Vec::new(),
+                    sealed: false,
+                    packed: None,
                     localflags: AtomicU8::new(0),
                     keyed: false,
                     created: made,
@@ -6591,8 +7385,7 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    /// A temporary object whose stream list has not been attached yet, as can
-    /// occur while a concat destination is being built.
+    /// A legitimate empty object, which has no stream rows until its first append.
     fn half_made(dn: &DN, name: &str) {
         dn.objects_mut().insert(
             Box::from(name),
@@ -6603,6 +7396,8 @@ mod tests {
                 id: ObjectId::new(1),
                 framing: Framing::Lf,
                 streams: Vec::new(),
+                sealed: false,
+                packed: None,
                 localflags: AtomicU8::new(0),
                 keyed: false,
                 created: TimeSec::new(1_000_000),
@@ -6610,16 +7405,31 @@ mod tests {
         );
     }
 
-    /// An object without a DN stream reference is incomplete and cannot be described.
+    /// An object without a stream is described with a zero stream count.
     #[test]
-    fn object_without_stream_is_incomplete_in_dn_only_reads() {
+    fn object_without_stream_is_described_in_dn_only_reads() {
         let dn = DN::new(testing::dn_config(), DnId::new(0), RangeId::new(0));
         half_made(&dn, "/half");
-        assert!(dn.look("/half").is_none(), "nothing to say about it yet");
-        let waits =
-            |name: &str| dn.objects().get(name).is_some_and(|object| object.between_streams());
-        assert!(waits("/half"), "but the name is taken, so a lookup waits");
-        assert!(!waits("/nothing"), "unlike a name nobody has");
+        let args = dn.look("/half").expect("an empty object is still an object");
+        let (described, _) = Described::of_args(&args).expect("a row");
+        let described = described.expect("an object");
+        assert!(described.stream.stream.is_none());
+        assert!(described.sn.is_none());
+        let levelled = {
+            let state = dn.state_read();
+            detailed(
+                state.object_table.get("/half").unwrap(),
+                &state.stream_table,
+                dn.mine,
+                dn.dn,
+                &Want::plain().with(Detail::Counts).with(Detail::Streams),
+                100,
+            )
+            .expect("detailed empty-object answer")
+        };
+        let (shape, rows) = read_back(&flat(levelled));
+        assert_eq!(shape.streams, StreamId::FIRST, "the stream count is zero");
+        assert!(rows.is_empty(), "there are no stream rows");
 
         // Once the stream is named it describes normally.
         let stream = install(&dn, held(7, 0, None));
@@ -6630,7 +7440,6 @@ mod tests {
         // asserting about whatever moved into that slot.
         let (described, _) = Described::of_args(&args).expect("a row");
         assert_eq!(described.expect("an object").stream.stream, StreamId::new(7), "its stream");
-        assert!(!waits("/half"), "and it is no longer half made");
     }
 
     /// Accepted collisions keep and reuse the already-declared stream identity.
@@ -6645,6 +7454,7 @@ mod tests {
             created: TimeSec::new(500),
             stream: StreamId::new(0),
             sn: SnId::new(1),
+            packed: None,
         };
         assert!(
             dn.apply_create(DnCreateCmd {
@@ -6697,6 +7507,8 @@ mod tests {
             id: ObjectId::new(1),
             framing: Framing::Lf,
             streams: Vec::new(),
+            sealed: false,
+            packed: None,
             localflags: AtomicU8::new(0),
             keyed: false,
             created: TimeSec::new(1_000_000),
@@ -6716,7 +7528,7 @@ mod tests {
         assert_eq!(object.holding(&table, ORoff::new(1000)).unwrap().1.id, StreamId::new(3));
         // And an append always goes to the last.
         assert_eq!(object.last(&table).unwrap().1.id, StreamId::new(3));
-        assert!(!object.between_streams());
+        assert!(!object.append_blocked());
     }
 
     /// An object with three streams, two sealed and one still growing.
@@ -6728,6 +7540,8 @@ mod tests {
             id: ObjectId::new(1),
             framing: Framing::Lf,
             streams: Vec::new(),
+            sealed: false,
+            packed: None,
             localflags: AtomicU8::new(0),
             keyed: false,
             created: TimeSec::new(1_000_000),
@@ -7224,6 +8038,8 @@ mod tests {
                     id: ObjectId::new(n as u32 + 1),
                     framing: Framing::Lf,
                     streams: vec![stream],
+                    sealed: false,
+                    packed: None,
                     localflags: AtomicU8::new(0),
                     keyed: false,
                     created: TimeSec::new(1_000_000),

@@ -1501,6 +1501,11 @@ impl AppendPayloadMetadata {
         self.pieces.iter().map(|piece| piece.holds.compressed.get() as u64).sum()
     }
 
+    /// Logical bytes written by this append, excluding framing bytes.
+    pub fn logical_len(&self) -> u64 {
+        self.pieces.iter().map(|piece| piece.holds.logical.get() as u64).sum()
+    }
+
     pub fn write_to(&self, payload: &mut StructWriter) {
         let (kind, width) = self.framing.wire();
         payload.number_u8(kind);

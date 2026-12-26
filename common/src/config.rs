@@ -860,10 +860,23 @@ pub struct DNConfig {
     /// operation; disabling it leaves DN metadata inconsistent with SN/EN.
     #[serde(default = "default_send_append_to_sn")]
     pub send_append_to_sn: bool,
-    /// Diagnostic benchmark switch: skip creating empty streams on SN while still
-    /// creating their DN metadata. Keep enabled in normal operation.
-    #[serde(default = "default_send_stream_create_to_sn")]
-    pub send_stream_create_to_sn: bool,
+    /// Pack a self-sealing object append into a shared DN-owned common object when
+    /// its logical payload is at most this many bytes. Zero disables packing.
+    #[serde(default = "default_common_object_small_append_bytes")]
+    pub common_object_small_append_bytes: u32,
+    /// Seal the current common object after its logical size reaches this many
+    /// bytes. Its backing SN stream and EN extent can remain open while smaller
+    /// objects within it are already sealed.
+    #[serde(default = "default_common_object_bytes")]
+    pub common_object_bytes: u64,
+}
+
+fn default_common_object_small_append_bytes() -> u32 {
+    2 * 1024 * 1024
+}
+
+fn default_common_object_bytes() -> u64 {
+    256 * 1024 * 1024
 }
 
 fn default_max_concat_sources() -> u64 {
@@ -871,10 +884,6 @@ fn default_max_concat_sources() -> u64 {
 }
 
 fn default_send_append_to_sn() -> bool {
-    true
-}
-
-fn default_send_stream_create_to_sn() -> bool {
     true
 }
 

@@ -1194,12 +1194,29 @@ impl FE {
                 return reply
                     .send(Resp::error(Status::Internal, "that answer did not describe an object"));
             };
-            // A create takes the name first and names the stream afterwards, so a
-            // zero here is an object caught between the two.
+            // Empty objects have no stream. A later nonempty append goes back to
+            // DN with its replayable payload ticket, where DN creates the first one.
             if located.stream.stream.is_none() {
+                if let (Some(framing), Some(_)) = (make, initial_append.as_ref()) {
+                    return make_object(
+                        &fe,
+                        &onward,
+                        &named,
+                        &path,
+                        framing,
+                        flags,
+                        expect,
+                        false,
+                        initial_append.take(),
+                        reply,
+                        then,
+                    );
+                }
                 fe.discard_append_payload(initial_append.as_ref());
-                return reply
-                    .send(Resp::error(Status::Internal, format!("{path} has no stream yet")));
+                return reply.send(Resp::error(
+                    Status::Internal,
+                    format!("{path} has no stream for this request"),
+                ));
             }
             if flags.require_new() || flags.overwrite() {
                 let framing = make.unwrap_or(located.framing);
@@ -1922,7 +1939,7 @@ impl FE {
             move |fe, process, located, reply| {
                 // The DN answered with the stream holding it, so the number the stream
                 // knows it by is what is left after that stream's first.
-                let at = in_stream(record, located.first_record);
+                let at = located_stream_record(&located, record);
                 fe.locate(process, located, at, range.budget, include, reply);
             },
         );
@@ -2037,7 +2054,7 @@ fn read_bytes(
         }
         let located = Located::of(answer.args())
             .ok_or_else(|| common::Error::new("byte lookup returned no stream"))?;
-        let at = in_stream(wanted, located.first_record);
+        let at = located_stream_record(&located, wanted);
         let mut payload = StructWriter::new();
         payload.range_id(located.stream.range);
         payload.stream_id(located.stream.stream);
@@ -2390,11 +2407,37 @@ fn make_object(
             }
         };
         if located.stream.stream.is_none() {
+            if initial_append.as_ref().is_some_and(|metadata| metadata.payload_len() == 0) {
+                fe.discard_append_payload(initial_append.as_ref());
+                return reply.send(append_response(answer, flags.return_metadata()));
+            }
             fe.discard_append_payload(initial_append.as_ref());
             return reply.send(Resp::error(Status::Internal, "that object has no stream"));
         }
         if let Some(metadata) = initial_append.take() {
             fe.discard_append_payload(Some(&metadata));
+            if located.packed.is_some() {
+                let Some(route) = rest.first() else {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "packed create returned no extent route",
+                    ));
+                };
+                let Some(open) =
+                    Open::of_append_route(located.sn, framing, std::slice::from_ref(route))
+                else {
+                    return reply.send(Resp::error(
+                        Status::Internal,
+                        "packed create returned an invalid extent route",
+                    ));
+                };
+                let receipt_answer = if flags.return_metadata() {
+                    receipt(&located, &open, Resp::from_args(Status::Ok, rest[1..].to_vec()))
+                } else {
+                    Resp::ok()
+                };
+                return reply.send(append_response(receipt_answer, flags.return_metadata()));
+            }
             if metadata.payload_len() == 0 && rest.is_empty() {
                 if flags.seal() {
                     // DN and SN stored the empty sealed stream in their create actions.
@@ -2520,8 +2563,15 @@ fn from_instance(
     // The blocks come back whole and are passed on whole: the reader decompresses
     // them, checks the CRC against what it wrote, and takes the records it wanted.
     // Doing that here would mean holding plaintext and spending CPU for no reason.
+    let packed = located.packed;
+    let extent_first = open.first_record;
     let asked = process.ask(&identity, &ask, move |answer| {
-        reply.send(in_the_callers_numbering(answer, base, sealed));
+        let answer = if let Some(slice) = packed {
+            in_packed_callers_numbering(answer, slice, extent_first)
+        } else {
+            in_the_callers_numbering(answer, base, sealed)
+        };
+        reply.send(answer);
     });
     if let Err(e) = asked {
         logw!("could not reach an EN", "en {named},{e}");
@@ -2533,6 +2583,13 @@ fn from_instance(
 /// A caller's object-local record number in the numbering its stream knows it by.
 fn in_stream(record: ORoff, stream_first: ORoff) -> SRoff {
     SRoff::new(record.since(stream_first).number())
+}
+
+fn located_stream_record(located: &Located, record: ORoff) -> SRoff {
+    let relative = in_stream(record, located.first_record);
+    located.packed.map_or(relative, |slice| {
+        slice.stream_record_offset.plus(relative).expect("packed stream record offset fits")
+    })
 }
 
 /// And a stream-local record number in the extent's own numbering.
@@ -2619,6 +2676,52 @@ fn in_the_callers_numbering(answer: Resp, base: ORoff, sealed: bool) -> Resp {
     Resp::from_args(Status::Ok, args).id(0)
 }
 
+fn in_packed_callers_numbering(
+    answer: Resp,
+    slice: common::info::PackedSlice,
+    extent_first: SRoff,
+) -> Resp {
+    if answer.status != Status::Ok {
+        return answer;
+    }
+    let Ok((_, rest)) = ExtentCovered::of_args(answer.args()) else {
+        return Resp::error(
+            Status::Internal,
+            "that packed-object read did not say what it covered",
+        );
+    };
+    let Ok(pieces) = Piece::all_of_args(rest) else {
+        return Resp::error(Status::Internal, "that packed-object read returned invalid blocks");
+    };
+    let first = slice.stream_record_offset.since(extent_first).number();
+    let end = first.saturating_add(slice.records.number());
+    let mut args = ObjectCovered {
+        records: ORoff::from_stream(slice.records),
+        logical: OLoff::from_stream(slice.logical_length),
+        compressed: OCoff::from_stream(slice.compressed_length),
+        next: ORoff::NONE,
+        more: false,
+    }
+    .args();
+    for piece in pieces {
+        let record = piece.first_record.number();
+        if record < first || record >= end {
+            continue;
+        }
+        args.extend(
+            ObjectPiece {
+                first_record: ORoff::new(record - first),
+                logical: piece.logical,
+                records: piece.records,
+                crc: piece.crc,
+                bytes: piece.bytes,
+            }
+            .args(),
+        );
+    }
+    Resp::from_args(Status::Ok, args).id(0)
+}
+
 /// What an append tells the writer. The durable reference comes first — a stream
 /// and a record number, which are good for ever — and then the extent and offset,
 /// which are a hint: they are correct until something rewrites that extent, and a
@@ -2659,7 +2762,11 @@ fn receipt_from_en(located: &Located, open: &Open, receipt: EnReceipt) -> Resp {
     // The stream-local record number, and then the object-local one, which is the
     // address a reader gives back.
     let in_stream = SRoff::new(open.first_record.number() + receipt.first_record.number());
-    let object_record = ORoff::new(located.first_record.number() + in_stream.number());
+    let object_record = if let Some(slice) = located.packed {
+        ORoff::new(in_stream.since(slice.stream_record_offset).number())
+    } else {
+        ORoff::new(located.first_record.number() + in_stream.number())
+    };
     Resp::from_args(
         Status::Ok,
         vec![
@@ -2691,6 +2798,7 @@ struct Located {
     /// The object-local number of this stream's first record, which is what turns a
     /// record number the user gave into one the stream knows.
     first_record: ORoff,
+    packed: Option<common::info::PackedSlice>,
 }
 
 impl Located {
@@ -2709,6 +2817,7 @@ impl Located {
                 sn: described.sn,
                 framing: described.framing,
                 first_record: described.first_record,
+                packed: described.packed,
             },
             rest,
         ))
@@ -3651,6 +3760,7 @@ mod tests {
                 keyed: false,
                 framing: Framing::Lf,
                 first_record: ORoff::ZERO,
+                packed: None,
             }
             .args(),
         );
@@ -3660,6 +3770,7 @@ mod tests {
                     stream: StreamId::new(1),
                     sn: SnId::new(0),
                     first_record: ORoff::ZERO,
+                    stream_record_offset: SRoff::ZERO,
                     records: SRoff::new(3),
                     created: TimeSec::new(1_000_000),
                     totals: Totals::unknown(),
@@ -3953,6 +4064,7 @@ mod tests {
             keyed: false,
             framing: Framing::CrLf,
             first_record: ORoff::new(400),
+            packed: None,
         }
         .args();
         let located = Located::of(&args).expect("an object");
@@ -3980,6 +4092,7 @@ mod tests {
             sn: SnId::new(0),
             framing: Framing::Lf,
             first_record: ORoff::ZERO,
+            packed: None,
         };
         let open = Open {
             sn: SnId::new(0),
@@ -4037,6 +4150,7 @@ mod tests {
             sn: SnId::new(0),
             framing: Framing::Lf,
             first_record: ORoff::ZERO,
+            packed: None,
         };
         let open = Open {
             sn: SnId::new(0),

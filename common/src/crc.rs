@@ -47,15 +47,7 @@ pub fn concatenate(pieces: impl IntoIterator<Item = (u64, u64)>) -> u64 {
     let mut combined_crc = 0;
     let mut combined_len = 0;
     for (piece_crc, piece_len) in pieces {
-        combined_crc = crc().concat(
-            0,
-            0,
-            combined_crc,
-            combined_len,
-            0,
-            piece_crc,
-            piece_len,
-        );
+        combined_crc = crc().concat(0, 0, combined_crc, combined_len, 0, piece_crc, piece_len);
         combined_len += piece_len;
     }
     combined_crc
