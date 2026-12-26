@@ -6769,11 +6769,17 @@ impl SN {
 
     fn finish_stage_create(&self, id: StageId, succeeded: bool) {
         let state = self.global_lock.read();
-        if let Some(stage) = state.stage_table.get(id.get() as usize).filter(|stage| stage.id == id)
-        {
-            stage.ready.store(succeeded, Ordering::Release);
-        }
+        let became_ready =
+            state.stage_table.get(id.get() as usize).filter(|stage| stage.id == id).is_some_and(
+                |stage| {
+                    let was_ready = stage.ready.swap(succeeded, Ordering::AcqRel);
+                    succeeded && !was_ready
+                },
+            );
         drop(state);
+        if became_ready {
+            common::logi!("SN staging area ready", "stage {}", id);
+        }
         let mut planner = self.stage_planner.lock().expect("SN stage planner");
         planner.in_flight.remove(&id);
     }

@@ -174,6 +174,7 @@ pub fn dn_config() -> DNConfig {
         self_hosted: false,
         info_entries: 8,
         max_concat_sources: 1024,
+        max_streams_per_object: u32::MAX,
         send_append_to_sn: true,
         common_object_small_append_bytes: 2 * 1024 * 1024,
         common_object_bytes: 256 * 1024 * 1024,

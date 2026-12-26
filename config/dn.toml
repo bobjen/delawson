@@ -13,6 +13,10 @@ info_entries = 10000
 # Maximum number of sealed source objects in one concatenate request.
 max_concat_sources = 1024
 
+# Maximum SN streams one object may reference. The default is the highest
+# representable count; lower it to exercise object rollover.
+max_streams_per_object = 4294967295
+
 # Diagnostic benchmark switch. False skips the SN append-intent RPC for
 # self-sealing object creation and substitutes fixed stream totals.
 send_append_to_sn = true

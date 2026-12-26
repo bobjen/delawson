@@ -855,6 +855,10 @@ pub struct DNConfig {
     /// Maximum number of sealed objects one concatenate request may name.
     #[serde(default = "default_max_concat_sources")]
     pub max_concat_sources: u64,
+    /// Maximum number of SN streams one object may reference. Defaults to the
+    /// largest representable count; lower values exercise object rollover.
+    #[serde(default = "default_max_streams_per_object")]
+    pub max_streams_per_object: u32,
     /// Diagnostic benchmark switch: skip the SN append-intent RPC for self-sealing
     /// object creation and use fixed stream totals instead. Keep enabled in normal
     /// operation; disabling it leaves DN metadata inconsistent with SN/EN.
@@ -881,6 +885,10 @@ fn default_common_object_bytes() -> u64 {
 
 fn default_max_concat_sources() -> u64 {
     1024
+}
+
+fn default_max_streams_per_object() -> u32 {
+    u32::MAX
 }
 
 fn default_send_append_to_sn() -> bool {

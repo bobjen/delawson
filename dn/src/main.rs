@@ -1943,21 +1943,25 @@ impl DN {
         if let Some(stream) = *current {
             let state = self.state_read();
             let slot = stream.name.stream.get() as usize;
-            let live = state.stream_table.get(slot).is_some_and(|held| {
+            let held = state.stream_table.get(slot);
+            let unpublished = held.is_none();
+            let live = held.is_some_and(|held| {
                 held.id == stream.name.stream
                     && held.created == stream.name.created
                     && held.sn == stream.sn
                     && held.records.is_none()
                     && held.deletion.readable(false)
             });
-            if live || state.stream_table.get(slot).is_none_or(|held| held.id != stream.name.stream)
-            {
+            if live || unpublished {
                 drop(state);
                 let mut stream = stream;
                 stream.logical_bytes = stream.logical_bytes.saturating_add(append_bytes);
                 let seal_after = stream.logical_bytes >= self.config.common_object_bytes;
                 *current = Some(stream);
-                return Ok((stream, false, seal_after));
+                // Until the first append's Raft action applies, the reserved stream
+                // is absent from DN's stream table. Concurrent first appends must
+                // all be allowed to open it at SN; SN coalesces them behind one open.
+                return Ok((stream, unpublished, seal_after));
             }
             *current = None;
         }
@@ -2708,6 +2712,22 @@ impl DN {
         } else {
             None
         };
+
+        // An ordinary concat references every source stream plus its new open
+        // stream. The same-SN optimization replaces them with one new stream.
+        let result_streams =
+            if optimized.is_some() { Some(1) } else { copied.len().checked_add(1) };
+        if result_streams.map_or(true, |count| {
+            count > self.config.max_streams_per_object as usize || count as u64 > u32::MAX as u64
+        }) {
+            return reply.send(Resp::error(
+                Status::BadRequest,
+                format!(
+                    "concat would exceed the configured stream-reference limit of {}",
+                    self.config.max_streams_per_object
+                ),
+            ));
+        }
 
         if let Some((left, right, extents, logical, compressed)) = optimized {
             let sn = format!("SN{}", left.sn);
@@ -4049,15 +4069,35 @@ impl DN {
         let retry_reply = reply.clone();
         let finish_append = move |appended: Resp| {
             if appended.status == Status::Sealed {
-                dn.clear_common_stream(common.name);
-                dn.cancel_pending_ids(&reserved);
-                return dn.create_packed_object_after_append(
-                    &callback_process,
-                    wanted_for_retry,
-                    flags_for_retry,
-                    metadata_for_retry,
-                    retry_reply,
-                );
+                let done = match StreamDone::of_args(appended.args()) {
+                    Ok((done, [])) => done,
+                    _ => {
+                        dn.cancel_pending_ids(&reserved);
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "SN sealed a packed stream without valid totals",
+                        ));
+                    }
+                };
+                let cmd = DnStreamDoneCmd { stream: common.name, sn: common.sn, done };
+                let completed_dn = Arc::clone(&dn);
+                let retry_process = Arc::clone(&callback_process);
+                return dn.queue_stream_done(&callback_process, cmd.clone(), move |result| {
+                    if let Err(error) = result.and_then(|()| completed_dn.stream_done_answer(&cmd))
+                    {
+                        completed_dn.cancel_pending_ids(&reserved);
+                        return retry_reply.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                    completed_dn.clear_common_stream(common.name);
+                    completed_dn.cancel_pending_ids(&reserved);
+                    completed_dn.create_packed_object_after_append(
+                        &retry_process,
+                        wanted_for_retry,
+                        flags_for_retry,
+                        metadata_for_retry,
+                        retry_reply,
+                    );
+                });
             }
             if appended.status != Status::Ok {
                 dn.cancel_pending_ids(&reserved);
@@ -4585,6 +4625,16 @@ impl DN {
                                 .expect("pending object has an event"),
                         );
                         Next::Wait
+                    } else if ours
+                        && object.streams.len() >= self.config.max_streams_per_object as usize
+                    {
+                        Next::Say(Resp::error(
+                            Status::BadRequest,
+                            format!(
+                                "append would exceed the configured stream-reference limit of {}",
+                                self.config.max_streams_per_object
+                            ),
+                        ))
                     } else if ours {
                         let last = &stream_table[sealed.get() as usize];
                         let at = object.streams_from(stream_table).last().expect("tail stream").0;
@@ -5446,6 +5496,11 @@ impl DN {
             return Ok(());
         }
         if let Some(next) = cmd.next {
+            if object.streams.len() >= self.config.max_streams_per_object as usize {
+                return Err(common::Error::new(
+                    "DN rollover exceeds the configured stream-reference limit",
+                ));
+            }
             if next.stream.is_none() || next.sn.is_none() || !stream_table.can_reserve(next.stream)
             {
                 return Err(common::Error::new("DN rollover stream slot is unavailable"));
@@ -5467,6 +5522,63 @@ impl DN {
         stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
         if cmd.next.is_none() {
             object.sealed = true;
+        }
+        Ok(())
+    }
+
+    /// Persist final totals for a backing stream that SN sealed at its extent
+    /// limit. Packed objects share this stream, so no single object owns the seal.
+    fn apply_stream_done_state(
+        &self,
+        state: &mut DNState,
+        cmd: &DnStreamDoneCmd,
+    ) -> common::Result<()> {
+        state.stream_table.reclaim();
+        let Some(held) = state.stream_table.get_mut(cmd.stream.stream.get() as usize) else {
+            return Ok(());
+        };
+        if held.id != cmd.stream.stream
+            || held.created != cmd.stream.created
+            || held.sn != cmd.sn
+            || !held.deletion.readable(false)
+        {
+            return Ok(());
+        }
+        held.set_done(cmd.done)
+    }
+
+    fn queue_stream_done(
+        self: &Arc<Self>,
+        process: &Process,
+        cmd: DnStreamDoneCmd,
+        finish: impl FnOnce(common::Result<()>) + Send + 'static,
+    ) {
+        let fields = match raft::codec::encode(&cmd) {
+            Ok(fields) => fields,
+            Err(error) => return finish(Err(error)),
+        };
+        let action = raft::Action::new(Op::DnStreamDone, fields);
+        let dn = Arc::clone(self);
+        let workers = process.worker_queue();
+        self.queue_client_async(action, move |proposal| match proposal {
+            Ok(index) => dn.when_applied(index, move |result| workers.run(move || finish(result))),
+            Err(error) => workers.run(move || finish(Err(error))),
+        });
+    }
+
+    fn stream_done_answer(&self, cmd: &DnStreamDoneCmd) -> common::Result<()> {
+        let state = self.state_read();
+        let Some(held) = state.stream_table.get(cmd.stream.stream.get() as usize) else {
+            return Err(common::Error::new("sealed packed stream disappeared"));
+        };
+        if held.id != cmd.stream.stream
+            || held.created != cmd.stream.created
+            || held.sn != cmd.sn
+            || held.records != cmd.done.records
+            || held.logical != cmd.done.totals.logical
+            || held.extents != cmd.done.totals.extents
+        {
+            return Err(common::Error::new("sealed packed stream totals disagree"));
         }
         Ok(())
     }
@@ -6182,6 +6294,41 @@ struct DnCreateCmd {
     done: Option<StreamDone>,
 }
 
+/// Final totals for a shared packed-object backing stream. Unlike sealing an
+/// ordinary object stream, this action has no single owning object to update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DnStreamDoneCmd {
+    stream: StreamName,
+    sn: SnId,
+    done: StreamDone,
+}
+
+impl Wire for DnStreamDoneCmd {
+    fn write(&self, w: &mut StructWriter) {
+        w.nested(Op::DnStreamDone, |w| {
+            w.range_id(self.stream.range);
+            w.stream_id(self.stream.stream);
+            w.time_sec(self.stream.created);
+            w.sn_id(self.sn);
+            self.done.write(w);
+        });
+    }
+
+    fn read(r: &mut common::StructReader<'_>) -> common::Result<Self> {
+        r.nested(Op::DnStreamDone, "DN shared stream seal", |r| {
+            Ok(Self {
+                stream: StreamName {
+                    range: r.range_id()?,
+                    stream: r.stream_id()?,
+                    created: r.time_sec()?,
+                },
+                sn: r.sn_id()?,
+                done: StreamDone::read(r)?,
+            })
+        })
+    }
+}
+
 /// Seal a stream and, on rollover, declare its successor in the same action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DnSealCmd {
@@ -6400,6 +6547,10 @@ impl Host for DN {
         _done: &mut Vec<Self::Done>,
     ) -> common::Result<()> {
         match action.op {
+            Op::DnStreamDone => {
+                let cmd: DnStreamDoneCmd = raft::codec::decode(&action.fields)?;
+                self.apply_stream_done_state(state, &cmd)
+            }
             Op::DnSealStream => {
                 let cmd: DnSealCmd = raft::codec::decode(&action.fields)?;
                 self.apply_seal_state(state, &cmd)
@@ -6543,6 +6694,9 @@ fn main() {
             return Err(common::Error::new(
                 "dn.common_object_bytes must be positive and at least common_object_small_append_bytes",
             ));
+        }
+        if config.max_streams_per_object == 0 {
+            return Err(common::Error::new("dn.max_streams_per_object must be positive"));
         }
         let runtime = RaftSettings::for_process(process, &config.raft)?;
         let dn = DnId::new(process.entry.number());

@@ -1664,11 +1664,22 @@ impl Extents {
         let key = (append.logical, append.first_record);
         let mut extent = self.extents[place].lock().expect("extent");
         let appends = &mut extent.appends;
-        let index = match appends.binary_search_by_key(&key, |a| (a.logical, a.first_record)) {
-            Ok(_) => panic!("duplicate EN append identity"),
-            Err(index) => index,
+        Self::insert_append(appends, key, append)
+    }
+
+    fn insert_append(appends: &mut Vec<Append>, key: (ELoff, ERoff), append: Append) -> usize {
+        let index = match appends.last() {
+            Some(last) if key > (last.logical, last.first_record) => appends.len(),
+            _ => match appends.binary_search_by_key(&key, |a| (a.logical, a.first_record)) {
+                Ok(_) => panic!("duplicate EN append identity"),
+                Err(index) => index,
+            },
         };
-        appends.insert(index, append);
+        if index == appends.len() {
+            appends.push(append);
+        } else {
+            appends.insert(index, append);
+        }
         index
     }
 
@@ -2392,17 +2403,11 @@ impl Extents {
         if let Some(place) = self.extent_place(sn, id) {
             let mut extent = self.extents[place].lock().expect("extent");
             if extent.created == created {
+                // The durable watermark is authoritative on replicas. The
+                // per-append quorum bits are only needed by the primary while
+                // advancing its own watermark; walking the extent here would
+                // revisit every earlier append for every durable notification.
                 extent.marks.durable = extent.marks.durable.max(mark);
-                let durable = extent.marks.durable;
-                for append in &mut extent.appends {
-                    let end = Mark {
-                        logical: append.logical.plus(append.holds.logical)?,
-                        records: append.first_record.plus(append.holds.records)?,
-                    };
-                    if end <= durable {
-                        append.quorum = true;
-                    }
-                }
             } else {
                 let mut pending_marks = self.pending_marks.lock().expect("pending extent marks");
                 let current = pending_marks.entry((sn, id, created)).or_default();
@@ -3084,12 +3089,7 @@ impl Extents {
             blocks: encrypted,
         };
         let key = (append.logical, append.first_record);
-        let index = match extent.appends.binary_search_by_key(&key, |a| (a.logical, a.first_record))
-        {
-            Ok(_) => panic!("duplicate EN append identity"),
-            Err(index) => index,
-        };
-        extent.appends.insert(index, append);
+        Self::insert_append(&mut extent.appends, key, append);
         extent.updated = extent.updated.max(scn.time_sec());
 
         Ok(Took::Landed(Landed {
@@ -3156,34 +3156,51 @@ impl Extents {
             .record_offset
             .ok_or_else(|| Error::new("write-append must carry an extent record offset"))?;
         Self::check_progress(appending)?;
-        if let Some(index) = Self::append_index(&extent.appends, logical_offset, first_record) {
-            let existing = &extent.appends[index];
-            if existing.scn != Some(scn) {
-                return Err(Error::new("replicated append retry has a different SCN"));
+        let key = (logical_offset, first_record);
+        // Replicated writes may arrive out of order because concurrent primary
+        // handlers enqueue them independently. Find the sorted insertion point
+        // directly; exact matches are retries.
+        let index = match extent
+            .appends
+            .binary_search_by_key(&key, |append| (append.logical, append.first_record))
+        {
+            Ok(index) => {
+                let existing = &extent.appends[index];
+                if existing.scn != Some(scn) {
+                    return Err(Error::new("replicated append retry has a different SCN"));
+                }
+                Self::check_retry(
+                    existing,
+                    appending,
+                    daily_cache,
+                    extent_cache,
+                    process,
+                    extent,
+                    stage,
+                )?;
+                return Ok(Written::Already);
             }
-            Self::check_retry(
-                existing,
-                appending,
-                daily_cache,
-                extent_cache,
-                process,
-                &extent,
-                stage,
-            )?;
-            return Ok(Written::Already);
-        }
-        // Overlapping identities must not be encrypted again with different data.
+            Err(index) => index,
+        };
+
+        // Primary offsets advance monotonically in both logical bytes and
+        // records. Since the vector is sorted by that pair, only adjacent
+        // ranges can overlap; scanning the whole extent revisits every prior
+        // append on every replica write.
         let end = (first_record.plus(appending.holds.records)?, logical_offset.plus(logical_size)?);
-        for existing in &extent.appends {
+        let overlaps = |existing: &Append| -> Result<bool> {
             let old_end = (
                 existing.first_record.plus(existing.holds.records)?,
                 existing.logical.plus(existing.holds.logical)?,
             );
-            if (first_record, logical_offset) < old_end
-                && (existing.first_record, existing.logical) < end
-            {
-                return Err(Error::new("replicated append overlaps existing data"));
-            }
+            Ok((first_record, logical_offset) < old_end
+                && (existing.first_record, existing.logical) < end)
+        };
+        if index > 0 && overlaps(&extent.appends[index - 1])? {
+            return Err(Error::new("replicated append overlaps existing data"));
+        }
+        if index < extent.appends.len() && overlaps(&extent.appends[index])? {
+            return Err(Error::new("replicated append overlaps existing data"));
         }
 
         let stored_len = appending.holds.compressed;
@@ -3243,13 +3260,11 @@ impl Extents {
             quorum,
             blocks: encrypted,
         };
-        let key = (append.logical, append.first_record);
-        let index = match extent.appends.binary_search_by_key(&key, |a| (a.logical, a.first_record))
-        {
-            Ok(_) => panic!("duplicate EN append identity"),
-            Err(index) => index,
-        };
-        extent.appends.insert(index, append);
+        if index == extent.appends.len() {
+            extent.appends.push(append);
+        } else {
+            extent.appends.insert(index, append);
+        }
         extent.updated = extent.updated.max(scn.time_sec());
 
         Ok(Written::Stored)

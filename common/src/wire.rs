@@ -429,6 +429,7 @@ ops! {
     FetchAppendPayload = 252, "fetch-append-payload";
     AppendPayloadResp = 253, "append-payload-response";
     AppendRouteResp = 254, "append-route-response";
+    DnStreamDone = 257, "dn-stream-done-action";
 }
 
 impl std::fmt::Display for Op {
