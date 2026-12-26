@@ -2060,9 +2060,9 @@ struct CreateCmd {
 
 struct ConcatCmd {
     destination: StreamName,
+    left: StreamName,
+    right: StreamName,
     creator: SnId,
-    extents: Vec<ExtentId>,
-    records: SRoff,
     require_exists: bool,
     require_absent: bool,
 }
@@ -3216,32 +3216,18 @@ sn_wire!(
     SnConcat,
     |v: &ConcatCmd, w: &mut StructWriter| {
         write_name(w, v.destination);
+        write_name(w, v.left);
+        write_name(w, v.right);
         w.sn_id(v.creator);
-        w.number_u64(v.extents.len() as u64);
-        for id in &v.extents {
-            w.extent_id(*id);
-        }
-        w.number_u64(v.records.number());
         w.flag(v.require_exists);
         w.flag(v.require_absent);
     },
     |r: &mut StructReader<'_>| {
-        let destination = read_name(r)?;
-        let creator = r.sn_id()?;
-        let count = usize::try_from(r.number_u64()?)
-            .map_err(|_| Error::new("concat extent count overflow"))?;
-        if count > r.remaining() / 4 {
-            return Err(Error::new("concat extent count exceeds action"));
-        }
-        let mut extents = Vec::with_capacity(count);
-        for _ in 0..count {
-            extents.push(r.extent_id()?);
-        }
         Ok(ConcatCmd {
-            destination,
-            creator,
-            extents,
-            records: SRoff::of_number(r.number_u64()?)?,
+            destination: read_name(r)?,
+            left: read_name(r)?,
+            right: read_name(r)?,
+            creator: r.sn_id()?,
             require_exists: r.flag()?,
             require_absent: r.flag()?,
         })
@@ -5851,10 +5837,22 @@ fn apply_sn_slot_with_changes(
         Op::SnConcat => {
             let cmd: ConcatCmd = raft::codec::decode(&action.fields)?;
             let SNState {
-                stream_map, extent_table, extent_extras, retired_streams, streams, ..
+                stream_map,
+                extent_table,
+                extent_extras,
+                retired_streams,
+                streams,
+                sealed_streams,
+                ..
             } = state;
             if retired_streams.contains(&cmd.destination) {
                 return Err(Error::new("destination stream identity has been retired"));
+            }
+            if cmd.destination == cmd.left || cmd.destination == cmd.right {
+                return Err(Error::new("concat destination must differ from its sources"));
+            }
+            if cmd.destination.range != cmd.left.range || cmd.destination.range != cmd.right.range {
+                return Err(Error::new("concat streams have different ranges"));
             }
             let map = stream_map;
             if cmd.require_absent && map.contains_key(&cmd.destination) {
@@ -5868,7 +5866,35 @@ fn apply_sn_slot_with_changes(
             }) {
                 return Err(Error::new("concat destination is not empty and open"));
             }
-            for &id in &cmd.extents {
+            let (mut copied, records) = {
+                let left = map
+                    .get(&cmd.left)
+                    .ok_or_else(|| Error::new("concat left stream is missing"))?;
+                let right = map
+                    .get(&cmd.right)
+                    .ok_or_else(|| Error::new("concat right stream is missing"))?;
+                if !left.deletion.readable(false) || !right.deletion.readable(false) {
+                    return Err(Error::new("cannot concatenate deleted streams"));
+                }
+                if !left.sealed_stream
+                    || left.open.is_some()
+                    || !right.sealed_stream
+                    || right.open.is_some()
+                {
+                    return Err(Error::new("only sealed streams may be concatenated"));
+                }
+                let count = left
+                    .sealed
+                    .len()
+                    .checked_add(right.sealed.len())
+                    .ok_or_else(|| Error::new("concat extent reference count overflow"))?;
+                let records = left.sealed_records.plus(right.sealed_records)?;
+                let mut copied = Vec::with_capacity(count);
+                copied.extend_from_slice(&left.sealed);
+                copied.extend_from_slice(&right.sealed);
+                (copied, records)
+            };
+            for &id in &copied {
                 let extent = extent_table
                     .get(id.get() as usize)
                     .ok_or_else(|| Error::new("concat names an unknown extent"))?;
@@ -5885,15 +5911,15 @@ fn apply_sn_slot_with_changes(
                     .map_err(|error| Error::new(format!("insert SN stream: {error}")))?;
                 assert!(created, "SN concat destination appeared under the exclusive lock");
             }
-            let mut retained: Vec<ExtentId> = Vec::new();
-            for &id in &cmd.extents {
+            let mut retained = 0usize;
+            for &id in &copied {
                 let extent = extent_table
                     .get_mut(id.get() as usize)
                     .ok_or_else(|| Error::new("concat names an unknown extent"))?;
                 if let Err(error) =
                     extent_extras.retain((extent.id, extent.created), &mut extent.deletion)
                 {
-                    for prior in retained {
+                    for &prior in copied.iter().take(retained) {
                         let extent = &mut extent_table[prior.get() as usize];
                         extent_extras
                             .release(&(extent.id, extent.created), &mut extent.deletion)
@@ -5904,11 +5930,13 @@ fn apply_sn_slot_with_changes(
                     }
                     return Err(error);
                 }
-                retained.push(id);
+                retained += 1;
             }
             let destination = map.get_mut(&cmd.destination).expect("concat destination exists");
-            destination.sealed = cmd.extents;
-            destination.sealed_records = cmd.records;
+            destination.sealed = std::mem::take(&mut copied);
+            destination.sealed_records = records;
+            destination.sealed_stream = true;
+            *sealed_streams += 1;
             if inserted {
                 *streams += 1;
             }
@@ -8370,65 +8398,30 @@ impl SN {
             .len()
             .checked_add(right_stream.sealed.len())
             .ok_or_else(|| Error::new("concat-streams extent reference count overflow"));
-        let extent_count = match extent_count {
-            Ok(count) if count <= self.per_stream && (count as u64) <= ExtentId::MAX.number() => {
-                count
-            }
+        match extent_count {
+            Ok(count) if count <= self.per_stream && (count as u64) <= ExtentId::MAX.number() => {}
             Ok(_) => {
                 return Resp::error(
                     Status::BadRequest,
                     "concat-streams would exceed the per-stream extent limit",
                 );
             }
-            _ => {
-                return Resp::error(
-                    Status::BadRequest,
-                    "concat-streams would exceed the extent-reference limit",
-                );
-            }
-        };
-        let records = match left_stream.sealed_records.plus(right_stream.sealed_records) {
-            Ok(records) => records,
-            Err(e) => return Resp::error(Status::BadRequest, e.to_string()),
-        };
-
-        // Clone only after all validation has succeeded. The source streams remain
-        // sealed and independently usable; the destination receives its own list.
-        let mut copied = Vec::with_capacity(extent_count);
-        copied.extend(left_stream.sealed.iter().cloned());
-        copied.extend(right_stream.sealed.iter().cloned());
-        {
-            let state = self.global_lock.read();
-            let mut copies = HashMap::<ExtentId, u32>::new();
-            for &id in &copied {
-                let count = copies.entry(id).or_default();
-                *count = match count.checked_add(1) {
-                    Some(count) => count,
-                    None => return bad("concat extent reference count overflow"),
-                };
-            }
-            for (id, add) in copies {
-                let Some(extent) = state.extent_table.get(id.get() as usize) else {
-                    return bad("concat names an unknown extent");
-                };
-                if extent.deletion.soft_deleted() || extent.deletion.deleted() {
-                    return bad("concat names a deleted extent");
-                }
-                let refs =
-                    state.extent_extras.counts(&(extent.id, extent.created), extent.deletion);
-                if refs.0 == 0 || refs.1 == 0 || u32::MAX - refs.0 < add || u32::MAX - refs.1 < add
-                {
-                    return bad("concat extent reference count overflow or retired");
-                }
-            }
+            Err(error) => return Resp::error(Status::BadRequest, error.to_string()),
         }
+        if let Err(error) = left_stream.sealed_records.plus(right_stream.sealed_records) {
+            return Resp::error(Status::BadRequest, error.to_string());
+        }
+
+        // The Raft command names the two sealed source streams. Each replica derives
+        // the destination extent list from its own immutable source metadata, keeping
+        // a large concat action small instead of serializing every extent ID again.
         let action = match sn_action(
             Op::SnConcat,
             &ConcatCmd {
                 destination,
+                left,
+                right,
                 creator: self.mine,
-                extents: copied,
-                records,
                 require_exists,
                 require_absent,
             },

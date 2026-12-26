@@ -480,6 +480,7 @@ struct StreamSnapshot {
     sn: SnId,
     created: TimeSec,
     extents: ExtentId,
+    records: SRoff,
     logical: SLoff,
     compressed: SCoff,
 }
@@ -515,6 +516,7 @@ impl Stream {
             sn: self.sn,
             created: self.created,
             extents: self.extents,
+            records: self.records,
             logical: self.logical,
             compressed: self.compressed,
         }
@@ -2500,9 +2502,9 @@ impl DN {
             self.wake(event, answer);
         }
     }
-    /// Make a new object from sealed source objects. Source stream rows are copied
-    /// by reference; the new object gets one fresh, empty stream at the end so it
-    /// is immediately appendable but is not sealed.
+    /// Make a new object from sources with no open streams. Source stream rows
+    /// are copied by reference; an append creates a stream later if the object
+    /// needs one.
     fn concat_objects(
         self: &Arc<Self>,
         process: &Arc<Process>,
@@ -2591,12 +2593,10 @@ impl DN {
                 return reply.send(bad("object is deleted"));
             }
             let table = &state.stream_table;
-            if object.streams.is_empty()
-                || object.streams.iter().any(|id| table[id.get() as usize].records.is_none())
-            {
+            if object.streams.iter().any(|id| table[id.get() as usize].records.is_none()) {
                 return reply.send(Resp::error(
                     Status::BadRequest,
-                    format!("cannot concatenate open object {source}"),
+                    format!("cannot concatenate object {source} with an open stream"),
                 ));
             }
             if let Some(expected) = framing {
@@ -2697,12 +2697,20 @@ impl DN {
                     let extents = left.extents.number().checked_add(right.extents.number());
                     let logical = left.logical.plus(right.logical).ok();
                     let compressed = left.compressed.plus(right.compressed).ok();
-                    match (extents, logical, compressed) {
-                        (Some(extents), Some(logical), Some(compressed))
-                            if extents < process.cluster.extents.per_stream as u64
+                    let records = left.records.plus(right.records).ok();
+                    match (extents, logical, compressed, records) {
+                        (Some(extents), Some(logical), Some(compressed), Some(records))
+                            if extents <= process.cluster.extents.per_stream as u64
                                 && extents <= ExtentId::MAX.number() =>
                         {
-                            Some((left, right, ExtentId::new(extents as u32), logical, compressed))
+                            Some((
+                                left,
+                                right,
+                                ExtentId::new(extents as u32),
+                                records,
+                                logical,
+                                compressed,
+                            ))
                         }
                         _ => None,
                     }
@@ -2713,10 +2721,9 @@ impl DN {
             None
         };
 
-        // An ordinary concat references every source stream plus its new open
-        // stream. The same-SN optimization replaces them with one new stream.
-        let result_streams =
-            if optimized.is_some() { Some(1) } else { copied.len().checked_add(1) };
+        // An ordinary concat references every source stream. The same-SN
+        // optimization replaces them with one new stream.
+        let result_streams = if optimized.is_some() { Some(1) } else { Some(copied.len()) };
         if result_streams.map_or(true, |count| {
             count > self.config.max_streams_per_object as usize || count as u64 > u32::MAX as u64
         }) {
@@ -2729,7 +2736,7 @@ impl DN {
             ));
         }
 
-        if let Some((left, right, extents, logical, compressed)) = optimized {
+        if let Some((left, right, extents, records, logical, compressed)) = optimized {
             let sn = format!("SN{}", left.sn);
             let sn_number = left.sn;
             let stream = match self.reserve_stream() {
@@ -2822,6 +2829,7 @@ impl DN {
                     stream,
                     sn_number,
                     extents,
+                    records,
                     logical,
                     compressed,
                 );
@@ -2835,29 +2843,15 @@ impl DN {
             return;
         }
 
-        let sn = match process.pick(ServiceKind::Sn) {
-            Ok(sn) => sn.to_string(),
-            Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
-        };
-        let sn_number =
-            SnId::new(process.cluster.service(&sn).map(|entry| entry.number()).unwrap_or(0));
-        let stream = match self.reserve_stream() {
-            Ok(id) => id,
-            Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
-        };
         let object_id = match self.reserve_object_id() {
             Ok(id) => id,
-            Err(e) => {
-                self.cancel_stream_ids(&[stream]);
-                return reply.send(Resp::error(Status::Internal, e.to_string()));
-            }
+            Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
         };
         let created = TimeSec::now();
-        let event = {
+        let answer = {
             let mut state = self.state_write();
             if state.object_table.contains_key(destination.as_str()) {
                 state.object_table.cancel_pending(object_id.get());
-                state.stream_table.cancel_pending(stream.get());
                 return reply.send(Resp::error(
                     Status::BadRequest,
                     format!("{destination} exists already"),
@@ -2865,7 +2859,6 @@ impl DN {
             }
             if let Err(error) = state.object_table.try_reserve(1) {
                 state.object_table.cancel_pending(object_id.get());
-                state.stream_table.cancel_pending(stream.get());
                 return reply.send(Resp::error(
                     Status::Internal,
                     format!("reserve DN object slot: {error}"),
@@ -2873,9 +2866,9 @@ impl DN {
             }
             if let Err(error) = self.retain_streams_in(&mut state, &copied) {
                 state.object_table.cancel_pending(object_id.get());
-                state.stream_table.cancel_pending(stream.get());
                 return reply.send(Resp::error(Status::BadRequest, error.to_string()));
             }
+            let DNState { object_table, stream_table, .. } = &mut *state;
             let object = Object {
                 retired_next: AtomicU32::new(u32::MAX),
                 deletion: Flags::default(),
@@ -2889,41 +2882,18 @@ impl DN {
                 keyed: keyed.expect("at least two sources"),
                 created,
             };
-            let event = self.pending_events.start(
-                object.pending_key(),
-                &object.localflags,
-                APPEND_IN_PROGRESS,
-            );
-            state
-                .object_table
+            object_table
                 .insert_value(&destination, object)
                 .expect("reserved object slot and hash capacity");
-            event
-        };
-        assert!(event.subscribe(reply, false));
-
-        let stream_name = StreamName { range: self.mine, stream, created };
-        let ask = create_streams(std::slice::from_ref(&stream_name));
-        let dn = Arc::clone(self);
-        let named = sn.clone();
-        let destination_name = destination.clone();
-        let failed_stream = stream;
-        if let Err(e) = process.ask(&sn, &ask, move |answer| {
-            if answer.status != Status::Ok {
-                return dn.fail_concat(
-                    &destination_name,
-                    stream,
-                    Resp::error(answer.status, format!("{named} would not make concat stream")),
-                );
-            }
-            dn.finish_concat(&destination_name, stream, sn_number);
-        }) {
-            self.fail_concat(
-                &destination,
-                failed_stream,
-                Resp::error(Status::Internal, e.to_string()),
+            let object = object_table.get(destination.as_str()).expect("inserted concat object");
+            let answer = object.args(stream_table, self.mine, self.dn, None).map_or_else(
+                || Resp::error(Status::Internal, format!("{destination} has no description")),
+                |args| Resp::from_args(Status::Ok, args).id(0),
             );
-        }
+            self.objects.fetch_add(1, Ordering::Relaxed);
+            answer
+        };
+        reply.send(answer);
     }
 
     /// Refresh sealed-stream totals before concat arithmetic. A zero-row SN listing carries
@@ -2972,35 +2942,6 @@ impl DN {
         }
     }
 
-    /// Complete the asynchronous stream creation behind an object concat.
-    fn finish_concat(&self, name: &str, stream: StreamId, sn: SnId) {
-        let (event, answer) = {
-            let mut state = self.state_write();
-            let DNState { object_table, stream_table, .. } = &mut *state;
-            let Some(created) = object_table.get(name).map(|object| object.created) else {
-                stream_table.cancel_pending(stream.get());
-                return;
-            };
-            stream_table.reclaim();
-            stream_table
-                .install(Stream::new(stream, sn, created))
-                .expect("prechecked DN stream slot");
-            let object = object_table.get_mut(name).expect("object checked above");
-            object.streams.push(stream);
-            let event = self
-                .pending_events
-                .finish(object.pending_key(), &object.localflags, APPEND_IN_PROGRESS)
-                .expect("pending concat event");
-            let answer = match object.args(stream_table, self.mine, self.dn, None) {
-                Some(args) => Resp::from_args(Status::Ok, args).id(0),
-                None => Resp::error(Status::Internal, format!("{name} has no stream")),
-            };
-            self.objects.fetch_add(1, Ordering::Relaxed);
-            (event, answer)
-        };
-        self.wake(event, answer);
-    }
-
     /// Complete an object concat whose two source streams were combined by their SN.
     fn finish_concat_stream(
         &self,
@@ -3008,6 +2949,7 @@ impl DN {
         stream: StreamId,
         sn: SnId,
         extents: ExtentId,
+        records: SRoff,
         logical: SLoff,
         compressed: SCoff,
     ) {
@@ -3023,7 +2965,7 @@ impl DN {
                 .install(Stream {
                     id: stream,
                     deletion: Flags::default(),
-                    records: SRoff::NONE,
+                    records,
                     created,
                     logical,
                     compressed,

@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Opt-in structural stress test: one 2 GiB extent, a 2^25-extent SN stream,
+# and a DN object with 2^25 references to that stream.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d /var/tmp/delawson-yottabyte.XXXXXX)
+config=$tmp/config
+run=$tmp/run
+mkdir -p "$config"
+cp -a "$root/config/." "$config/"
+
+seal_bytes=33554432
+max_append_bytes=33554432
+per_stream=67108864
+target_stream_refs=33554432
+
+sed -i \
+    -e "s/^seal_bytes = .*/seal_bytes = $seal_bytes/" \
+    -e "s/^per_stream = .*/per_stream = $per_stream/" \
+    "$config/cluster.toml"
+sed -i "/^seal_bytes = /a max_append_bytes = $max_append_bytes" "$config/cluster.toml"
+sed -i 's/^max_streams_per_object = .*/max_streams_per_object = 33554432/' "$config/dn.toml"
+sed -i 's/^en_disk_sync_interval_sec = .*/en_disk_sync_interval_sec = 1/' "$config/sn.toml"
+
+cleanup() {
+    status=$?
+    trap - EXIT
+    if ((status != 0)); then
+        echo "yottabyte-object: failed; recent process stderr:" >&2
+        for log in "$run"/*/stderr.log; do
+            [[ -f $log ]] || continue
+            echo "--- $log" >&2
+            tail -n 30 "$log" >&2 || true
+        done
+    fi
+    "$root/scripts/stop-laws" --run-dir "$run" --clean >/dev/null 2>&1 || true
+    rm -rf "$tmp"
+    exit "$status"
+}
+trap cleanup EXIT
+
+"$root/scripts/start-laws" --release --run-dir "$run" --config "$config"
+laws=$root/target/release/laws
+cluster=$run/cluster-effective.toml
+
+echo "yottabyte-object: waiting for every SN's first staging area"
+deadline=$((SECONDS + 180))
+while true; do
+    all_stages_ready=yes
+    for sn_dir in "$run"/SN*; do
+        [[ -d $sn_dir ]] || continue
+        identity=$(basename "$sn_dir")
+        log_name=$(printf '%s' "$identity" | tr '[:upper:]' '[:lower:]')
+        if ! "$laws" log-grep --path "$sn_dir/logs" --log-name "$log_name" \
+            'SN staging area ready' --limit 1 2>/dev/null | rg -q -F 'SN staging area ready'; then
+            all_stages_ready=no
+            break
+        fi
+    done
+    [[ $all_stages_ready == yes ]] && break
+    if ((SECONDS >= deadline)); then
+        echo "yottabyte-object: timed out waiting for all SN staging-area readiness logs" >&2
+        exit 1
+    fi
+    sleep 0.2
+done
+
+block=$tmp/zero-block
+truncate -s 33554432 "$block"
+path=/yotta/extent
+# Concat is handled by the DN that owns the destination, and it resolves sources
+# locally. Generate every destination on the same DN as the initial object.
+mapfile -t concat_names < <(python3 - "$config/cluster.toml" "$path" <<'PYGEN'
+import tomllib
+import sys
+
+config, initial = sys.argv[1:]
+with open(config, "rb") as source:
+    cluster = tomllib.load(source)
+dn_count = next(
+    service.get("count", 1)
+    for service in cluster["service"]
+    if service["kind"] == "dn"
+)
+mask = (1 << 64) - 1
+
+def owner(name):
+    value = 0xcbf29ce484222325
+    for byte in name.encode():
+        value = ((value ^ byte) * 0x100000001b3) & mask
+    value ^= value >> 33
+    value = (value * 0xff51afd7ed558ccd) & mask
+    value ^= value >> 33
+    return value % dn_count
+
+target = owner(initial)
+found = []
+index = 0
+while len(found) < 28:
+    name = f"/yotta/concat-{index}"
+    index += 1
+    if name != initial and owner(name) == target:
+        found.append(name)
+print("\n".join(found))
+PYGEN
+)
+(( ${#concat_names[@]} == 28 )) || { echo "could not generate same-DN concat names" >&2; exit 1; }
+echo "yottabyte-object: appending 64 all-zero 32 MiB blocks"
+for ((i = 0; i < 64; i++)); do
+    "$laws" --config "$cluster" append-block "$path" \
+        --file "$block" --framing fixed:262144 --records 128 >/dev/null
+    if (((i + 1) % 8 == 0)); then
+        echo "yottabyte-object: appended $((i + 1)) of 64 blocks"
+    fi
+done
+"$laws" --config "$cluster" seal "$path" >/dev/null
+extent_info=$("$laws" --config "$cluster" object-info "$path" --want extents)
+printf '%s\n' "$extent_info"
+python3 -c '
+import re, sys
+text = sys.argv[1]
+stream_rows = [line for line in text.splitlines() if line.lstrip().startswith("stream ")]
+assert len(stream_rows) == 1, "expected exactly one stream row"
+stream = re.search(r"\b(\d+) records, (\d+) extents, (\d+) bytes, (\d+) stored", stream_rows[0])
+assert stream, "missing stream record/extent/size totals"
+records, extents, logical, stored = map(int, stream.groups())
+rows = [line for line in text.splitlines() if line.lstrip().startswith("extent ")]
+assert len(rows) == 1, "expected exactly one extent, got " + str(len(rows))
+row = re.search(r", (\d+) records, (\d+) stored,", rows[0])
+assert row, "missing extent record/stored totals"
+extent_records, extent_stored = map(int, row.groups())
+assert records == 8192, records
+assert extents == 1, extents
+assert logical == 1 << 31, logical
+assert extent_records == 8192, extent_records
+assert 0 < extent_stored < (1 << 25), extent_stored
+assert stored == extent_stored, (stored, extent_stored)
+print("yottabyte-object: verified one extent, 8192 records, 2^31 logical bytes, and compressed size below 2^25")
+' "$extent_info"
+
+# Phase one repeatedly concatenates two sealed streams on the same SN ring.
+# While their combined extent count is below per_stream, DN creates one new
+# stream whose extent list is the concatenation of the two source lists.
+current=$path
+for ((i = 1; i <= 25; i++)); do
+    next=${concat_names[i - 1]}
+    "$laws" --config "$cluster" concat "$next" "$current" "$current" >/dev/null
+    current=$next
+    if (((i % 5) == 0)); then
+        echo "yottabyte-object: built stream with 2^$i extent references"
+    fi
+done
+
+stream_info=$("$laws" --config "$cluster" object-info "$current" --want streams)
+printf '%s\n' "$stream_info"
+python3 -c '
+import re, sys
+text = sys.argv[1]
+rows = [line for line in text.splitlines() if line.lstrip().startswith("stream ")]
+assert len(rows) == 1, "expected one stream row, got " + str(len(rows))
+match = re.search(r"\b(\d+) records, (\d+) extents, (\d+) bytes, (\d+) stored", rows[0])
+assert match, "missing stream totals"
+records, extents, logical, stored = map(int, match.groups())
+assert records == 1 << 38, records
+assert extents == 1 << 25, extents
+assert logical == 1 << 56, logical
+assert stored < (1 << 50), stored
+print("yottabyte-object: verified stream has 2^25 extent references, 2^38 records, and 2^56 logical bytes")
+' "$stream_info"
+
+concat_repeated() {
+    local destination=$1
+    local source=$2
+    local copies=$3
+    python3 - "$laws" "$cluster" "$destination" "$source" "$copies" <<'PY'
+import subprocess
+import sys
+
+laws, config, destination, source, copies = sys.argv[1:]
+command = [laws, "--config", config, "concat", destination]
+command.extend([source] * int(copies))
+subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+PY
+}
+
+# ConcatObjects accepts up to 1,024 source names. Repeating a source name
+# builds the same reference list without 25 binary rounds of object concat.
+# Phase two concatenates DN object stream-reference lists. Each source object
+# has one sealed stream; this grows the object to exactly 2^25 references.
+object1=${concat_names[25]}
+object2=${concat_names[26]}
+object3=${concat_names[27]}
+echo "yottabyte-object: concatenating 1,024, then 1,024, then 32 copies"
+concat_repeated "$object1" "$current" 1024
+concat_repeated "$object2" "$object1" 1024
+concat_repeated "$object3" "$object2" 32
+
+object_info=$("$laws" --config "$cluster" object-info "$object3" --want counts)
+printf '%s\n' "$object_info"
+python3 -c '
+import re, sys
+text = sys.argv[1]
+totals = re.search(r"object totals: (\d+) records, (\d+) logical bytes, (\d+) stored", text)
+assert totals, "missing object totals"
+records, logical, stored = map(int, totals.groups())
+streams = re.search(r"\bof (\d+) described", text)
+assert streams, "missing stream-reference count"
+stream_count = int(streams.group(1))
+target_records = 1 << 38
+target_refs, remainder = divmod(records, target_records)
+assert records == 1 << 63, records
+assert remainder == 0, remainder
+assert target_refs == 1 << 25, target_refs
+assert stream_count == 33554432, stream_count
+assert logical == (1 << 64) - 2, logical
+assert stored == (1 << 64) - 2, stored
+print("yottabyte-object: verified 2^25 references to the data stream and 2^63 records")
+print("yottabyte-object: exact logical size is 2^81 bytes; ObjectInfo saturates byte totals at 2^64-2")
+' "$object_info"
