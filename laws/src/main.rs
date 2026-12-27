@@ -367,14 +367,17 @@ enum Cmd {
         /// Create each object with one nonempty append that seals it.
         #[arg(long)]
         append_and_seal: bool,
-        /// Seal each empty object at creation, without creating an SN stream.
+        /// Create each object with one nonempty append and leave it unsealed.
         #[arg(long, conflicts_with = "append_and_seal")]
+        append_unsealed: bool,
+        /// Seal each empty object at creation, without creating an SN stream.
+        #[arg(long, conflicts_with_all = ["append_and_seal", "append_unsealed"])]
         seal_empty: bool,
-        /// Payload bytes for --append-and-seal. Contents are generated per object
+        /// Payload bytes for either nonempty append mode. Contents are generated per object
         /// from the client thread's RNG and are poorly compressible.
         #[arg(long, default_value_t = 9)]
         payload_bytes: usize,
-        /// Fill --append-and-seal payloads with zero bytes instead of random data.
+        /// Fill payloads for either nonempty append mode with zero bytes instead of random data.
         #[arg(long)]
         zero_payload: bool,
         /// Supply the whole payload's expected CRC64 (decimal or 0x-prefixed hex).
@@ -986,6 +989,7 @@ fn run(cli: Cli) -> Result<()> {
             objects,
             batch,
             append_and_seal,
+            append_unsealed,
             seal_empty,
             payload_bytes,
             zero_payload,
@@ -1002,6 +1006,7 @@ fn run(cli: Cli) -> Result<()> {
                 objects: *objects,
                 batch: *batch,
                 append_and_seal: *append_and_seal,
+                append_unsealed: *append_unsealed,
                 payload_bytes: *payload_bytes,
                 zero_payload: *zero_payload,
                 crc: parse_crc(crc.as_deref())?,
@@ -1033,6 +1038,7 @@ fn run(cli: Cli) -> Result<()> {
                 objects: *objects,
                 batch: *batch,
                 append_and_seal: false,
+                append_unsealed: false,
                 payload_bytes: 0,
                 zero_payload: false,
                 crc: None,
@@ -1263,6 +1269,7 @@ struct Objects {
     objects: u64,
     batch: usize,
     append_and_seal: bool,
+    append_unsealed: bool,
     payload_bytes: usize,
     zero_payload: bool,
     crc: Option<u64>,
@@ -1313,27 +1320,28 @@ fn create_once(
     if plan.batch == 0 || plan.clients == 0 || plan.depth == 0 {
         return Err(Error::new("--batch, --clients and --depth must all be positive"));
     }
-    if plan.append_and_seal && plan.batch != 1 {
-        return Err(Error::new("--append-and-seal requires --batch 1"));
+    let append_payload = plan.append_and_seal || plan.append_unsealed;
+    if append_payload && plan.batch != 1 {
+        return Err(Error::new("nonempty appends require --batch 1"));
     }
-    if seal_empty && plan.append_and_seal {
-        return Err(Error::new("--seal-empty cannot be combined with --append-and-seal"));
+    if seal_empty && append_payload {
+        return Err(Error::new("--seal-empty cannot be combined with nonempty appends"));
     }
-    if plan.append_and_seal && plan.payload_bytes == 0 {
-        return Err(Error::new("--payload-bytes must be positive with --append-and-seal"));
+    if append_payload && plan.payload_bytes == 0 {
+        return Err(Error::new("--payload-bytes must be positive with nonempty appends"));
     }
-    if plan.zero_payload && !plan.append_and_seal {
-        return Err(Error::new("--zero-payload requires --append-and-seal"));
+    if plan.zero_payload && !append_payload {
+        return Err(Error::new("--zero-payload requires a nonempty append mode"));
     }
-    if (plan.crc.is_some() || plan.verify_crc) && !plan.append_and_seal {
-        return Err(Error::new("--crc and --verify-crc require --append-and-seal"));
+    if (plan.crc.is_some() || plan.verify_crc) && !append_payload {
+        return Err(Error::new("--crc and --verify-crc require a nonempty append mode"));
     }
     if plan.verify_crc && plan.crc.is_none() {
         return Err(Error::new("--verify-crc requires --crc"));
     }
     // Byte framing avoids terminator restrictions for generated payloads. Keep
     // the existing line framing for object-only creation.
-    let framing = if plan.append_and_seal { Framing::Bytes } else { Framing::Lf };
+    let framing = if append_payload { Framing::Bytes } else { Framing::Lf };
     let (kind, width) = framing.wire();
     let addr = target.address;
     let identity = target.identity.clone();
@@ -1351,6 +1359,7 @@ fn create_once(
                 keyed,
                 timeout,
                 append_and_seal,
+                append_unsealed,
                 seal_empty,
                 payload_bytes,
                 zero_payload,
@@ -1362,6 +1371,7 @@ fn create_once(
                 plan.keyed,
                 plan.timeout,
                 plan.append_and_seal,
+                plan.append_unsealed,
                 seal_empty,
                 plan.payload_bytes,
                 plan.zero_payload,
@@ -1379,7 +1389,7 @@ fn create_once(
                     while sent.len() < depth && at < mine.len() {
                         let first = mine[at] * batch as u64;
                         at += 1;
-                        let request = if append_and_seal {
+                        let request = if append_and_seal || append_unsealed {
                             let name = format!("{prefix}{first}");
                             let mut record = vec![0; payload_bytes];
                             if !zero_payload {
@@ -1407,7 +1417,11 @@ fn create_once(
                                 });
                                 payload.bytes(stored);
                             }
-                            AppendFlags::SEAL.write(&mut payload);
+                            if append_and_seal {
+                                AppendFlags::SEAL.write(&mut payload);
+                            } else {
+                                AppendFlags::default().write(&mut payload);
+                            }
                             Req::new(Op::AppendRecord).structure(payload)
                         } else {
                             let mut payload = common::StructWriter::new();
