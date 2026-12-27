@@ -4,8 +4,8 @@
 mod implementation;
 
 pub use implementation::{
-    DnReferenceTreePool, ExtentRefs, REFERENCE_LEAF_CAPACITY, ReferenceId, SnReferenceTreePool,
-    StreamRefs,
+    DnReferenceTreePool, ExtentRefs, ExtentRefsCursor, REFERENCE_LEAF_CAPACITY, ReferenceCursor,
+    ReferenceId, SnReferenceTreePool, StreamRefs, StreamRefsCursor,
 };
 
 /// Common fixed-layout pool type for both reference trees.

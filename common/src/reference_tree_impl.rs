@@ -82,7 +82,7 @@ pub const DN_REFILL_NODES: u32 = refill_nodes_for_node(DN_REFILL_BYTES_LOG2, REF
 struct LeafNode<const LEAF_CAPACITY: usize, const PREFIXES_PER_NODE: usize> {
     header: Header,
     references: [u32; LEAF_CAPACITY],
-    /// Inclusive cumulative totals after each complete stride.
+    /// Inclusive cumulative totals after each full stride and the final partial stride.
     prefixes: [Prefix; PREFIXES_PER_NODE],
 }
 
@@ -402,7 +402,7 @@ impl<I: ReferenceId> SparseLeaf<I> {
         references.extend(ids);
         let mut prefixes = Vec::new();
         prefixes
-            .try_reserve_exact(capacity / cumulative_stride)
+            .try_reserve_exact(capacity.div_ceil(cumulative_stride))
             .map_err(|error| Error::new(format!("reserve sparse reference prefixes: {error}")))?;
         let (mut records, mut logical, mut compressed) = (0u64, 0u64, 0u64);
         for (index, id) in references.iter().copied().enumerate() {
@@ -413,6 +413,11 @@ impl<I: ReferenceId> SparseLeaf<I> {
             if (index + 1).is_multiple_of(cumulative_stride) {
                 prefixes.push(Prefix { records, logical });
             }
+        }
+        if !references.len().is_multiple_of(cumulative_stride) {
+            // Keep a rounded-up final prefix for the partial tail. It serves
+            // as the tail's upper bound in searches and caches the leaf total.
+            prefixes.push(Prefix { records, logical });
         }
         Ok(Self { references, prefixes, capacity, compressed })
     }
@@ -650,17 +655,22 @@ impl<
                         |error| Error::new(format!("grow sparse reference leaf: {error}")),
                     )?;
                     leaf.prefixes
-                        .try_reserve_exact(capacity / INLINE_CAPACITY - leaf.prefixes.len())
+                        .try_reserve_exact(capacity.div_ceil(INLINE_CAPACITY) - leaf.prefixes.len())
                         .map_err(|error| {
                             Error::new(format!("grow sparse reference prefixes: {error}"))
                         })?;
                     leaf.capacity = capacity;
                 }
-                if leaf.references.len().is_multiple_of(INLINE_CAPACITY) {
-                    leaf.prefixes.push(Prefix { records: self.records, logical: self.logical });
-                }
                 leaf.references.push(id);
                 leaf.compressed = capped_total(leaf.compressed, compressed);
+                let count = leaf.references.len();
+                let prefix_index = count.div_ceil(INLINE_CAPACITY) - 1;
+                let prefix = Prefix { records: new_records, logical: new_logical };
+                if prefix_index == leaf.prefixes.len() {
+                    leaf.prefixes.push(prefix);
+                } else {
+                    leaf.prefixes[prefix_index] = prefix;
+                }
             }
             Repr::Leaf(leaf) => {
                 let mut ids = leaf.references.clone();
@@ -849,6 +859,788 @@ impl<
     }
 }
 
+const fn max_reference_tree_branches() -> usize {
+    let mut nodes =
+        ((u32::MAX as u64) + REFERENCE_LEAF_CAPACITY as u64 - 1) / REFERENCE_LEAF_CAPACITY as u64;
+    let mut branches = 0;
+    while nodes > 1 {
+        nodes = (nodes + REFERENCE_BRANCH_CAPACITY as u64 - 1) / REFERENCE_BRANCH_CAPACITY as u64;
+        branches += 1;
+    }
+    branches
+}
+
+const CURSOR_BRANCH_DEPTH: usize = max_reference_tree_branches();
+const CURSOR_NEARBY_REFERENCES: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct CursorBranch {
+    node: u32,
+    child: u16,
+}
+
+#[derive(Clone, Copy)]
+enum CursorLocation {
+    Flat {
+        index: usize,
+    },
+    Tree {
+        branches: [CursorBranch; CURSOR_BRANCH_DEPTH],
+        depth: usize,
+        leaf: u32,
+        leaf_slot: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum CursorTarget {
+    Ordinal(usize),
+    Record(u64),
+    Logical(u64),
+}
+
+struct LocatedCursor {
+    ordinal: usize,
+    records: u64,
+    logical: u64,
+    location: CursorLocation,
+}
+
+/// A stack-resident position in an immutable reference sequence.
+///
+/// Tree cursors retain the branch path, so nearby moves reuse it. Keep the
+/// sequence and its pool immutable for the cursor's lifetime.
+#[derive(Clone, Copy)]
+pub struct ReferenceCursor<
+    'a,
+    I: ReferenceId,
+    const NODE_WORDS: usize = REFERENCE_NODE_WORDS,
+    const INLINE_CAPACITY: usize = REFERENCE_INLINE_CAPACITY,
+    const PREFIXES_PER_NODE: usize = REFERENCE_PREFIXES_PER_NODE,
+    const BRANCH_CAPACITY: usize = REFERENCE_BRANCH_CAPACITY,
+    const LEAF_CAPACITY: usize = REFERENCE_LEAF_CAPACITY,
+    const REFILL_NODES: u32 = SN_REFILL_NODES,
+> {
+    sequence: &'a References<
+        I,
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    pool: &'a ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    location: CursorLocation,
+    ordinal: usize,
+    records: u64,
+    logical: u64,
+}
+
+pub type ExtentRefsCursor<'a> = ReferenceCursor<
+    'a,
+    ExtentId,
+    REFERENCE_NODE_WORDS,
+    REFERENCE_INLINE_CAPACITY,
+    REFERENCE_PREFIXES_PER_NODE,
+    REFERENCE_BRANCH_CAPACITY,
+    REFERENCE_LEAF_CAPACITY,
+    SN_REFILL_NODES,
+>;
+pub type StreamRefsCursor<'a> = ReferenceCursor<
+    'a,
+    StreamId,
+    REFERENCE_NODE_WORDS,
+    REFERENCE_INLINE_CAPACITY,
+    REFERENCE_PREFIXES_PER_NODE,
+    REFERENCE_BRANCH_CAPACITY,
+    REFERENCE_LEAF_CAPACITY,
+    DN_REFILL_NODES,
+>;
+
+impl<
+    I: ReferenceId,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>
+    References<
+        I,
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >
+{
+    pub fn cursor_at_ordinal<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        ordinal: usize,
+        mut measure: impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<
+        Option<
+            ReferenceCursor<
+                'a,
+                I,
+                NODE_WORDS,
+                INLINE_CAPACITY,
+                PREFIXES_PER_NODE,
+                BRANCH_CAPACITY,
+                LEAF_CAPACITY,
+                REFILL_NODES,
+            >,
+        >,
+    > {
+        Self::locate_cursor(self, pool, CursorTarget::Ordinal(ordinal), &mut measure)
+    }
+
+    pub fn cursor_at_record<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        record: u64,
+        mut measure: impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<
+        Option<
+            ReferenceCursor<
+                'a,
+                I,
+                NODE_WORDS,
+                INLINE_CAPACITY,
+                PREFIXES_PER_NODE,
+                BRANCH_CAPACITY,
+                LEAF_CAPACITY,
+                REFILL_NODES,
+            >,
+        >,
+    > {
+        Self::locate_cursor(self, pool, CursorTarget::Record(record), &mut measure)
+    }
+
+    pub fn cursor_at_logical<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        logical: u64,
+        mut measure: impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<
+        Option<
+            ReferenceCursor<
+                'a,
+                I,
+                NODE_WORDS,
+                INLINE_CAPACITY,
+                PREFIXES_PER_NODE,
+                BRANCH_CAPACITY,
+                LEAF_CAPACITY,
+                REFILL_NODES,
+            >,
+        >,
+    > {
+        Self::locate_cursor(self, pool, CursorTarget::Logical(logical), &mut measure)
+    }
+
+    fn locate_cursor<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        target: CursorTarget,
+        measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<
+        Option<
+            ReferenceCursor<
+                'a,
+                I,
+                NODE_WORDS,
+                INLINE_CAPACITY,
+                PREFIXES_PER_NODE,
+                BRANCH_CAPACITY,
+                LEAF_CAPACITY,
+                REFILL_NODES,
+            >,
+        >,
+    > {
+        let located = match &self.repr {
+            Repr::Empty => None,
+            Repr::One(id) => locate_flat(std::slice::from_ref(id), target, 0, measure)?,
+            Repr::Array(ids) => locate_flat(&ids.references, target, 0, measure)?,
+            Repr::Leaf(leaf) => {
+                locate_sparse(&leaf.references, &leaf.prefixes, target, INLINE_CAPACITY, measure)?
+            }
+            Repr::Tree { root } => locate_cursor_node::<
+                I,
+                NODE_WORDS,
+                INLINE_CAPACITY,
+                PREFIXES_PER_NODE,
+                BRANCH_CAPACITY,
+                LEAF_CAPACITY,
+                REFILL_NODES,
+            >(
+                pool,
+                *root,
+                target,
+                0,
+                0,
+                0,
+                [CursorBranch::default(); CURSOR_BRANCH_DEPTH],
+                0,
+                measure,
+            )?,
+        };
+        Ok(located.map(|located| ReferenceCursor {
+            sequence: self,
+            pool,
+            location: located.location,
+            ordinal: located.ordinal,
+            records: located.records,
+            logical: located.logical,
+        }))
+    }
+}
+
+fn locate_flat<I: ReferenceId>(
+    ids: &[I],
+    target: CursorTarget,
+    base_ordinal: usize,
+    measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+) -> Result<Option<LocatedCursor>> {
+    let found = match target {
+        CursorTarget::Ordinal(ordinal) => {
+            if ordinal >= ids.len() {
+                return Ok(None);
+            }
+            let (records, logical) = prefix_ids(ids, ordinal, measure)?;
+            Some((ordinal, ids[ordinal], records, logical))
+        }
+        CursorTarget::Record(record) => find_ids(ids, record, true, 0, 0, 0, measure)?,
+        CursorTarget::Logical(logical) => find_ids(ids, logical, false, 0, 0, 0, measure)?,
+    };
+    Ok(found.map(|(index, _, records, logical)| LocatedCursor {
+        ordinal: base_ordinal + index,
+        records,
+        logical,
+        location: CursorLocation::Flat { index },
+    }))
+}
+
+fn locate_sparse<I: ReferenceId>(
+    ids: &[I],
+    prefixes: &[Prefix],
+    target: CursorTarget,
+    stride: usize,
+    measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+) -> Result<Option<LocatedCursor>> {
+    let found = match target {
+        CursorTarget::Ordinal(ordinal) => {
+            if ordinal >= ids.len() {
+                return Ok(None);
+            }
+            let (records, logical) = prefix_sparse(ids, prefixes, ordinal, stride, measure)?;
+            Some((ordinal, ids[ordinal], records, logical))
+        }
+        CursorTarget::Record(record) => {
+            find_sparse(ids, prefixes, record, true, 0, 0, 0, stride, measure)?
+        }
+        CursorTarget::Logical(logical) => {
+            find_sparse(ids, prefixes, logical, false, 0, 0, 0, stride, measure)?
+        }
+    };
+    Ok(found.map(|(index, _, records, logical)| LocatedCursor {
+        ordinal: index,
+        records,
+        logical,
+        location: CursorLocation::Flat { index },
+    }))
+}
+
+fn locate_cursor_node<
+    I: ReferenceId,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+    target: CursorTarget,
+    base_ordinal: usize,
+    base_records: u64,
+    base_logical: u64,
+    mut branches: [CursorBranch; CURSOR_BRANCH_DEPTH],
+    depth: usize,
+    measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+) -> Result<Option<LocatedCursor>> {
+    let header = pool.header(index);
+    if header.kind == LEAF_KIND as u32 {
+        let leaf = leaf_ref(pool, index);
+        let found = match target {
+            CursorTarget::Ordinal(ordinal) => {
+                let ordinal = ordinal;
+                if ordinal >= header.count as usize {
+                    return Ok(None);
+                }
+                let (records, logical) =
+                    prefix_pooled_leaf(leaf, ordinal, INLINE_CAPACITY, measure)?;
+                Some((ordinal, I::from_raw(leaf.references[ordinal]), records, logical))
+            }
+            CursorTarget::Record(record) => find_pooled_sparse(
+                leaf,
+                header.count as usize,
+                record,
+                true,
+                0,
+                0,
+                0,
+                INLINE_CAPACITY,
+                measure,
+            )?,
+            CursorTarget::Logical(logical) => find_pooled_sparse(
+                leaf,
+                header.count as usize,
+                logical,
+                false,
+                0,
+                0,
+                0,
+                INLINE_CAPACITY,
+                measure,
+            )?,
+        };
+        let Some((local_ordinal, _, records, logical)) = found else {
+            return Ok(None);
+        };
+        return Ok(Some(LocatedCursor {
+            ordinal: base_ordinal + local_ordinal,
+            records: checked_records(base_records, records)?,
+            logical: capped_total(base_logical, logical),
+            location: CursorLocation::Tree {
+                branches,
+                depth,
+                leaf: index,
+                leaf_slot: local_ordinal,
+            },
+        }));
+    }
+
+    if depth >= CURSOR_BRANCH_DEPTH {
+        return Err(Error::new("reference-tree cursor path exceeds its fixed stack depth"));
+    }
+    let branch = branch_ref(pool, index);
+    let children = &branch.children[..header.count as usize];
+    let selected = children.partition_point(|child| match target {
+        CursorTarget::Ordinal(ordinal) => child.references as usize <= ordinal,
+        CursorTarget::Record(record) => child.records <= record,
+        CursorTarget::Logical(logical) => child.logical <= logical,
+    });
+    if selected == children.len() {
+        return Ok(None);
+    }
+    let before = if selected == 0 { Child::default() } else { children[selected - 1] };
+    let child_target = match target {
+        CursorTarget::Ordinal(ordinal) => {
+            CursorTarget::Ordinal(ordinal.saturating_sub(before.references as usize))
+        }
+        CursorTarget::Record(record) => CursorTarget::Record(record.saturating_sub(before.records)),
+        CursorTarget::Logical(logical) => {
+            CursorTarget::Logical(logical.saturating_sub(before.logical))
+        }
+    };
+    branches[depth] = CursorBranch { node: index, child: selected as u16 };
+    locate_cursor_node::<
+        I,
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >(
+        pool,
+        children[selected].index,
+        child_target,
+        base_ordinal + before.references as usize,
+        checked_records(base_records, before.records)?,
+        capped_total(base_logical, before.logical),
+        branches,
+        depth + 1,
+        measure,
+    )
+}
+
+fn leaf_ref<
+    'a,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &'a ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+) -> &'a LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE> {
+    // SAFETY: callers reached this live node from the owning reference sequence.
+    unsafe {
+        &*(&pool.node(index).leaf
+            as *const ManuallyDrop<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>)
+            .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
+    }
+}
+
+fn branch_ref<
+    'a,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &'a ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+) -> &'a BranchNode<BRANCH_CAPACITY> {
+    // SAFETY: callers reached this live node from the owning reference sequence.
+    unsafe {
+        &*(&pool.node(index).branch as *const ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>()
+    }
+}
+
+impl<
+    'a,
+    I: ReferenceId,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>
+    ReferenceCursor<
+        'a,
+        I,
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >
+{
+    pub fn current(&self) -> I {
+        match (&self.sequence.repr, self.location) {
+            (Repr::One(id), _) => *id,
+            (Repr::Array(ids), CursorLocation::Flat { index }) => ids.references[index],
+            (Repr::Leaf(leaf), CursorLocation::Flat { index }) => leaf.references[index],
+            (Repr::Tree { .. }, CursorLocation::Tree { leaf, leaf_slot, .. }) => {
+                I::from_raw(leaf_ref(self.pool, leaf).references[leaf_slot])
+            }
+            _ => unreachable!("cursor location matches its reference representation"),
+        }
+    }
+
+    pub fn reference_ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Record number at the start of the current reference.
+    pub fn record_number(&self) -> u64 {
+        self.records
+    }
+
+    /// Logical byte offset at the start of the current reference.
+    pub fn logical_offset(&self) -> u64 {
+        self.logical
+    }
+
+    pub fn next(&mut self, mut measure: impl FnMut(I) -> Result<(u64, u64)>) -> Result<bool> {
+        let Some(location) = self.next_location() else { return Ok(false) };
+        let (records, logical) = measure(self.current())?;
+        self.ordinal += 1;
+        self.records = checked_records(self.records, records)?;
+        self.logical = capped_total(self.logical, logical);
+        self.location = location;
+        Ok(true)
+    }
+
+    pub fn previous(&mut self, mut measure: impl FnMut(I) -> Result<(u64, u64)>) -> Result<bool> {
+        let Some(location) = self.previous_location() else { return Ok(false) };
+        let ordinal = self.ordinal - 1;
+        let (records, logical) = self.prefix_for_location(location, ordinal, &mut measure)?;
+        self.ordinal = ordinal;
+        self.records = records;
+        self.logical = logical;
+        self.location = location;
+        Ok(true)
+    }
+
+    pub fn reposition_by_ordinal(
+        &mut self,
+        ordinal: usize,
+        mut measure: impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        if ordinal >= self.sequence.len() {
+            return Ok(false);
+        }
+        let delta = ordinal.abs_diff(self.ordinal);
+        if delta <= CURSOR_NEARBY_REFERENCES {
+            let mut nearby = *self;
+            while nearby.ordinal < ordinal {
+                if !nearby.next(&mut measure)? {
+                    return Ok(false);
+                }
+            }
+            while nearby.ordinal > ordinal {
+                if !nearby.previous(&mut measure)? {
+                    return Ok(false);
+                }
+            }
+            *self = nearby;
+            return Ok(true);
+        }
+        self.reposition(CursorTarget::Ordinal(ordinal), &mut measure)
+    }
+
+    pub fn reposition_by_record(
+        &mut self,
+        record: u64,
+        mut measure: impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        self.reposition_by_offset(record, true, &mut measure)
+    }
+
+    pub fn reposition_by_logical(
+        &mut self,
+        logical: u64,
+        mut measure: impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        self.reposition_by_offset(logical, false, &mut measure)
+    }
+
+    fn reposition_by_offset(
+        &mut self,
+        target: u64,
+        by_records: bool,
+        measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        let mut nearby = *self;
+        for _ in 0..=CURSOR_NEARBY_REFERENCES {
+            let (records, logical) = measure(nearby.current())?;
+            let (start, size) =
+                if by_records { (nearby.records, records) } else { (nearby.logical, logical) };
+            let end =
+                if by_records { checked_records(start, size)? } else { capped_total(start, size) };
+            if size != 0 && target >= start && target < end {
+                *self = nearby;
+                return Ok(true);
+            }
+            let moved = if target < start {
+                nearby.previous(&mut *measure)?
+            } else {
+                nearby.next(&mut *measure)?
+            };
+            if !moved {
+                break;
+            }
+        }
+        self.reposition(
+            if by_records { CursorTarget::Record(target) } else { CursorTarget::Logical(target) },
+            measure,
+        )
+    }
+
+    fn reposition(
+        &mut self,
+        target: CursorTarget,
+        measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        let Some(cursor) = References::locate_cursor(self.sequence, self.pool, target, measure)?
+        else {
+            return Ok(false);
+        };
+        *self = cursor;
+        Ok(true)
+    }
+
+    fn next_location(&self) -> Option<CursorLocation> {
+        match self.location {
+            CursorLocation::Flat { index } => (index + 1 < self.sequence.len())
+                .then_some(CursorLocation::Flat { index: index + 1 }),
+            CursorLocation::Tree { mut branches, depth, leaf, leaf_slot } => {
+                let leaf_header = self.pool.header(leaf);
+                if leaf_slot + 1 < leaf_header.count as usize {
+                    return Some(CursorLocation::Tree {
+                        branches,
+                        depth,
+                        leaf,
+                        leaf_slot: leaf_slot + 1,
+                    });
+                }
+                for level in (0..depth).rev() {
+                    let path = branches[level];
+                    let branch_header = self.pool.header(path.node);
+                    if usize::from(path.child) + 1 >= branch_header.count as usize {
+                        continue;
+                    }
+                    branches[level].child += 1;
+                    let next_child = branch_ref(self.pool, path.node).children
+                        [usize::from(branches[level].child)]
+                    .index;
+                    return self.descend_to_edge(branches, level + 1, next_child, false);
+                }
+                None
+            }
+        }
+    }
+
+    fn previous_location(&self) -> Option<CursorLocation> {
+        match self.location {
+            CursorLocation::Flat { index } => {
+                index.checked_sub(1).map(|index| CursorLocation::Flat { index })
+            }
+            CursorLocation::Tree { mut branches, depth, leaf, leaf_slot } => {
+                if leaf_slot != 0 {
+                    return Some(CursorLocation::Tree {
+                        branches,
+                        depth,
+                        leaf,
+                        leaf_slot: leaf_slot - 1,
+                    });
+                }
+                for level in (0..depth).rev() {
+                    let path = branches[level];
+                    if path.child == 0 {
+                        continue;
+                    }
+                    branches[level].child -= 1;
+                    let child = branch_ref(self.pool, path.node).children
+                        [usize::from(branches[level].child)]
+                    .index;
+                    return self.descend_to_edge(branches, level + 1, child, true);
+                }
+                None
+            }
+        }
+    }
+
+    fn descend_to_edge(
+        &self,
+        mut branches: [CursorBranch; CURSOR_BRANCH_DEPTH],
+        mut depth: usize,
+        mut node: u32,
+        rightmost: bool,
+    ) -> Option<CursorLocation> {
+        loop {
+            let header = self.pool.header(node);
+            if header.kind == LEAF_KIND as u32 {
+                let slot = if rightmost { (header.count as usize).checked_sub(1)? } else { 0 };
+                return Some(CursorLocation::Tree { branches, depth, leaf: node, leaf_slot: slot });
+            }
+            if depth >= CURSOR_BRANCH_DEPTH {
+                return None;
+            }
+            let branch = branch_ref(self.pool, node);
+            let child = if rightmost { (header.count as usize).checked_sub(1)? } else { 0 };
+            branches[depth] = CursorBranch { node, child: child as u16 };
+            node = branch.children[child].index;
+            depth += 1;
+        }
+    }
+
+    fn prefix_for_location(
+        &self,
+        location: CursorLocation,
+        ordinal: usize,
+        measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
+    ) -> Result<(u64, u64)> {
+        match location {
+            CursorLocation::Flat { index: _ } => Ok(self
+                .sequence
+                .prefix(self.pool, ordinal, measure)?
+                .expect("cursor ordinal is within its sequence")),
+            CursorLocation::Tree { branches, depth, leaf, leaf_slot } => {
+                let (mut records, mut logical) = (0, 0);
+                for path in branches.iter().take(depth).copied() {
+                    if path.child == 0 {
+                        continue;
+                    }
+                    let before =
+                        branch_ref(self.pool, path.node).children[usize::from(path.child) - 1];
+                    records = checked_records(records, before.records)?;
+                    logical = capped_total(logical, before.logical);
+                }
+                let local = prefix_pooled_leaf(
+                    leaf_ref(self.pool, leaf),
+                    leaf_slot,
+                    INLINE_CAPACITY,
+                    measure,
+                )?;
+                Ok((checked_records(records, local.0)?, capped_total(logical, local.1)))
+            }
+        }
+    }
+}
+
 fn checked_records(total: u64, add: u64) -> Result<u64> {
     total.checked_add(add).ok_or_else(|| Error::new("reference-tree record total overflows"))
 }
@@ -882,6 +1674,10 @@ fn prefix_sparse<I: ReferenceId>(
     cumulative_stride: usize,
     measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
 ) -> Result<(u64, u64)> {
+    if index == ids.len() && !index.is_multiple_of(cumulative_stride) {
+        let total = prefixes.last().copied().expect("partial tail has a cumulative prefix");
+        return Ok((total.records, total.logical));
+    }
     let complete = index / cumulative_stride;
     let mut total = if complete == 0 { Prefix::default() } else { prefixes[complete - 1] };
     for &id in &ids[complete * cumulative_stride..index] {
@@ -945,6 +1741,9 @@ fn build_tree<
                 if (index + 1).is_multiple_of(INLINE_CAPACITY) {
                     leaf.prefixes[index / INLINE_CAPACITY] = totals;
                 }
+            }
+            if !chunk.len().is_multiple_of(INLINE_CAPACITY) {
+                leaf.prefixes[chunk.len().div_ceil(INLINE_CAPACITY) - 1] = totals;
             }
             leaf.header.count = chunk.len() as u32;
             leaf.header.references = chunk.len() as u32;
@@ -1176,16 +1975,15 @@ fn append_node<
                     .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
             };
             let at = leaf.header.count as usize;
-            if at.is_multiple_of(INLINE_CAPACITY) {
-                leaf.prefixes[at / INLINE_CAPACITY] =
-                    Prefix { records: leaf.header.records, logical: leaf.header.logical };
-            }
             leaf.references[at] = id;
             leaf.header.count += 1;
             leaf.header.references += 1;
             leaf.header.records = checked_records(leaf.header.records, records)?;
             leaf.header.logical = capped_total(leaf.header.logical, logical);
             leaf.header.compressed = capped_total(leaf.header.compressed, compressed);
+            let prefix_index = (at + 1).div_ceil(INLINE_CAPACITY) - 1;
+            leaf.prefixes[prefix_index] =
+                Prefix { records: leaf.header.records, logical: leaf.header.logical };
             return Ok((pool.summary(index), None));
         }
         let overflow_child = reserved.pop().expect("reserved leaf overflow node");
@@ -1197,6 +1995,7 @@ fn append_node<
         leaf.header.records = records;
         leaf.header.logical = logical;
         leaf.header.compressed = compressed;
+        leaf.prefixes[0] = Prefix { records, logical };
         // SAFETY: reserved node is exclusively owned and will be linked by the parent.
         unsafe {
             pool.ptr(overflow_child).write(Node::<
@@ -1441,6 +2240,9 @@ fn prefix_pooled_leaf<
     cumulative_stride: usize,
     measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
 ) -> Result<(u64, u64)> {
+    if ordinal == leaf.header.count as usize {
+        return Ok((leaf.header.records, leaf.header.logical));
+    }
     let complete = ordinal / cumulative_stride;
     let mut total = if complete == 0 { Prefix::default() } else { leaf.prefixes[complete - 1] };
     let start = complete * cumulative_stride;
@@ -1494,16 +2296,9 @@ fn find_sparse<I: ReferenceId>(
     let before = if complete == 0 { Prefix::default() } else { prefixes[complete - 1] };
     let records = checked_records(base_records, before.records)?;
     let logical = capped_total(base_logical, before.logical);
-    let end = (complete * cumulative_stride + cumulative_stride).min(ids.len());
-    find_ids(
-        &ids[complete * cumulative_stride..end],
-        target,
-        by_records,
-        base_index + complete * cumulative_stride,
-        records,
-        logical,
-        measure,
-    )
+    let start = (complete * cumulative_stride).min(ids.len());
+    let end = (start + cumulative_stride).min(ids.len());
+    find_ids(&ids[start..end], target, by_records, base_index + start, records, logical, measure)
 }
 
 fn find_node<
@@ -1593,7 +2388,7 @@ fn find_pooled_sparse<
     cumulative_stride: usize,
     measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
 ) -> Result<Option<(usize, I, u64, u64)>> {
-    let prefixes = &leaf.prefixes[..count / cumulative_stride];
+    let prefixes = &leaf.prefixes[..count.div_ceil(cumulative_stride)];
     let complete = prefixes.partition_point(|prefix| {
         if by_records { prefix.records <= target } else { prefix.logical <= target }
     });
@@ -1602,7 +2397,7 @@ fn find_pooled_sparse<
     // the search, and add the carried parent offset only to the result.
     let mut local_records = before.records;
     let mut local_logical = before.logical;
-    let start = complete * cumulative_stride;
+    let start = (complete * cumulative_stride).min(count);
     let end = (start + cumulative_stride).min(count);
     for (at, raw_id) in leaf.references[start..end].iter().copied().enumerate() {
         let id = I::from_raw(raw_id);

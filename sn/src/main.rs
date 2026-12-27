@@ -25,7 +25,9 @@ use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, S
 use common::info::{ExtentRow, ExtentRun, Listing, ListingStart, StreamDone, StreamName, Totals};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::range::Filled;
-use common::reference_tree::{ExtentRefs, SnReferenceTreePool as ReferenceTreePool};
+use common::reference_tree::{
+    ExtentRefs, ExtentRefsCursor, SnReferenceTreePool as ReferenceTreePool,
+};
 use common::scn::Scn;
 use common::server::{self, Process, Reply, Service};
 use common::time::{TimeIntSec64, TimeSec};
@@ -3784,6 +3786,106 @@ struct StreamRefs<'a> {
     pool: &'a ReferenceTreePool,
 }
 
+enum StreamExtentCursorInner<'a> {
+    Inline(ExtentId),
+    Tree(ExtentRefsCursor<'a>),
+}
+
+/// Position in a stream's sealed extent list. The common tree cursor retains
+/// its branch path; the common one-extent representation stays in these inline
+/// fields and requires no allocation.
+struct StreamExtentCursor<'a> {
+    inner: StreamExtentCursorInner<'a>,
+}
+
+#[allow(dead_code)] // Full adapter API; current SN callers mostly walk forward.
+impl StreamExtentCursor<'_> {
+    fn current_id(&self) -> ExtentId {
+        match &self.inner {
+            StreamExtentCursorInner::Inline(id) => *id,
+            StreamExtentCursorInner::Tree(cursor) => cursor.current(),
+        }
+    }
+
+    fn current_extent<'a>(&self, extents: &'a ExtentTable) -> Option<&'a Extent> {
+        extents.get(self.current_id().get() as usize)
+    }
+
+    fn reference_ordinal(&self) -> usize {
+        match &self.inner {
+            StreamExtentCursorInner::Inline(_) => 0,
+            StreamExtentCursorInner::Tree(cursor) => cursor.reference_ordinal(),
+        }
+    }
+
+    fn record_number(&self) -> u64 {
+        match &self.inner {
+            StreamExtentCursorInner::Inline(_) => 0,
+            StreamExtentCursorInner::Tree(cursor) => cursor.record_number(),
+        }
+    }
+
+    fn logical_offset(&self) -> u64 {
+        match &self.inner {
+            StreamExtentCursorInner::Inline(_) => 0,
+            StreamExtentCursorInner::Tree(cursor) => cursor.logical_offset(),
+        }
+    }
+
+    fn next(&mut self, measure: impl FnMut(ExtentId) -> Result<(u64, u64)>) -> Result<bool> {
+        match &mut self.inner {
+            StreamExtentCursorInner::Inline(_) => Ok(false),
+            StreamExtentCursorInner::Tree(cursor) => cursor.next(measure),
+        }
+    }
+
+    fn previous(&mut self, measure: impl FnMut(ExtentId) -> Result<(u64, u64)>) -> Result<bool> {
+        match &mut self.inner {
+            StreamExtentCursorInner::Inline(_) => Ok(false),
+            StreamExtentCursorInner::Tree(cursor) => cursor.previous(measure),
+        }
+    }
+
+    fn reposition_by_ordinal(
+        &mut self,
+        ordinal: usize,
+        measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        match &mut self.inner {
+            StreamExtentCursorInner::Inline(_) => Ok(ordinal == 0),
+            StreamExtentCursorInner::Tree(cursor) => cursor.reposition_by_ordinal(ordinal, measure),
+        }
+    }
+
+    fn reposition_by_record(
+        &mut self,
+        record: u64,
+        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        match &mut self.inner {
+            StreamExtentCursorInner::Inline(id) => {
+                let (records, _) = measure(*id)?;
+                Ok(records != 0 && record < records)
+            }
+            StreamExtentCursorInner::Tree(cursor) => cursor.reposition_by_record(record, measure),
+        }
+    }
+
+    fn reposition_by_logical(
+        &mut self,
+        logical: u64,
+        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<bool> {
+        match &mut self.inner {
+            StreamExtentCursorInner::Inline(id) => {
+                let (_, bytes) = measure(*id)?;
+                Ok(bytes != 0 && logical < bytes)
+            }
+            StreamExtentCursorInner::Tree(cursor) => cursor.reposition_by_logical(logical, measure),
+        }
+    }
+}
+
 impl StreamRefs<'_> {
     fn len(&self) -> usize {
         if self.inline.is_none() { self.tail.map_or(0, ExtentRefs::len) } else { 1 }
@@ -3805,6 +3907,59 @@ impl StreamRefs<'_> {
         }
     }
 
+    fn cursor_at_ordinal<'a>(
+        &'a self,
+        ordinal: usize,
+        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<Option<StreamExtentCursor<'a>>> {
+        if !self.inline.is_none() {
+            if ordinal != 0 {
+                return Ok(None);
+            }
+            return Ok(Some(StreamExtentCursor {
+                inner: StreamExtentCursorInner::Inline(self.inline),
+            }));
+        }
+        let Some(tail) = self.tail else { return Ok(None) };
+        Ok(tail
+            .cursor_at_ordinal(self.pool, ordinal, &mut measure)?
+            .map(|cursor| StreamExtentCursor { inner: StreamExtentCursorInner::Tree(cursor) }))
+    }
+
+    fn cursor_at_record<'a>(
+        &'a self,
+        record: u64,
+        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<Option<StreamExtentCursor<'a>>> {
+        if !self.inline.is_none() {
+            let (records, _) = measure(self.inline)?;
+            return Ok((records != 0 && record < records).then_some(StreamExtentCursor {
+                inner: StreamExtentCursorInner::Inline(self.inline),
+            }));
+        }
+        let Some(tail) = self.tail else { return Ok(None) };
+        Ok(tail
+            .cursor_at_record(self.pool, record, &mut measure)?
+            .map(|cursor| StreamExtentCursor { inner: StreamExtentCursorInner::Tree(cursor) }))
+    }
+
+    fn cursor_at_logical<'a>(
+        &'a self,
+        logical: u64,
+        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<Option<StreamExtentCursor<'a>>> {
+        if !self.inline.is_none() {
+            let (_, bytes) = measure(self.inline)?;
+            return Ok((bytes != 0 && logical < bytes).then_some(StreamExtentCursor {
+                inner: StreamExtentCursorInner::Inline(self.inline),
+            }));
+        }
+        let Some(tail) = self.tail else { return Ok(None) };
+        Ok(tail
+            .cursor_at_logical(self.pool, logical, &mut measure)?
+            .map(|cursor| StreamExtentCursor { inner: StreamExtentCursorInner::Tree(cursor) }))
+    }
+
     fn prefix(
         &self,
         index: usize,
@@ -3824,46 +3979,6 @@ impl StreamRefs<'_> {
             return Ok(Some((0, 0)));
         };
         tail.prefix(self.pool, index, &mut measure)
-    }
-
-    fn find_record(
-        &self,
-        offset: u64,
-        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
-    ) -> Result<Option<(usize, ExtentId, u64, u64)>> {
-        self.find(offset, true, &mut measure)
-    }
-
-    fn find_logical(
-        &self,
-        offset: u64,
-        mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
-    ) -> Result<Option<(usize, ExtentId, u64, u64)>> {
-        self.find(offset, false, &mut measure)
-    }
-
-    fn find(
-        &self,
-        offset: u64,
-        by_records: bool,
-        measure: &mut impl FnMut(ExtentId) -> Result<(u64, u64)>,
-    ) -> Result<Option<(usize, ExtentId, u64, u64)>> {
-        if !self.inline.is_none() {
-            let (records, logical) = measure(self.inline)?;
-            let size = if by_records { records } else { logical };
-            if size != 0 && offset < size {
-                return Ok(Some((0, self.inline, 0, 0)));
-            }
-            return Ok(None);
-        }
-        let Some(tail) = self.tail else {
-            return Ok(None);
-        };
-        if by_records {
-            tail.find_record(self.pool, offset, &mut *measure)
-        } else {
-            tail.find_logical(self.pool, offset, &mut *measure)
-        }
     }
 }
 
@@ -9619,18 +9734,22 @@ impl SN {
             return Resp::error(Status::NotFound, "extent is deleted");
         }
         let located = refs
-            .find_record(record.number(), |id| {
+            .cursor_at_record(record.number(), |id| {
                 let extent = extents
                     .get(id.get() as usize)
                     .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
                 Ok((extent.records.number(), extent.logical.number()))
             })
             .expect("sealed extent record totals are valid");
-        if let Some((_, sealed, first, _)) = located {
+        if let Some(cursor) = located {
+            let sealed = cursor.current_id();
             let extent =
                 state.extent_snapshot(sealed).expect("listed extent has valid instance metadata");
-            return Resp::from_args(Status::Ok, self.extent_data_args(&extent, SRoff::new(first)))
-                .id(0);
+            return Resp::from_args(
+                Status::Ok,
+                self.extent_data_args(&extent, SRoff::new(cursor.record_number())),
+            )
+            .id(0);
         }
         match &held.open {
             // How far the open extent reaches is not known here — an SN keeps its
@@ -9713,6 +9832,7 @@ impl SN {
     ) -> (ExtentRun, Vec<ExtentRow>) {
         let refs = stream_refs(state, held);
         let extents = &state.extent_table;
+        let mut initial_cursor = None;
         let first = match from {
             ListingStart::Record(from) => {
                 if held.open.is_some() && from >= held.sealed_records {
@@ -9722,28 +9842,34 @@ impl SN {
                 } else if from >= held.sealed_records {
                     refs.len().saturating_sub(1)
                 } else {
-                    refs.find_record(from.number(), |id| {
-                        let extent = extents.get(id.get() as usize).ok_or_else(|| {
-                            Error::new("stream reference names an unknown extent")
-                        })?;
-                        Ok((extent.records.number(), extent.logical.number()))
+                    let cursor = refs
+                        .cursor_at_record(from.number(), |id| {
+                            let extent = extents.get(id.get() as usize).ok_or_else(|| {
+                                Error::new("stream reference names an unknown extent")
+                            })?;
+                            Ok((extent.records.number(), extent.logical.number()))
+                        })
+                        .expect("sealed extent record totals are valid");
+                    cursor.map_or(0, |cursor| {
+                        let index = cursor.reference_ordinal();
+                        initial_cursor = Some(cursor);
+                        index
                     })
-                    .expect("sealed extent record totals are valid")
-                    .map_or(0, |(index, _, _, _)| index)
                 }
             }
             ListingStart::Logical(from) => {
                 if from == SLoff::ZERO {
                     0
                 } else {
-                    refs.find_logical(from.number(), |id| {
-                        let extent = extents.get(id.get() as usize).ok_or_else(|| {
-                            Error::new("stream reference names an unknown extent")
-                        })?;
-                        Ok((extent.records.number(), extent.logical.number()))
-                    })
-                    .expect("sealed extent logical totals are valid")
-                    .map_or_else(
+                    let cursor = refs
+                        .cursor_at_logical(from.number(), |id| {
+                            let extent = extents.get(id.get() as usize).ok_or_else(|| {
+                                Error::new("stream reference names an unknown extent")
+                            })?;
+                            Ok((extent.records.number(), extent.logical.number()))
+                        })
+                        .expect("sealed extent logical totals are valid");
+                    cursor.map_or_else(
                         || {
                             if held.open.is_some() {
                                 refs.len()
@@ -9751,7 +9877,11 @@ impl SN {
                                 refs.len().saturating_sub(1)
                             }
                         },
-                        |(index, _, _, _)| index,
+                        |cursor| {
+                            let index = cursor.reference_ordinal();
+                            initial_cursor = Some(cursor);
+                            index
+                        },
                     )
                 }
             }
@@ -9760,23 +9890,27 @@ impl SN {
         let sealed_end = first.saturating_add(room as usize).min(refs.len());
         let mut rows =
             Vec::with_capacity(sealed_end.saturating_sub(first) + usize::from(held.open.is_some()));
-        for index in first..sealed_end {
-            let id = refs.get(index).expect("reference index is within stream");
-            let (records, logical) = refs
-                .prefix(index, |id| {
+        let mut cursor = if first < sealed_end {
+            initial_cursor.or_else(|| {
+                refs.cursor_at_ordinal(first, |id| {
                     let extent = extents
                         .get(id.get() as usize)
                         .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
                     Ok((extent.records.number(), extent.logical.number()))
                 })
-                .expect("sealed extent prefix is valid")
-                .expect("reference index is within stream");
-            let sealed = &extents[id.get() as usize];
+                .expect("sealed extent cursor initialization is valid")
+            })
+        } else {
+            None
+        };
+        for index in first..sealed_end {
+            let cursor = cursor.as_mut().expect("sealed extent cursor is in range");
+            let sealed = cursor.current_extent(extents).expect("listed extent is live");
             rows.push(ExtentRow {
                 sn: held.creator,
                 id: sealed.id,
                 created: sealed.created,
-                first_record: SRoff::new(records),
+                first_record: SRoff::new(cursor.record_number()),
                 records: sealed.records,
                 logical: sealed.logical,
                 length: sealed.compressed,
@@ -9786,7 +9920,17 @@ impl SN {
                     Vec::new()
                 },
             });
-            let _ = logical;
+            if index + 1 < sealed_end {
+                let advanced = cursor
+                    .next(|id| {
+                        let extent = extents.get(id.get() as usize).ok_or_else(|| {
+                            Error::new("stream reference names an unknown extent")
+                        })?;
+                        Ok((extent.records.number(), extent.logical.number()))
+                    })
+                    .expect("sealed extent cursor advance is valid");
+                assert!(advanced, "next sealed extent exists in the requested range");
+            }
         }
 
         // Then the one still open, if there is room and everything sealed is described.
