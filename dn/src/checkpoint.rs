@@ -384,14 +384,14 @@ fn write_object_chunks(
                             object: object.id.number(),
                             created: object.created.number(),
                             at: first as u64,
-                            streams: (first..end)
-                                .map(|index| {
-                                    object
-                                        .streams
-                                        .get(&state.reference_tree_pool, index)
-                                        .expect("object stream-reference index")
-                                        .number()
-                                })
+                            streams: object
+                                .stream_ids_from(
+                                    &state.stream_table,
+                                    &state.reference_tree_pool,
+                                    first,
+                                )
+                                .take(end - first)
+                                .map(StreamId::number)
                                 .collect(),
                         };
                         result = write_piece(&mut bytes, &row);
@@ -1106,36 +1106,39 @@ fn read_stream_extras(
     let mut seen = HashSet::new();
     let mut counts = HashMap::<(StreamId, TimeSec), (u32, u32)>::new();
     let mut count_overflow = false;
+    let mut reference_error = None;
     state.object_table.for_each(|object| {
-        object.streams.for_each(&state.reference_tree_pool, |id| {
-            let Some(index) =
-                usize::try_from(id.get()).ok().filter(|index| *index < state.stream_table.len())
-            else {
-                count_overflow = true;
-                return;
-            };
-            let stream = &state.stream_table[index];
-            if stream.id != id {
-                count_overflow = true;
-                return;
-            }
-            let count = counts.entry((id, stream.created)).or_default();
-            if !object.deletion.soft_deleted() {
-                if let Some(value) = count.0.checked_add(1) {
-                    count.0 = value
-                } else {
-                    count_overflow = true;
+        if reference_error.is_some() {
+            return;
+        }
+        if let Err(error) = object.try_for_each_stream(
+            &state.stream_table,
+            &state.reference_tree_pool,
+            |id, stream| {
+                let count = counts.entry((id, stream.created)).or_default();
+                if !object.deletion.soft_deleted() {
+                    if let Some(value) = count.0.checked_add(1) {
+                        count.0 = value
+                    } else {
+                        count_overflow = true;
+                    }
                 }
-            }
-            if !object.deletion.deleted() {
-                if let Some(value) = count.1.checked_add(1) {
-                    count.1 = value
-                } else {
-                    count_overflow = true;
+                if !object.deletion.deleted() {
+                    if let Some(value) = count.1.checked_add(1) {
+                        count.1 = value
+                    } else {
+                        count_overflow = true;
+                    }
                 }
-            }
-        });
+                Ok(())
+            },
+        ) {
+            reference_error = Some(error);
+        }
     });
+    if let Some(error) = reference_error {
+        return Err(error);
+    }
     if count_overflow {
         return Err(Error::new("DN stream reference count overflow or invalid reference"));
     }

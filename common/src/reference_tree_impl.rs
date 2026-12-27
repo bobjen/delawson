@@ -8,7 +8,7 @@
 use crate::ids::{ExtentId, StreamId};
 use crate::{Error, Result};
 use pool::{Pool as FixedPool, PoolItem};
-use std::mem::{ManuallyDrop, align_of, size_of};
+use std::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 
 /// The SN extent-reference and DN stream-reference trees share a fixed layout:
 /// 16 entries between cumulative prefixes and 1,024 entries per leaf.
@@ -873,23 +873,28 @@ const fn max_reference_tree_branches() -> usize {
 const CURSOR_BRANCH_DEPTH: usize = max_reference_tree_branches();
 const CURSOR_NEARBY_REFERENCES: usize = 16;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct CursorBranch {
     node: u32,
     child: u16,
 }
 
+type CursorPath = [MaybeUninit<CursorBranch>; CURSOR_BRANCH_DEPTH];
+
+fn empty_cursor_path() -> CursorPath {
+    [MaybeUninit::uninit(); CURSOR_BRANCH_DEPTH]
+}
+
+fn cursor_path_entry(path: &CursorPath, level: usize) -> CursorBranch {
+    // SAFETY: cursor descent writes each branch before increasing depth, and
+    // callers only read entries below the recorded depth.
+    unsafe { path[level].assume_init() }
+}
+
 #[derive(Clone, Copy)]
 enum CursorLocation {
-    Flat {
-        index: usize,
-    },
-    Tree {
-        branches: [CursorBranch; CURSOR_BRANCH_DEPTH],
-        depth: usize,
-        leaf: u32,
-        leaf_slot: usize,
-    },
+    Flat { index: usize },
+    Tree { branches: CursorPath, depth: usize, leaf: u32, leaf_slot: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -1104,25 +1109,17 @@ impl<
             Repr::Leaf(leaf) => {
                 locate_sparse(&leaf.references, &leaf.prefixes, target, INLINE_CAPACITY, measure)?
             }
-            Repr::Tree { root } => locate_cursor_node::<
-                I,
-                NODE_WORDS,
-                INLINE_CAPACITY,
-                PREFIXES_PER_NODE,
-                BRANCH_CAPACITY,
-                LEAF_CAPACITY,
-                REFILL_NODES,
-            >(
-                pool,
-                *root,
-                target,
-                0,
-                0,
-                0,
-                [CursorBranch::default(); CURSOR_BRANCH_DEPTH],
-                0,
-                measure,
-            )?,
+            Repr::Tree { root } => {
+                locate_cursor_node::<
+                    I,
+                    NODE_WORDS,
+                    INLINE_CAPACITY,
+                    PREFIXES_PER_NODE,
+                    BRANCH_CAPACITY,
+                    LEAF_CAPACITY,
+                    REFILL_NODES,
+                >(pool, *root, target, 0, 0, 0, empty_cursor_path(), 0, measure)?
+            }
         };
         Ok(located.map(|located| ReferenceCursor {
             sequence: self,
@@ -1212,7 +1209,7 @@ fn locate_cursor_node<
     base_ordinal: usize,
     base_records: u64,
     base_logical: u64,
-    mut branches: [CursorBranch; CURSOR_BRANCH_DEPTH],
+    mut branches: CursorPath,
     depth: usize,
     measure: &mut impl FnMut(I) -> Result<(u64, u64)>,
 ) -> Result<Option<LocatedCursor>> {
@@ -1291,7 +1288,7 @@ fn locate_cursor_node<
             CursorTarget::Logical(logical.saturating_sub(before.logical))
         }
     };
-    branches[depth] = CursorBranch { node: index, child: selected as u16 };
+    branches[depth].write(CursorBranch { node: index, child: selected as u16 });
     locate_cursor_node::<
         I,
         NODE_WORDS,
@@ -1537,14 +1534,15 @@ impl<
                     });
                 }
                 for level in (0..depth).rev() {
-                    let path = branches[level];
+                    let path = cursor_path_entry(&branches, level);
                     let branch_header = self.pool.header(path.node);
                     if usize::from(path.child) + 1 >= branch_header.count as usize {
                         continue;
                     }
-                    branches[level].child += 1;
+                    let next_path = CursorBranch { child: path.child + 1, ..path };
+                    branches[level].write(next_path);
                     let next_child = branch_ref(self.pool, path.node).children
-                        [usize::from(branches[level].child)]
+                        [usize::from(next_path.child)]
                     .index;
                     return self.descend_to_edge(branches, level + 1, next_child, false);
                 }
@@ -1568,13 +1566,14 @@ impl<
                     });
                 }
                 for level in (0..depth).rev() {
-                    let path = branches[level];
+                    let path = cursor_path_entry(&branches, level);
                     if path.child == 0 {
                         continue;
                     }
-                    branches[level].child -= 1;
+                    let previous_path = CursorBranch { child: path.child - 1, ..path };
+                    branches[level].write(previous_path);
                     let child = branch_ref(self.pool, path.node).children
-                        [usize::from(branches[level].child)]
+                        [usize::from(previous_path.child)]
                     .index;
                     return self.descend_to_edge(branches, level + 1, child, true);
                 }
@@ -1585,7 +1584,7 @@ impl<
 
     fn descend_to_edge(
         &self,
-        mut branches: [CursorBranch; CURSOR_BRANCH_DEPTH],
+        mut branches: CursorPath,
         mut depth: usize,
         mut node: u32,
         rightmost: bool,
@@ -1601,7 +1600,7 @@ impl<
             }
             let branch = branch_ref(self.pool, node);
             let child = if rightmost { (header.count as usize).checked_sub(1)? } else { 0 };
-            branches[depth] = CursorBranch { node, child: child as u16 };
+            branches[depth].write(CursorBranch { node, child: child as u16 });
             node = branch.children[child].index;
             depth += 1;
         }
@@ -1620,7 +1619,8 @@ impl<
                 .expect("cursor ordinal is within its sequence")),
             CursorLocation::Tree { branches, depth, leaf, leaf_slot } => {
                 let (mut records, mut logical) = (0, 0);
-                for path in branches.iter().take(depth).copied() {
+                for level in 0..depth {
+                    let path = cursor_path_entry(&branches, level);
                     if path.child == 0 {
                         continue;
                     }

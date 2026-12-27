@@ -30,7 +30,9 @@ use common::info::{
 use common::logw;
 use common::offset::{OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
 use common::range::{Detail, Start, Want};
-use common::reference_tree::{DnReferenceTreePool as ReferenceTreePool, StreamRefs};
+use common::reference_tree::{
+    DnReferenceTreePool as ReferenceTreePool, StreamRefs, StreamRefsCursor,
+};
 use common::routing;
 use common::server::{self, Process, Reply, Service};
 use common::time::TimeSec;
@@ -157,24 +159,13 @@ fn detailed(
     }
 
     let total = StreamId::of_number(object.streams.len() as u64).expect("object stream count fits");
-    let prior = object.streams.previous();
-    let prior_len = prior.map_or(0, |references| references.len());
+    let prior_len = object.streams.prior_len();
     let (first, extent_from) = match want.from {
         Start::Record(from) => {
-            let found = prior
-                .map(|references| {
-                    references.find_record(pool, from.number(), |id| {
-                        let (records, logical, _) =
-                            measure_object_stream(id, table, object.framing)?;
-                        Ok((records, logical))
-                    })
-                })
-                .transpose()
-                .ok()?
-                .flatten();
-            let (first, start) = found
-                .map(|(index, _, records, _)| (index, records))
-                .unwrap_or((prior_len, prior.map_or(0, |references| references.records())));
+            let cursor = object.cursor_at_record(table, pool, from.number()).ok()?;
+            let (first, start) = cursor
+                .map(|cursor| (cursor.reference_ordinal(), cursor.record_number()))
+                .unwrap_or((prior_len, 0));
             let at = ORoff::of_number(start).unwrap_or(ORoff::MAX);
             let local = stream_start(from, at);
             let local = object.packed.map_or(local, |slice| {
@@ -189,20 +180,10 @@ fn detailed(
                 // that slice, while SN indexes the containing extent by stream record.
                 (0, ListingStart::Record(slice.stream_record_offset))
             } else {
-                let found = prior
-                    .map(|references| {
-                        references.find_logical(pool, offset.number(), |id| {
-                            let (records, logical, _) =
-                                measure_object_stream(id, table, object.framing)?;
-                            Ok((records, logical))
-                        })
-                    })
-                    .transpose()
-                    .ok()?
-                    .flatten();
-                let (first, base) = found
-                    .map(|(index, _, _, logical)| (index, logical))
-                    .unwrap_or((prior_len, prior.map_or(0, |references| references.logical())));
+                let cursor = object.cursor_at_logical(table, pool, offset.number()).ok()?;
+                let (first, base) = cursor
+                    .map(|cursor| (cursor.reference_ordinal(), cursor.logical_offset()))
+                    .unwrap_or((prior_len, 0));
                 let local = offset.number().saturating_sub(base);
                 (first, ListingStart::Logical(SLoff::new(local)))
             }
@@ -358,40 +339,99 @@ impl ObjectStreams {
         matches!(self, Self::Empty)
     }
 
-    fn last(&self) -> Option<StreamId> {
+    fn prior_len(&self) -> usize {
+        match self {
+            Self::Many(list) => list.previous.len(),
+            _ => 0,
+        }
+    }
+
+    fn prior_compressed(
+        &self,
+        pool: &ReferenceTreePool,
+        mut measure: impl FnMut(StreamId) -> common::Result<u64>,
+    ) -> common::Result<u64> {
+        match self {
+            Self::Many(list) => list.previous.compressed(pool, &mut measure),
+            _ => Ok(0),
+        }
+    }
+
+    fn cursor_at_last<'a>(&'a self, pool: &'a ReferenceTreePool) -> Option<ObjectStreamCursor<'a>> {
         match self {
             Self::Empty => None,
-            Self::One(id) => Some(*id),
-            Self::Many(list) => Some(list.tail),
+            Self::One(id) => Some(ObjectStreamCursor {
+                streams: self,
+                pool,
+                inner: ObjectStreamCursorInner::Inline(*id),
+                ordinal: 0,
+                records: 0,
+                logical: 0,
+            }),
+            Self::Many(list) => Some(ObjectStreamCursor {
+                streams: self,
+                pool,
+                inner: ObjectStreamCursorInner::Inline(list.tail),
+                ordinal: list.previous.len(),
+                records: list.previous.records(),
+                logical: list.previous.logical(),
+            }),
         }
     }
 
-    fn previous(&self) -> Option<&StreamRefs> {
+    fn cursor_at_ordinal<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool,
+        ordinal: usize,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
         match self {
-            Self::Many(list) => Some(&list.previous),
-            _ => None,
+            Self::Empty => Ok(None),
+            Self::One(id) => Ok((ordinal == 0).then_some(ObjectStreamCursor {
+                streams: self,
+                pool,
+                inner: ObjectStreamCursorInner::Inline(*id),
+                ordinal: 0,
+                records: 0,
+                logical: 0,
+            })),
+            Self::Many(list) if ordinal == list.previous.len() => Ok(self.cursor_at_last(pool)),
+            Self::Many(list) => Ok(list
+                .previous
+                .cursor_at_ordinal(pool, ordinal, &mut measure)?
+                .map(|cursor| ObjectStreamCursor::from_previous(self, pool, cursor))),
         }
     }
 
-    fn get(&self, pool: &ReferenceTreePool, index: usize) -> Option<StreamId> {
-        match self {
-            Self::Empty => None,
-            Self::One(id) => (index == 0).then_some(*id),
-            Self::Many(list) if index < list.previous.len() => list.previous.get(pool, index),
-            Self::Many(list) if index == list.previous.len() => Some(list.tail),
-            Self::Many(_) => None,
-        }
-    }
-
-    fn for_each(&self, pool: &ReferenceTreePool, mut visit: impl FnMut(StreamId)) {
-        match self {
-            Self::Empty => {}
-            Self::One(id) => visit(*id),
-            Self::Many(list) => {
-                list.previous.for_each(pool, &mut visit);
-                visit(list.tail);
+    /// Locate within the sealed prefix, then fall through to the inline tail.
+    /// The caller checks the tail's known length when it needs a bounded lookup.
+    fn cursor_at_record<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool,
+        record: u64,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
+        if let Self::Many(list) = self {
+            if let Some(cursor) = list.previous.cursor_at_record(pool, record, &mut measure)? {
+                return Ok(Some(ObjectStreamCursor::from_previous(self, pool, cursor)));
             }
         }
+        Ok(self.cursor_at_last(pool))
+    }
+
+    /// Locate within the sealed prefix, then fall through to the inline tail.
+    fn cursor_at_logical<'a>(
+        &'a self,
+        pool: &'a ReferenceTreePool,
+        logical: u64,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
+        if let Self::Many(list) = self {
+            if let Some(cursor) = list.previous.cursor_at_logical(pool, logical, &mut measure)? {
+                return Ok(Some(ObjectStreamCursor::from_previous(self, pool, cursor)));
+            }
+        }
+        Ok(self.cursor_at_last(pool))
     }
 
     fn from_ids(
@@ -440,18 +480,222 @@ impl ObjectStreams {
         *self = Self::new();
     }
 
-    fn contains(&self, pool: &ReferenceTreePool, id: StreamId) -> bool {
-        let mut found = false;
-        self.for_each(pool, |one| found |= one == id);
-        found
-    }
-
     fn persisted_flags(&self, deletion: Flags) -> Flags {
         let mut flags = deletion;
         if matches!(self, Self::Many(_)) {
             flags.set_extra();
         }
         flags
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObjectStreamCursorInner<'a> {
+    Inline(StreamId),
+    Previous(StreamRefsCursor<'a>),
+}
+
+/// Cursor over the whole object stream list, including its inline current tail.
+/// The sealed prefix uses the common cursor; the one-stream and tail forms remain
+/// allocation-free and keep their cumulative start positions in these fields.
+#[allow(dead_code)] // Full cursor API; current callers use offset lookup and forward iteration.
+struct ObjectStreamCursor<'a> {
+    streams: &'a ObjectStreams,
+    pool: &'a ReferenceTreePool,
+    inner: ObjectStreamCursorInner<'a>,
+    ordinal: usize,
+    records: u64,
+    logical: u64,
+}
+
+#[allow(dead_code)]
+impl<'a> ObjectStreamCursor<'a> {
+    fn from_previous(
+        streams: &'a ObjectStreams,
+        pool: &'a ReferenceTreePool,
+        cursor: StreamRefsCursor<'a>,
+    ) -> Self {
+        Self {
+            streams,
+            pool,
+            ordinal: cursor.reference_ordinal(),
+            records: cursor.record_number(),
+            logical: cursor.logical_offset(),
+            inner: ObjectStreamCursorInner::Previous(cursor),
+        }
+    }
+
+    fn current(&self) -> StreamId {
+        match &self.inner {
+            ObjectStreamCursorInner::Inline(id) => *id,
+            ObjectStreamCursorInner::Previous(cursor) => cursor.current(),
+        }
+    }
+
+    fn reference_ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    fn record_number(&self) -> u64 {
+        self.records
+    }
+
+    fn logical_offset(&self) -> u64 {
+        self.logical
+    }
+
+    fn set_previous(&mut self, cursor: StreamRefsCursor<'a>) {
+        self.ordinal = cursor.reference_ordinal();
+        self.records = cursor.record_number();
+        self.logical = cursor.logical_offset();
+        self.inner = ObjectStreamCursorInner::Previous(cursor);
+    }
+
+    fn next(
+        &mut self,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<bool> {
+        if let ObjectStreamCursorInner::Previous(cursor) = &mut self.inner {
+            if cursor.next(|id| measure(id))? {
+                self.ordinal = cursor.reference_ordinal();
+                self.records = cursor.record_number();
+                self.logical = cursor.logical_offset();
+                return Ok(true);
+            }
+        }
+        if let ObjectStreams::Many(list) = self.streams {
+            if matches!(self.inner, ObjectStreamCursorInner::Previous(_)) {
+                self.ordinal = list.previous.len();
+                self.records = list.previous.records();
+                self.logical = list.previous.logical();
+                self.inner = ObjectStreamCursorInner::Inline(list.tail);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn previous(
+        &mut self,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<bool> {
+        if let ObjectStreamCursorInner::Previous(cursor) = &mut self.inner {
+            if cursor.previous(|id| measure(id))? {
+                self.ordinal = cursor.reference_ordinal();
+                self.records = cursor.record_number();
+                self.logical = cursor.logical_offset();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let ObjectStreams::Many(list) = self.streams else { return Ok(false) };
+        let Some(ordinal) = list.previous.len().checked_sub(1) else { return Ok(false) };
+        let Some(cursor) = list.previous.cursor_at_ordinal(self.pool, ordinal, measure)? else {
+            return Ok(false);
+        };
+        self.set_previous(cursor);
+        Ok(true)
+    }
+
+    fn reposition_by_ordinal(
+        &mut self,
+        ordinal: usize,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<bool> {
+        if ordinal >= self.streams.len() {
+            return Ok(false);
+        }
+        if let ObjectStreams::Many(list) = self.streams {
+            if ordinal == list.previous.len() {
+                self.ordinal = ordinal;
+                self.records = list.previous.records();
+                self.logical = list.previous.logical();
+                self.inner = ObjectStreamCursorInner::Inline(list.tail);
+                return Ok(true);
+            }
+            if let ObjectStreamCursorInner::Previous(cursor) = &mut self.inner {
+                if cursor.reposition_by_ordinal(ordinal, &mut measure)? {
+                    self.ordinal = cursor.reference_ordinal();
+                    self.records = cursor.record_number();
+                    self.logical = cursor.logical_offset();
+                    return Ok(true);
+                }
+            }
+        }
+        let Some(cursor) = self.streams.cursor_at_ordinal(self.pool, ordinal, measure)? else {
+            return Ok(false);
+        };
+        *self = cursor;
+        Ok(true)
+    }
+
+    fn reposition_by_record(
+        &mut self,
+        record: u64,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<bool> {
+        if let ObjectStreamCursorInner::Previous(cursor) = &self.inner {
+            let mut cursor = *cursor;
+            if cursor.reposition_by_record(record, &mut measure)? {
+                self.set_previous(cursor);
+                return Ok(true);
+            }
+        }
+        let Some(cursor) = self.streams.cursor_at_record(self.pool, record, &mut measure)? else {
+            return Ok(false);
+        };
+        *self = cursor;
+        Ok(true)
+    }
+
+    fn reposition_by_logical(
+        &mut self,
+        logical: u64,
+        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
+    ) -> common::Result<bool> {
+        if let ObjectStreamCursorInner::Previous(cursor) = &self.inner {
+            let mut cursor = *cursor;
+            if cursor.reposition_by_logical(logical, &mut measure)? {
+                self.set_previous(cursor);
+                return Ok(true);
+            }
+        }
+        let Some(cursor) = self.streams.cursor_at_logical(self.pool, logical, &mut measure)? else {
+            return Ok(false);
+        };
+        *self = cursor;
+        Ok(true)
+    }
+}
+
+struct ObjectStreamIter<'a> {
+    cursor: Option<ObjectStreamCursor<'a>>,
+    table: &'a [Stream],
+    framing: Framing,
+}
+
+impl<'a> Iterator for ObjectStreamIter<'a> {
+    type Item = (ORoff, &'a Stream);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let cursor = self.cursor.as_mut()?;
+        let at = ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX);
+        let id = cursor.current();
+        let stream = self
+            .table
+            .get(id.get() as usize)
+            .filter(|stream| stream.id == id)
+            .expect("object reference names a live stream");
+        if !cursor
+            .next(|id| {
+                measure_object_stream(id, self.table, self.framing)
+                    .map(|(records, logical, _)| (records, logical))
+            })
+            .expect("object stream cursor advance is valid")
+        {
+            self.cursor = None;
+        }
+        Some((at, stream))
     }
 }
 
@@ -1482,18 +1726,55 @@ impl Object {
     /// last one's own count is unknown, which is why it is the last (§17.33.1).
     fn stream_ids<'a>(
         &'a self,
+        table: &'a [Stream],
         pool: &'a ReferenceTreePool,
     ) -> impl Iterator<Item = StreamId> + 'a {
-        self.stream_ids_from(pool, 0)
+        self.stream_ids_from(table, pool, 0)
+    }
+
+    /// Visit every referenced stream while preserving checkpoint-load errors for
+    /// invalid IDs instead of relying on the infallible hot-path iterator.
+    fn try_for_each_stream(
+        &self,
+        table: &[Stream],
+        pool: &ReferenceTreePool,
+        mut visit: impl FnMut(StreamId, &Stream) -> common::Result<()>,
+    ) -> common::Result<()> {
+        let mut cursor = self.streams.cursor_at_ordinal(pool, 0, |id| {
+            let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
+            Ok((records, logical))
+        })?;
+        while let Some(current) = cursor.as_mut() {
+            let id = current.current();
+            let stream = table
+                .get(id.get() as usize)
+                .filter(|stream| stream.id == id)
+                .ok_or_else(|| common::Error::new("object references an unknown stream"))?;
+            let prior_len = self.streams.prior_len();
+            if prior_len != 0 && current.reference_ordinal() == prior_len - 1 {
+                // Advancing past the last sealed reference does not measure it,
+                // so validate that boundary explicitly. Only the inline tail
+                // may still be open.
+                measure_object_stream(id, table, self.framing)?;
+            }
+            visit(id, stream)?;
+            if !current.next(|id| {
+                let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
+                Ok((records, logical))
+            })? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn stream_ids_from<'a>(
         &'a self,
+        table: &'a [Stream],
         pool: &'a ReferenceTreePool,
         first: usize,
     ) -> impl Iterator<Item = StreamId> + 'a {
-        (first..self.streams.len())
-            .map(move |index| self.streams.get(pool, index).expect("object stream index fits"))
+        self.streams_from_at(table, pool, first).map(|(_, stream)| stream.id)
     }
 
     fn streams_from<'a>(
@@ -1509,45 +1790,48 @@ impl Object {
         table: &'a [Stream],
         pool: &'a ReferenceTreePool,
         first: usize,
-    ) -> impl Iterator<Item = (ORoff, &'a Stream)> + 'a {
-        let prior = self.streams.previous();
-        let first_record = if let Some(prior) = prior {
-            if first <= prior.len() {
-                prior
-                    .prefix(pool, first, |id| {
-                        let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
-                        Ok((records, logical))
-                    })
-                    .expect("valid object stream-prefix lookup")
-                    .expect("object stream-prefix index fits")
-                    .0
-            } else {
-                let mut records = prior.records();
-                if first > prior.len() {
-                    if let Some(tail) = self.streams.last() {
-                        let stream = &table[tail.get() as usize];
-                        if stream.records.is_some() {
-                            records = records.saturating_add(stream.records.number());
-                        }
-                    }
-                }
-                records
-            }
-        } else {
-            0
-        };
-        self.stream_ids_from(pool, first).map(move |id| &table[id.get() as usize]).scan(
-            ORoff::of_number(first_record).unwrap_or(ORoff::MAX),
-            |at, stream| {
-                let first = *at;
-                if stream.records.is_some() {
-                    *at = at
-                        .plus(ORoff::from_stream(stream.records))
-                        .expect("object record position fits");
-                }
-                Some((first, stream))
-            },
-        )
+    ) -> ObjectStreamIter<'a> {
+        let cursor = self
+            .streams
+            .cursor_at_ordinal(pool, first, |id| {
+                let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
+                Ok((records, logical))
+            })
+            .expect("object stream cursor initialization is valid");
+        ObjectStreamIter { cursor, table, framing: self.framing }
+    }
+
+    fn cursor_at_record<'a>(
+        &'a self,
+        table: &'a [Stream],
+        pool: &'a ReferenceTreePool,
+        record: u64,
+    ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
+        self.streams.cursor_at_record(pool, record, |id| {
+            let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
+            Ok((records, logical))
+        })
+    }
+
+    fn cursor_at_logical<'a>(
+        &'a self,
+        table: &'a [Stream],
+        pool: &'a ReferenceTreePool,
+        logical: u64,
+    ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
+        self.streams.cursor_at_logical(pool, logical, |id| {
+            let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
+            Ok((records, logical))
+        })
+    }
+
+    fn contains_stream(
+        &self,
+        table: &[Stream],
+        pool: &ReferenceTreePool,
+        wanted: StreamId,
+    ) -> bool {
+        self.stream_ids(table, pool).any(|id| id == wanted)
     }
 
     /// What this object is, at one of its streams: the last for an append, or the one
@@ -1609,33 +1893,28 @@ impl Object {
     ///
     /// ⚠️ **`ORoff::NONE` while the last stream is open**, because how far that one reaches is
     /// not the DN's to say (§6.3).
-    fn records(&self, table: &[Stream], _pool: &ReferenceTreePool) -> ORoff {
+    fn records(&self, table: &[Stream], pool: &ReferenceTreePool) -> ORoff {
         if let Some(packed) = self.packed {
             return ORoff::from_stream(packed.records);
         }
-        let Some(id) = self.streams.last() else { return ORoff::ZERO };
+        let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
+        let id = cursor.current();
         let last = &table[id.get() as usize];
         if last.records.is_none() {
             return ORoff::NONE;
         }
-        self.streams
-            .previous()
-            .map_or(ORoff::ZERO, |previous| {
-                ORoff::of_number(previous.records()).unwrap_or(ORoff::MAX)
-            })
+        ORoff::of_number(cursor.record_number())
+            .unwrap_or(ORoff::MAX)
             .plus(ORoff::from_stream(last.records))
             .unwrap_or(ORoff::MAX)
     }
 
-    fn cached_records(&self, table: &[Stream], _pool: &ReferenceTreePool) -> ORoff {
-        let mut total = self.streams.previous().map_or(ORoff::ZERO, |previous| {
-            ORoff::of_number(previous.records()).unwrap_or(ORoff::MAX)
-        });
-        if let Some(id) = self.streams.last() {
-            let records = table[id.get() as usize].records;
-            if records.is_some() && total != ORoff::MAX {
-                total = total.plus(ORoff::from_stream(records)).unwrap_or(ORoff::MAX);
-            }
+    fn cached_records(&self, table: &[Stream], pool: &ReferenceTreePool) -> ORoff {
+        let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
+        let mut total = ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX);
+        let records = table[cursor.current().get() as usize].records;
+        if records.is_some() && total != ORoff::MAX {
+            total = total.plus(ORoff::from_stream(records)).unwrap_or(ORoff::MAX);
         }
         total
     }
@@ -1644,7 +1923,7 @@ impl Object {
         if self.packed.is_some() {
             return OEoff::new(1);
         }
-        self.stream_ids(pool).map(|id| &table[id.get() as usize]).fold(
+        self.stream_ids(table, pool).map(|id| &table[id.get() as usize]).fold(
             OEoff::ZERO,
             |total, stream| {
                 if stream.extents.is_none() {
@@ -1656,23 +1935,22 @@ impl Object {
         )
     }
 
-    fn logical(&self, table: &[Stream], _pool: &ReferenceTreePool) -> OLoff {
+    fn logical(&self, table: &[Stream], pool: &ReferenceTreePool) -> OLoff {
         if let Some(packed) = self.packed {
             return OLoff::from_stream(packed.logical_length);
         }
         // Sum in the visible space, before any canonical total can overflow.
         // An unrepresentable byte count does not restrict the object's records.
-        let prior = self.streams.previous().map_or(0, |previous| previous.logical());
+        let Some(cursor) = self.streams.cursor_at_last(pool) else { return OLoff::ZERO };
+        let prior = cursor.logical_offset();
         let mut total = if prior >= u64::MAX - 1 { OLoff::MAX } else { OLoff::new(prior) };
-        if let Some(id) = self.streams.last() {
-            let stream = &table[id.get() as usize];
-            if !stream.logical.is_none() {
-                let logical = visible_totals(self.framing, stream.totals(), stream.records).logical;
-                if logical.is_none() {
-                    return OLoff::NONE;
-                }
-                total = total.plus(OLoff::from_stream(logical)).unwrap_or(OLoff::MAX);
+        let stream = &table[cursor.current().get() as usize];
+        if !stream.logical.is_none() {
+            let logical = visible_totals(self.framing, stream.totals(), stream.records).logical;
+            if logical.is_none() {
+                return OLoff::NONE;
             }
+            total = total.plus(OLoff::from_stream(logical)).unwrap_or(OLoff::MAX);
         }
         total
     }
@@ -1681,19 +1959,18 @@ impl Object {
         if let Some(packed) = self.packed {
             return OCoff::from_stream(packed.compressed_length);
         }
-        let prior = self.streams.previous().map_or(0, |previous| {
-            previous
-                .compressed(pool, |id| {
-                    table.get(id.get() as usize).map_or_else(
-                        || Err(common::Error::new("object references an unknown stream")),
-                        |stream| Ok(stream.compressed.number()),
-                    )
-                })
-                .unwrap_or(u64::MAX)
-        });
+        let prior = self
+            .streams
+            .prior_compressed(pool, |id| {
+                table.get(id.get() as usize).map_or_else(
+                    || Err(common::Error::new("object references an unknown stream")),
+                    |stream| Ok(stream.compressed.number()),
+                )
+            })
+            .unwrap_or(u64::MAX);
         let mut total = if prior >= u64::MAX - 1 { OCoff::MAX } else { OCoff::new(prior) };
-        if let Some(id) = self.streams.last() {
-            let compressed = table[id.get() as usize].compressed;
+        if let Some(cursor) = self.streams.cursor_at_last(pool) {
+            let compressed = table[cursor.current().get() as usize].compressed;
             if !compressed.is_none() && total != OCoff::MAX {
                 total = total.plus(OCoff::from_stream(compressed)).unwrap_or(OCoff::MAX);
             }
@@ -1705,13 +1982,12 @@ impl Object {
     fn last<'a>(
         &'a self,
         table: &'a [Stream],
-        _pool: &ReferenceTreePool,
+        pool: &ReferenceTreePool,
     ) -> Option<(ORoff, &'a Stream)> {
-        let id = self.streams.last()?;
-        let first = self.streams.previous().map_or(ORoff::ZERO, |previous| {
-            ORoff::of_number(previous.records()).unwrap_or(ORoff::MAX)
-        });
-        Some((first, &table[id.get() as usize]))
+        let cursor = self.streams.cursor_at_last(pool)?;
+        let id = cursor.current();
+        let stream = table.get(id.get() as usize).filter(|stream| stream.id == id)?;
+        Some((ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX), stream))
     }
 
     /// The stream holding an object-local record number: the sealed one whose range
@@ -1724,38 +2000,14 @@ impl Object {
     ) -> Option<(ORoff, &'a Stream)> {
         if let Some(packed) = self.packed {
             if record < ORoff::from_stream(packed.records) {
-                let id = self.streams.get(pool, 0)?;
-                return Some((ORoff::ZERO, &table[id.get() as usize]));
+                return self.last(table, pool);
             }
             return None;
         }
-        let prior = self.streams.previous();
-        if let Some(previous) = prior {
-            let found = previous
-                .find_record(pool, record.number(), |id| {
-                    let stream = table
-                        .get(id.get() as usize)
-                        .ok_or_else(|| common::Error::new("object references an unknown stream"))?;
-                    Ok((
-                        stream.records.number(),
-                        visible_totals(self.framing, stream.totals(), stream.records)
-                            .logical
-                            .number(),
-                    ))
-                })
-                .ok()?;
-            if let Some((_, id, start, _)) = found {
-                return Some((
-                    ORoff::of_number(start).unwrap_or(ORoff::MAX),
-                    &table[id.get() as usize],
-                ));
-            }
-        }
-        let id = self.streams.last()?;
-        let held = &table[id.get() as usize];
-        let at = prior.map_or(ORoff::ZERO, |previous| {
-            ORoff::of_number(previous.records()).unwrap_or(ORoff::MAX)
-        });
+        let cursor = self.cursor_at_record(table, pool, record.number()).ok()??;
+        let id = cursor.current();
+        let held = table.get(id.get() as usize).filter(|stream| stream.id == id)?;
+        let at = ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX);
         if held.records.is_none()
             || record < at.plus(ORoff::from_stream(held.records)).unwrap_or(ORoff::MAX)
         {
@@ -2340,7 +2592,11 @@ impl DN {
                 if !object.deletion.readable(false) || object.packed.is_none() {
                     return;
                 }
-                let Some(id) = object.streams.last() else { return };
+                let Some((_, tail)) = object.last(&state.stream_table, &state.reference_tree_pool)
+                else {
+                    return;
+                };
+                let id = tail.id;
                 let Some(held) = state.stream_table.get(id.get() as usize) else { return };
                 if held.id == id && held.records.is_none() && held.deletion.readable(false) {
                     let stream = recovered.get_or_insert(CommonStream {
@@ -2511,7 +2767,7 @@ impl DN {
             drop(extras);
             let mut stream_extras = self.stream_extras.lock().expect("stream extras");
             let mut ids = Vec::with_capacity(object.streams.len());
-            object.streams.for_each(reference_tree_pool, |id| ids.push(id));
+            ids.extend(object.stream_ids(stream_table, reference_tree_pool));
             for id in &ids {
                 let stream = &mut stream_table[id.get() as usize];
                 let key = (stream.id, stream.created);
@@ -2708,10 +2964,10 @@ impl DN {
             if !object.deletion.readable(false) {
                 return reply.send(bad("object is deleted"));
             }
-            let Some(last_id) = object.streams.last() else {
+            let Some((_, last)) = object.last(&state.stream_table, &state.reference_tree_pool)
+            else {
                 return reply.send(Resp::error(Status::BadRequest, "object has no stream"));
             };
-            let last = &state.stream_table[last_id.get() as usize];
             if last.id != stream {
                 return reply.send(bad("seal-object named a non-tail stream"));
             }
@@ -2757,13 +3013,8 @@ impl DN {
                 reply.send(bad("object is deleted"));
                 return;
             }
-            let Some(last_id) = object.streams.last() else {
+            if object.last(&state.stream_table, &state.reference_tree_pool).is_none() {
                 reply.send(Resp::error(Status::BadRequest, "object has no stream"));
-                return;
-            };
-            let last = &state.stream_table[last_id.get() as usize];
-            if last.id != last_id {
-                reply.send(Resp::error(Status::Internal, "object tail stream is unavailable"));
                 return;
             }
             if object.seal_in_progress() {
@@ -2795,9 +3046,9 @@ impl DN {
         let result = {
             let mut state = self.state_write();
             let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
-            let tail_exists = object_table.get(name.as_str()).is_some_and(|object| {
-                object.streams.last().is_some_and(|id| stream_table[id.get() as usize].id == id)
-            });
+            let tail_exists = object_table
+                .get(name.as_str())
+                .is_some_and(|object| object.last(stream_table, reference_tree_pool).is_some());
             if !tail_exists {
                 reply.send(Resp::error(Status::BadRequest, "object has no valid tail stream"));
                 return;
@@ -2970,7 +3221,10 @@ impl DN {
             }
             let table = &state.stream_table;
             let tree_pool = &state.reference_tree_pool;
-            if object.stream_ids(tree_pool).any(|id| table[id.get() as usize].records.is_none()) {
+            if object
+                .stream_ids(table, tree_pool)
+                .any(|id| table[id.get() as usize].records.is_none())
+            {
                 return reply.send(Resp::error(
                     Status::BadRequest,
                     format!("cannot concatenate object {source} with an open stream"),
@@ -2997,7 +3251,7 @@ impl DN {
                 keyed = Some(object.keyed);
             }
             if source_number < single_streams.len() && object.streams.len() == 1 {
-                let id = object.streams.get(tree_pool, 0).expect("single stream reference");
+                let id = object.last(table, tree_pool).expect("single stream reference").1.id;
                 let stream = &table[id.get() as usize];
                 let mut snapshot = stream.snapshot();
                 if let Some((_, _, totals)) = known.iter().find(|(path, name, _)| {
@@ -3012,7 +3266,7 @@ impl DN {
                 }
                 single_streams[source_number] = Some(snapshot);
             }
-            for id in object.stream_ids(tree_pool) {
+            for id in object.stream_ids(table, tree_pool) {
                 let stream = &table[id.get() as usize];
                 let already_refreshed = known.iter().any(|(path, name, _)| {
                     path == source
@@ -3046,7 +3300,7 @@ impl DN {
                 Ok(records) => records,
                 Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
             };
-            copied.extend(object.stream_ids(tree_pool));
+            copied.extend(object.stream_ids(table, tree_pool));
             drop(state);
         }
         if !refresh.is_empty() {
@@ -3397,7 +3651,7 @@ impl DN {
                         APPEND_IN_PROGRESS,
                     );
                     let mut ids = Vec::with_capacity(object.streams.len());
-                    object.streams.for_each(&state.reference_tree_pool, |id| ids.push(id));
+                    ids.extend(object.stream_ids(&state.stream_table, &state.reference_tree_pool));
                     self.release_streams_in(&mut state, &ids);
                     object.streams.clear(&state.reference_tree_pool);
                     event
@@ -4896,7 +5150,7 @@ impl DN {
             if object.deletion.soft_deleted() || object.deletion.deleted() {
                 continue;
             }
-            for id in object.stream_ids(&state.reference_tree_pool) {
+            for id in object.stream_ids(&state.stream_table, &state.reference_tree_pool) {
                 let stream = state
                     .stream_table
                     .get(id.get() as usize)
@@ -4961,7 +5215,9 @@ impl DN {
                     Next::Say(bad("object is deleted"))
                 }
                 Some(object) => {
-                    let ours = object.streams.last().is_some_and(|last| last == sealed);
+                    let ours = object
+                        .last(stream_table, reference_tree_pool)
+                        .is_some_and(|(_, last)| last.id == sealed);
                     if object.append_blocked() {
                         pending_event = Some(
                             self.pending_events
@@ -5866,7 +6122,9 @@ impl DN {
         if object.id != cmd.object
             || object.created != cmd.object_created
             || !object.deletion.readable(false)
-            || object.streams.last() != Some(cmd.stream)
+            || object
+                .last(stream_table, reference_tree_pool)
+                .is_none_or(|(_, last)| last.id != cmd.stream)
         {
             return Ok(());
         }
@@ -5995,7 +6253,7 @@ impl DN {
         if object.id != cmd.object
             || object.created != cmd.object_created
             || !object.deletion.readable(false)
-            || !object.streams.contains(&state.reference_tree_pool, cmd.stream)
+            || !object.contains_stream(&state.stream_table, &state.reference_tree_pool, cmd.stream)
         {
             return bad("object changed while sealing");
         }
@@ -6011,7 +6269,7 @@ impl DN {
         }
         if let Some(next) = cmd.next {
             let installed = state.stream_table.get(next.stream.get() as usize);
-            if !object.streams.contains(&state.reference_tree_pool, next.stream)
+            if !object.contains_stream(&state.stream_table, &state.reference_tree_pool, next.stream)
                 || !installed.is_some_and(|stream| {
                     stream.id == next.stream
                         && stream.created == next.created
@@ -6020,7 +6278,10 @@ impl DN {
             {
                 return bad("rollover did not declare the next stream");
             }
-        } else if object.streams.last() != Some(cmd.stream) {
+        } else if object
+            .last(&state.stream_table, &state.reference_tree_pool)
+            .is_none_or(|(_, last)| last.id != cmd.stream)
+        {
             return bad("seal-object named a non-tail stream");
         }
         match object.args(&state.stream_table, &state.reference_tree_pool, self.mine, self.dn, None)
@@ -6042,7 +6303,7 @@ impl DN {
         state: &mut DNState,
         cmd: DnCreateCmd,
     ) -> common::Result<Option<CreateReject>> {
-        let DNState { object_table, stream_table, .. } = state;
+        let DNState { object_table, stream_table, reference_tree_pool, .. } = state;
         #[derive(Clone, Copy)]
         enum Choice {
             New,
@@ -6109,7 +6370,9 @@ impl DN {
                                 object.streams.is_empty()
                             } else {
                                 object.streams.len() == 1
-                                    && object.streams.last() == Some(row.stream)
+                                    && object
+                                        .last(stream_table, reference_tree_pool)
+                                        .is_some_and(|(_, last)| last.id == row.stream)
                             }
                             && object.sealed == cmd.flags.seal()
                             && object.packed == row.packed =>
