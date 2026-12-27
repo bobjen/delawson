@@ -2,13 +2,14 @@
 use super::{
     DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
     FailureDomainLevel, FailureDomainMap, MAX_STREAMS, SNState, STAGE_INSTANCES, SnStream, Stage,
-    StageTable,
+    StageTable, StreamExtra,
 };
 use common::btree::DiskExtentTree;
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
 use common::info::StreamName;
 use common::offset::{ECoff, ELoff, ERoff, SRoff};
+use common::reference_tree::ExtentRefs;
 use common::scn::Scn;
 use common::time::{TimeIntSec32, TimeIntSec64, TimeSec};
 use common::{Error, Op, Result};
@@ -24,6 +25,7 @@ const REF_CHUNK: usize = 16 * 1024;
 const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const CHUNK_MAX: usize = 4 * 1024 * 1024;
 const CHUNK_ITEMS: usize = 64 * 1024;
+const VERSION: u16 = 1;
 
 #[derive(Clone, Copy)]
 struct Range {
@@ -33,6 +35,7 @@ struct Range {
 raft::wire_struct!(Range, SnCkRange, {start,len});
 
 struct Footer {
+    version: u16,
     raft: raft::checkpoint::RaftStatus,
     sequence: u64,
     second: u64,
@@ -61,6 +64,7 @@ struct Footer {
 impl codec::Wire for Footer {
     fn write(&self, writer: &mut common::StructWriter) {
         writer.nested(Op::SnCkFooter, |writer| {
+            writer.number_u16(self.version);
             self.raft.write(writer);
             self.sequence.write(writer);
             self.second.write(writer);
@@ -91,6 +95,7 @@ impl codec::Wire for Footer {
     fn read(reader: &mut common::StructReader<'_>) -> Result<Self> {
         reader.nested(Op::SnCkFooter, "Footer", |reader| {
             Ok(Self {
+                version: reader.number_u16()?,
                 raft: codec::Wire::read(reader)?,
                 sequence: codec::Wire::read(reader)?,
                 second: codec::Wire::read(reader)?,
@@ -1179,7 +1184,7 @@ fn write_disk_extent_indexes(
     Ok((range(file, start)?, chunks, entries))
 }
 
-fn stream_head(stream: &SnStream, extra: Option<&Extra<()>>) -> Result<StreamHead> {
+fn stream_head(stream: &SnStream, extra: Option<&Extra<StreamExtra>>) -> Result<StreamHead> {
     if stream.deletion.extra() != extra.is_some() {
         return Err(Error::new("SN stream extra flag does not match its checkpoint data"));
     }
@@ -1189,20 +1194,56 @@ fn stream_head(stream: &SnStream, extra: Option<&Extra<()>>) -> Result<StreamHea
         created: stream.name.created.number(),
         flags: stream.deletion.bits(),
         creator: stream.creator.get(),
-        sealed_len: u64::try_from(stream.sealed.len())
-            .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?,
+        sealed_len: u64::try_from(
+            usize::from(!stream.sealed.is_none())
+                + extra.map_or(0, |extra| extra.references.extents.len()),
+        )
+        .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?,
         open: stream.open.map(|id| u64::from(id.get())),
         sealed_records: stream.sealed_records.number(),
         sealed_stream: stream.sealed_stream,
-        retain_until: extra.map(|extra| extra.retain_until.number()),
+        retain_until: stream
+            .deletion
+            .soft_deleted()
+            .then(|| extra.expect("soft-deleted streams have EXTRA").retain_until.number()),
     })
 }
 
-fn write_stream(file: &mut impl Write, stream: &SnStream, extra: Option<&Extra<()>>) -> Result<()> {
+fn write_stream(
+    file: &mut impl Write,
+    stream: &SnStream,
+    extra: Option<&Extra<StreamExtra>>,
+    pool: &common::reference_tree::ReferenceTreePool,
+) -> Result<()> {
     write_piece(file, &stream_head(stream, extra)?)?;
-    for ids in stream.sealed.chunks(REF_CHUNK) {
-        let row = Refs { ids: ids.iter().map(|id| u64::from(id.get())).collect() };
-        write_piece(file, &row)?;
+    let mut ids = Vec::with_capacity(REF_CHUNK);
+    let mut error = None;
+    let mut write_id = |id: ExtentId| {
+        if error.is_some() {
+            return;
+        }
+        ids.push(u64::from(id.get()));
+        if ids.len() == REF_CHUNK {
+            if let Err(failure) = write_piece(file, &Refs { ids: std::mem::take(&mut ids) }) {
+                error = Some(failure);
+                return;
+            }
+            ids = Vec::with_capacity(REF_CHUNK);
+        }
+    };
+    if !stream.sealed.is_none() {
+        write_id(stream.sealed);
+    }
+    if let Some(extra) = extra {
+        extra.references.extents.for_each(pool, |id| {
+            write_id(id);
+        });
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if !ids.is_empty() {
+        write_piece(file, &Refs { ids })?;
     }
     Ok(())
 }
@@ -1225,9 +1266,12 @@ fn encode_stream_chunk(state: &SNState, first: u64, span: u64) -> Result<(u64, V
             if result.is_err() {
                 return;
             }
-            if let Err(error) =
-                write_stream(&mut bytes, stream, state.stream_extras.get(&stream.name))
-            {
+            if let Err(error) = write_stream(
+                &mut bytes,
+                stream,
+                state.stream_extras.get(&stream.name),
+                &state.reference_tree_pool,
+            ) {
                 result = Err(error);
                 return;
             }
@@ -1319,6 +1363,7 @@ pub(super) fn write(
     let stream_buckets = state.stream_map.bucket_count();
     let retired = write_retired(file, state)?;
     let footer = encode_piece(&Footer {
+        version: VERSION,
         raft: raft_status.clone(),
         sequence,
         second,
@@ -1391,6 +1436,9 @@ fn read_public(file: &mut (impl Read + Seek)) -> Result<(Footer, u64)> {
         return Err(Error::new("wrong SN checkpoint footer"));
     }
     let footer: Footer = decode_piece(&fixed.bytes)?;
+    if footer.version != VERSION {
+        return Err(Error::new("unsupported SN checkpoint state version"));
+    }
     footer.raft.validate()?;
     check_chunks(footer.disk_extent_rows, &footer.disk_extent_chunks)?;
     check_chunks(footer.stage_rows, &footer.stage_chunks)?;
@@ -2196,15 +2244,21 @@ fn read_u64_left(file: &mut impl Read, left: &mut u64) -> Result<u64> {
 fn read_stream(
     file: &mut impl Read,
     left: &mut u64,
-) -> Result<(SnStream, Option<(StreamName, Extra<()>)>)> {
+    tree_pool: &common::reference_tree::ReferenceTreePool,
+    extents: &ExtentTable,
+) -> Result<(SnStream, Option<(StreamName, Extra<StreamExtra>)>)> {
     let row: StreamHead = read_piece(file, left)?;
     let name = of_name(NameRow { range: row.range, stream: row.stream, created: row.created })?;
     let flags = Flags::from_bits(row.flags)?;
-    if !flags.is_valid() || row.retain_until.is_some() != flags.extra() {
+    if !flags.is_valid() || row.retain_until.is_some() != flags.soft_deleted() {
         return Err(Error::new("invalid SN checkpoint stream flags"));
     }
     let sealed_len = usize::try_from(row.sealed_len)
         .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?;
+    let has_tail = sealed_len > 1;
+    if flags.extra() != (flags.soft_deleted() || has_tail) {
+        return Err(Error::new("SN checkpoint stream EXTRA flag has no sidecar data"));
+    }
     let mut sealed = Vec::new();
     sealed
         .try_reserve_exact(sealed_len)
@@ -2221,13 +2275,32 @@ fn read_stream(
         }
     }
     let mut stream = SnStream::with_flags(name, SnId::new(row.creator), flags);
-    stream.sealed = sealed;
+    let (inline, tail_ids) = match sealed.len() {
+        0 => (ExtentId::NONE, Vec::new()),
+        1 => (sealed[0], Vec::new()),
+        _ => (ExtentId::NONE, sealed),
+    };
+    let tail = ExtentRefs::from_ids(tree_pool, tail_ids, |id| {
+        let extent = extents
+            .get(id.get() as usize)
+            .ok_or_else(|| Error::new("SN checkpoint stream references an unknown extent"))?;
+        Ok((extent.records.number(), extent.logical.number(), u64::from(extent.compressed.get())))
+    })?;
+    stream.sealed = inline;
     stream.open = row.open.map(ExtentId::of_number).transpose()?;
     stream.sealed_records = SRoff::of_number(row.sealed_records)?;
     stream.sealed_stream = row.sealed_stream;
-    let extra = row
-        .retain_until
-        .map(|until| (name, Extra { retain_until: TimeSec::new(until), references: () }));
+    let extra = if flags.extra() {
+        Some((
+            name,
+            Extra {
+                retain_until: row.retain_until.map_or(TimeSec::EPOCH, TimeSec::new),
+                references: StreamExtra { extents: tail },
+            },
+        ))
+    } else {
+        None
+    };
     Ok((stream, extra))
 }
 
@@ -2277,6 +2350,8 @@ fn read_streams(
     let extras = Mutex::new(Vec::new());
     let restored = AtomicU64::new(0);
     let table = &state.stream_map;
+    let tree_pool = &state.reference_tree_pool;
+    let extents = &state.extent_table;
     raft::checkpoint::read_chunks(&*file, chunks, workers, "SN streams", |chunk, bytes| {
         let chunk_end = chunk
             .first
@@ -2320,13 +2395,14 @@ fn read_streams(
                     if made == bucket_count || next_error.is_some() {
                         return Ok(None);
                     }
-                    let (stream, extra) = match read_stream(&mut input, &mut left) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            next_error = Some(error);
-                            return Ok(None);
-                        }
-                    };
+                    let (stream, extra) =
+                        match read_stream(&mut input, &mut left, tree_pool, extents) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                next_error = Some(error);
+                                return Ok(None);
+                            }
+                        };
                     if at >= slot_end {
                         next_error =
                             Some(Error::new("SN checkpoint stream chunk exceeded its slot range"));

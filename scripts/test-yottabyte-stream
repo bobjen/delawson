@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Build one stream with 2^25 extent references and stop before object-level concat.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+exec "$root/scripts/test-yottabyte-object" --stream-only

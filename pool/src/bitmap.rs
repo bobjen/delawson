@@ -127,6 +127,7 @@ pub struct Pool<T: PoolItem, const ALIGN: usize> {
     refill: AtomicU32,
     growth: Mutex<()>,
     random_probes: usize,
+    refill_batch: u32,
     _slot: PhantomData<fn() -> T>,
 }
 
@@ -145,6 +146,20 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
         max_blocks: u32,
         initial_blocks: u32,
         random_probes: usize,
+    ) -> Result<Self> {
+        Self::with_refill_batch(max_blocks, initial_blocks, random_probes, REFILL_BATCH)
+    }
+
+    /// Create a pool with an explicit number of slots initialized per growth step.
+    ///
+    /// Most pools use the default 64-slot batch. Fixed-node indexes can choose a
+    /// smaller batch so each virtual-array extension remains close to one 64 KiB
+    /// block even when an individual node is larger.
+    pub fn with_refill_batch(
+        max_blocks: u32,
+        initial_blocks: u32,
+        random_probes: usize,
+        refill_batch: u32,
     ) -> Result<Self> {
         if !A.is_power_of_two()
             || size_of::<T>() == 0
@@ -165,6 +180,9 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
         if random_probes == 0 {
             return Err(Error::new("pool needs at least one random bitmap probe"));
         }
+        if refill_batch == 0 {
+            return Err(Error::new("pool needs a nonzero refill batch"));
+        }
         let total_bytes = size_of::<T>()
             .checked_mul(max_blocks as usize)
             .ok_or_else(|| Error::new("block pool is too large"))?;
@@ -184,6 +202,7 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
             refill: AtomicU32::new(0),
             growth: Mutex::new(()),
             random_probes,
+            refill_batch,
             _slot: PhantomData,
         };
         if !T::ZEROED_VALID {
@@ -276,7 +295,7 @@ impl<T: PoolItem, const A: usize> Pool<T, A> {
             return;
         }
         let pending = state & REFILL_MASK;
-        let count = pending.min(REFILL_BATCH);
+        let count = pending.min(self.refill_batch);
         if self
             .refill
             .compare_exchange(state, REFILL_BUSY | (pending - count), SeqCst, SeqCst)

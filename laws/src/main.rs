@@ -428,7 +428,6 @@ enum Cmd {
         #[arg(long)]
         one_object: bool,
     },
-
     /// A second name for an object, sharing its bytes.
     Clone { src: String, dst: String },
     /// One object from several, in order.

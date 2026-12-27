@@ -548,9 +548,9 @@ pub struct Want {
 impl Want {
     fn supported_start(from: Start) -> Result<()> {
         match from {
-            Start::Record(_) => Ok(()),
-            Start::RecordThen(_, _) | Start::Logical(_) => {
-                Err(Error::new("object-info logical-offset starts are not supported"))
+            Start::Record(_) | Start::Logical(_) => Ok(()),
+            Start::RecordThen(_, _) => {
+                Err(Error::new("object-info starts within a record are not supported"))
             }
         }
     }
@@ -917,11 +917,18 @@ mod tests {
     }
 
     #[test]
-    fn info_offsets_are_encoded_and_parsed_before_being_refused() {
-        for start in [
-            Start::RecordThen(ORoff::new(7), OLoff::new((1 << 32) + 9)),
-            Start::Logical(OLoff::new(99)),
-        ] {
+    fn logical_info_offsets_round_trip_and_record_interiors_are_refused() {
+        let start = Start::Logical(OLoff::new((1 << 32) + 99));
+        let want = Want { from: start, ..Want::plain() };
+        let mut writer = StructWriter::new();
+        want.write(&mut writer);
+        let args = vec![writer.finish(Op::ObjectInfo)];
+        let (mut reader, _) = structure(&args, Op::ObjectInfo, "want").unwrap();
+        assert_eq!(Want::read(&mut reader).unwrap().from, start);
+        reader.done().unwrap();
+
+        let start = Start::RecordThen(ORoff::new(7), OLoff::new((1 << 32) + 9));
+        {
             let want = Want { from: start, ..Want::plain() };
             let mut writer = StructWriter::new();
             want.write(&mut writer);

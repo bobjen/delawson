@@ -1,14 +1,36 @@
 #!/usr/bin/env bash
 # Opt-in structural stress test: one 2 GiB extent, a 2^25-extent SN stream,
-# and a DN object with 2^25 references to that stream.
+# and, unless --stream-only is used, a DN object with 2^25 references to that stream.
 set -euo pipefail
 
+if (( $# > 1 )); then
+    echo "Usage: $0 [--stream-only]" >&2
+    exit 2
+fi
+stream_only=no
+case "${1:-}" in
+    "")
+        ;;
+    --stream-only)
+        stream_only=yes
+        ;;
+    *)
+        echo "Usage: $0 [--stream-only]" >&2
+        exit 2
+        ;;
+esac
+label=yottabyte-object
+if [[ $stream_only == yes ]]; then
+    label=yottabyte-stream
+fi
+
 root=$(cd "$(dirname "$0")/.." && pwd)
-tmp=$(mktemp -d /var/tmp/delawson-yottabyte.XXXXXX)
+tmp=$(mktemp -d "/var/tmp/delawson-${label}.XXXXXX")
 config=$tmp/config
 run=$tmp/run
 mkdir -p "$config"
 cp -a "$root/config/." "$config/"
+sed -i "s/^request_ms = .*/request_ms = 30000/" "$config/cluster.toml"
 
 seal_bytes=33554432
 max_append_bytes=33554432
@@ -27,7 +49,7 @@ cleanup() {
     status=$?
     trap - EXIT
     if ((status != 0)); then
-        echo "yottabyte-object: failed; recent process stderr:" >&2
+        echo "$label: failed; recent process stderr:" >&2
         for log in "$run"/*/stderr.log; do
             [[ -f $log ]] || continue
             echo "--- $log" >&2
@@ -36,6 +58,9 @@ cleanup() {
     fi
     "$root/scripts/stop-laws" --run-dir "$run" --clean >/dev/null 2>&1 || true
     rm -rf "$tmp"
+    if [[ -n ${YOTTA_STATUS_FILE:-} ]]; then
+        printf '%s\n' "$status" > "$YOTTA_STATUS_FILE"
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -44,7 +69,7 @@ trap cleanup EXIT
 laws=$root/target/release/laws
 cluster=$run/cluster-effective.toml
 
-echo "yottabyte-object: waiting for every SN's first staging area"
+echo "$label: waiting for every SN's first staging area"
 deadline=$((SECONDS + 180))
 while true; do
     all_stages_ready=yes
@@ -60,7 +85,7 @@ while true; do
     done
     [[ $all_stages_ready == yes ]] && break
     if ((SECONDS >= deadline)); then
-        echo "yottabyte-object: timed out waiting for all SN staging-area readiness logs" >&2
+        echo "$label: timed out waiting for all SN staging-area readiness logs" >&2
         exit 1
     fi
     sleep 0.2
@@ -106,12 +131,12 @@ print("\n".join(found))
 PYGEN
 )
 (( ${#concat_names[@]} == 28 )) || { echo "could not generate same-DN concat names" >&2; exit 1; }
-echo "yottabyte-object: appending 64 all-zero 32 MiB blocks"
+echo "$label: appending 64 all-zero 32 MiB blocks"
 for ((i = 0; i < 64; i++)); do
     "$laws" --config "$cluster" append-block "$path" \
         --file "$block" --framing fixed:262144 --records 128 >/dev/null
     if (((i + 1) % 8 == 0)); then
-        echo "yottabyte-object: appended $((i + 1)) of 64 blocks"
+        echo "$label: appended $((i + 1)) of 64 blocks"
     fi
 done
 "$laws" --config "$cluster" seal "$path" >/dev/null
@@ -120,6 +145,7 @@ printf '%s\n' "$extent_info"
 python3 -c '
 import re, sys
 text = sys.argv[1]
+label = sys.argv[2]
 stream_rows = [line for line in text.splitlines() if line.lstrip().startswith("stream ")]
 assert len(stream_rows) == 1, "expected exactly one stream row"
 stream = re.search(r"\b(\d+) records, (\d+) extents, (\d+) bytes, (\d+) stored", stream_rows[0])
@@ -136,8 +162,8 @@ assert logical == 1 << 31, logical
 assert extent_records == 8192, extent_records
 assert 0 < extent_stored < (1 << 25), extent_stored
 assert stored == extent_stored, (stored, extent_stored)
-print("yottabyte-object: verified one extent, 8192 records, 2^31 logical bytes, and compressed size below 2^25")
-' "$extent_info"
+print(f"{label}: verified one extent, 8192 records, 2^31 logical bytes, and compressed size below 2^25")
+' "$extent_info" "$label"
 
 # Phase one repeatedly concatenates two sealed streams on the same SN ring.
 # While their combined extent count is below per_stream, DN creates one new
@@ -148,7 +174,7 @@ for ((i = 1; i <= 25; i++)); do
     "$laws" --config "$cluster" concat "$next" "$current" "$current" >/dev/null
     current=$next
     if (((i % 5) == 0)); then
-        echo "yottabyte-object: built stream with 2^$i extent references"
+        echo "$label: built stream with 2^$i extent references"
     fi
 done
 
@@ -157,8 +183,11 @@ printf '%s\n' "$stream_info"
 python3 -c '
 import re, sys
 text = sys.argv[1]
+label = sys.argv[2]
 rows = [line for line in text.splitlines() if line.lstrip().startswith("stream ")]
 assert len(rows) == 1, "expected one stream row, got " + str(len(rows))
+stream_count = re.search(r"\b(\d+) streams? described\b", text)
+assert stream_count and int(stream_count.group(1)) == 1, "expected exactly one stream in the object"
 match = re.search(r"\b(\d+) records, (\d+) extents, (\d+) bytes, (\d+) stored", rows[0])
 assert match, "missing stream totals"
 records, extents, logical, stored = map(int, match.groups())
@@ -166,8 +195,27 @@ assert records == 1 << 38, records
 assert extents == 1 << 25, extents
 assert logical == 1 << 56, logical
 assert stored < (1 << 50), stored
-print("yottabyte-object: verified stream has 2^25 extent references, 2^38 records, and 2^56 logical bytes")
-' "$stream_info"
+print(f"{label}: verified stream has 2^25 extent references, 2^38 records, and 2^56 logical bytes")
+' "$stream_info" "$label"
+
+if [[ $stream_only == yes ]]; then
+    extent_id=$(python3 -c '
+import re, sys
+for line in sys.stdin:
+    if line.lstrip().startswith("extent "):
+        match = re.match(r"\s*extent\s+(\d+)\b", line)
+        if not match:
+            raise SystemExit("could not parse the seed ExtentId")
+        print(match.group(1))
+        break
+else:
+    raise SystemExit("ObjectInfo did not return the seed extent")
+' <<<"$extent_info")
+    YOTTA_CONFIG="$cluster" YOTTA_OBJECT="$current" YOTTA_EXTENT_ID="$extent_id" \
+        cargo test --release -p delawson-laws --test yottabyte_info -- --ignored --nocapture
+    echo "$label: stopped with one object containing one stream of 2^25 extent references"
+    exit 0
+fi
 
 concat_repeated() {
     local destination=$1
@@ -191,7 +239,7 @@ PY
 object1=${concat_names[25]}
 object2=${concat_names[26]}
 object3=${concat_names[27]}
-echo "yottabyte-object: concatenating 1,024, then 1,024, then 32 copies"
+echo "$label: concatenating 1,024, then 1,024, then 32 copies"
 concat_repeated "$object1" "$current" 1024
 concat_repeated "$object2" "$object1" 1024
 concat_repeated "$object3" "$object2" 32

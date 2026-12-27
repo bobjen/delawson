@@ -259,8 +259,14 @@ impl<K: Eq + Hash, R: Default> Extras<K, R> {
     pub fn get(&self, key: &K) -> Option<&Extra<R>> {
         self.0.get(key)
     }
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut Extra<R>> {
+        self.0.get_mut(key)
+    }
     pub fn iter(&self) -> impl Iterator<Item = (&K, &Extra<R>)> {
         self.0.iter()
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut Extra<R>)> {
+        self.0.iter_mut()
     }
     pub fn restore(&mut self, key: K, extra: Extra<R>) -> Option<Extra<R>> {
         self.0.insert(key, extra)

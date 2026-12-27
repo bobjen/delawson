@@ -24,12 +24,12 @@ use common::deletion::{
 use common::framing::Framing;
 use common::ids::{DnId, ExtentId, ObjectId, RangeId, SnId, StreamId};
 use common::info::{
-    AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, Listing, ObjectName,
-    PackedSlice, Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
+    AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, Listing, ListingStart,
+    ObjectName, PackedSlice, Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
 };
 use common::logw;
 use common::offset::{OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
-use common::range::{Detail, Want};
+use common::range::{Detail, Start, Want};
 use common::routing;
 use common::server::{self, Process, Reply, Service};
 use common::time::TimeSec;
@@ -93,7 +93,7 @@ type ConcatTotals = Vec<(String, StreamName, Totals)>;
 struct ExtentAsk {
     row: usize,
     name: StreamName,
-    from: SRoff,
+    from: ListingStart,
 }
 
 const BATCH_ANSWERS: u64 = Detail::Streams.bit() | Detail::Counts.bit();
@@ -153,10 +153,58 @@ fn detailed(
     }
 
     let total = StreamId::of_number(object.streams.len() as u64).expect("object stream count fits");
-    let from = want.from.object_record().unwrap_or(ORoff::ZERO);
-    // Streams are in record order, so the first to describe is the last one starting
-    // at or before `from` — the same rule a read uses to pick a stream.
-    let first = object.streams_from(table).filter(|(at, _)| *at <= from).count().saturating_sub(1);
+    let (first, extent_from) = match want.from {
+        Start::Record(from) => {
+            // Streams are in record order, so the first to describe is the last one
+            // starting at or before `from` — the same rule a read uses to pick a stream.
+            let first =
+                object.streams_from(table).filter(|(at, _)| *at <= from).count().saturating_sub(1);
+            let extent_from = object.streams_from(table).nth(first).map_or(
+                ListingStart::Record(SRoff::ZERO),
+                |(at, _)| {
+                    let local = stream_start(from, at);
+                    let local = object.packed.map_or(local, |slice| {
+                        slice
+                            .stream_record_offset
+                            .plus(local)
+                            .expect("packed stream record position fits")
+                    });
+                    ListingStart::Record(local)
+                },
+            );
+            (first, extent_from)
+        }
+        Start::Logical(offset) => {
+            if let Some(slice) = object.packed {
+                // A packed object occupies one extent. Its logical start is inside
+                // that slice, while SN indexes the containing extent by stream record.
+                (0, ListingStart::Record(slice.stream_record_offset))
+            } else {
+                let mut base = 0u64;
+                let mut first = 0;
+                let mut local = offset.number();
+                for (index, (_, held)) in object.streams_from(table).enumerate() {
+                    if offset.number() < base {
+                        break;
+                    }
+                    first = index;
+                    local = offset.number() - base;
+                    let length =
+                        visible_totals(object.framing, held.totals(), held.records).logical;
+                    if length.is_none() {
+                        break;
+                    }
+                    let Some(end) = base.checked_add(length.number()) else { break };
+                    if offset.number() < end {
+                        break;
+                    }
+                    base = end;
+                }
+                (first, ListingStart::Logical(SLoff::new(local)))
+            }
+        }
+        Start::RecordThen(_, _) => unreachable!("unsupported ObjectInfo start passed validation"),
+    };
 
     // One entry for the object, then one per stream, against whichever cap is smaller.
     let cap = match want.limit {
@@ -235,6 +283,7 @@ fn detailed(
         shape,
         head: args,
         rows,
+        from: extent_from,
         hide_rows: counts_only,
         instances: want.wants(Detail::Instances),
     })
@@ -245,6 +294,8 @@ struct Levelled {
     shape: Shape,
     head: Vec<Arg>,
     rows: Vec<StreamRow>,
+    /// The selected first stream's local start; subsequent streams begin at zero.
+    from: ListingStart,
     hide_rows: bool,
     instances: bool,
 }
@@ -1465,6 +1516,7 @@ fn arrived(gather: &Arc<Mutex<Gather>>, asked: &[ExtentAsk], answer: Resp) {
         shape: held.shape.clone(),
         head: std::mem::take(&mut held.head),
         rows: std::mem::take(&mut held.rows),
+        from: ListingStart::Record(SRoff::ZERO),
         hide_rows: held.hide_rows,
         instances: held.instances,
     };
@@ -1478,10 +1530,30 @@ fn extent_asks(range: RangeId, rows: &[StreamRow], from: ORoff) -> HashMap<SnId,
         groups.entry(row.sn).or_default().push(ExtentAsk {
             row: at,
             name: StreamName { range, stream: row.stream, created: row.created },
-            from: row
-                .stream_record_offset
-                .plus(stream_start(from, row.first_record))
-                .expect("stream record offset fits"),
+            from: ListingStart::Record(
+                row.stream_record_offset
+                    .plus(stream_start(from, row.first_record))
+                    .expect("stream record offset fits"),
+            ),
+        });
+    }
+    groups
+}
+
+/// The first returned stream starts at the selected object position; subsequent
+/// streams start at zero. `detailed` already converted the first start to stream
+/// coordinates.
+fn extent_asks_from(
+    range: RangeId,
+    rows: &[StreamRow],
+    first_from: ListingStart,
+) -> HashMap<SnId, Vec<ExtentAsk>> {
+    let mut groups: HashMap<SnId, Vec<ExtentAsk>> = HashMap::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        groups.entry(row.sn).or_default().push(ExtentAsk {
+            row: row_index,
+            name: StreamName { range, stream: row.stream, created: row.created },
+            from: if row_index == 0 { first_from } else { ListingStart::Record(SRoff::ZERO) },
         });
     }
     groups
@@ -2911,8 +2983,12 @@ impl DN {
             return self.concat_objects(process, &request, reply, known);
         };
         let mut payload = StructWriter::new();
-        common::info::Listing { limit: 0, instances: true, at: vec![(stream, SRoff::ZERO)] }
-            .write_payload(&mut payload);
+        common::info::Listing {
+            limit: 0,
+            instances: true,
+            at: vec![(stream, ListingStart::Record(SRoff::ZERO))],
+        }
+        .write_payload(&mut payload);
         let ask = Req::new(Op::ListExtents).structure(payload);
         let dn = Arc::clone(self);
         let identity = format!("SN{sn}");
@@ -5030,6 +5106,16 @@ impl DN {
                 {
                     return Some(Err(Resp::error(Status::NotFound, "object is deleted")));
                 }
+                if want.wants(Detail::Extents)
+                    && matches!(want.from, Start::Logical(_))
+                    && object.packed.is_none()
+                    && object.framing.overhead() != 0
+                {
+                    return Some(Err(Resp::error(
+                        Status::Unimplemented,
+                        "logical-offset extent lookup currently requires zero-overhead framing",
+                    )));
+                }
                 match describe_at(object, streams, self.mine, self.dn, record, &want, limit) {
                     Some(answering) => Some(Ok(answering)),
                     None if object.append_blocked() => None,
@@ -5076,7 +5162,6 @@ impl DN {
             Ok(Answering::Levelled(levelled)) if want.wants(Detail::Extents) => self.spread(
                 process,
                 levelled,
-                want.from.object_record().expect("validated record start"),
                 limit.min(if want.limit == 0 { limit } else { want.limit }),
                 include,
                 reply,
@@ -5098,16 +5183,15 @@ impl DN {
         self: &Arc<Self>,
         process: &Arc<Process>,
         levelled: Levelled,
-        from: ORoff,
         limit: u64,
         include: bool,
         reply: Respond,
     ) {
-        // Group by SN, keeping each stream's record to start from.
+        // Group by SN, keeping each stream's local start position.
         // ⚠️ The whole name per stream, not the id: the SN keys streams by
         // `(RangeId, StreamId, CreateSec)` (#109), and the DN is what holds all three.
         // The DN's own range, which it already holds — see `DN::mine`.
-        let by_sn = extent_asks(self.mine, &levelled.rows, from);
+        let by_sn = extent_asks_from(self.mine, &levelled.rows, levelled.from);
         if by_sn.is_empty() {
             return reply.send(Resp::from_args(Status::Ok, levelled.args()).id(0));
         }
@@ -5211,6 +5295,12 @@ impl DN {
         let beyond = want.beyond(BATCH_ANSWERS);
         if beyond.is_empty() {
             return reply.send(self.info_many(request));
+        }
+        if matches!(want.from, Start::Logical(_)) {
+            return reply.send(Resp::error(
+                Status::Unimplemented,
+                "batch-object-info logical-offset extent lookup is not supported yet",
+            ));
         }
 
         let limit = if want.limit == 0 {
@@ -6178,6 +6268,7 @@ fn merge_batch_info(args: Vec<Arg>, runs: &[Option<ExtentReply>], limit: u64) ->
                     shape,
                     head: described.map_or_else(Described::missing, |row| row.args()),
                     rows,
+                    from: ListingStart::Record(SRoff::ZERO),
                     hide_rows: false,
                     instances: false,
                 },
@@ -7777,7 +7868,7 @@ mod tests {
             stream: StreamId::new(7),
             created: TimeSec::new(500),
         };
-        let asked = [ExtentAsk { row: 0, name, from: SRoff::ZERO }];
+        let asked = [ExtentAsk { row: 0, name, from: ListingStart::Record(SRoff::ZERO) }];
         let answer =
             pending_stream_answer(Resp::error(Status::NotFound, format!("no {name}")), &asked);
         assert_eq!(answer.status, Status::NotFound);
@@ -7851,7 +7942,7 @@ mod tests {
         run.next = SRoff::NONE;
         let from = base.plus(ORoff::from_stream(extent.first_record)).unwrap();
         let groups = extent_asks(RangeId::FIRST, &summary.rows, from);
-        assert_eq!(groups[&summary.rows[0].sn][0].from, extent.first_record);
+        assert_eq!(groups[&summary.rows[0].sn][0].from, ListingStart::Record(extent.first_record));
         let runs = vec![Some((run, vec![extent.clone()]))];
         let args = merge_object_info(summary, &runs, 3);
         let (shape, rows) = summary_contents(&args);

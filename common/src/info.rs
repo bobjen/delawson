@@ -661,7 +661,7 @@ impl StreamRow {
     }
 
     pub fn arg(&self) -> Arg {
-        let mut payload = StructWriter::with_capacity(7 * 8 + 2 * 4);
+        let mut payload = StructWriter::with_capacity(6 * 8 + 2 * 4);
         payload.stream_id(self.stream);
         payload.sn_id(self.sn);
         payload.oroff(self.first_record);
@@ -939,12 +939,42 @@ pub struct Listing {
     pub limit: u64,
     /// Whether extent rows should include their `(EnId, DiskId)` instance lists.
     pub instances: bool,
-    /// `(name, first stream-local record to describe from)`, in order.
+    /// `(name, stream-local start position to describe from)`, in order.
     ///
     /// ⚠️ **A whole name per stream, not an id against one shared range.** A batch may
     /// name streams of different ranges — and once ranges split and move (#75) it routinely
     /// will — so the range travels with each entry rather than once at the front.
-    pub at: Vec<(StreamName, SRoff)>,
+    pub at: Vec<(StreamName, ListingStart)>,
+}
+
+/// A start position for listing one stream's extents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingStart {
+    Record(SRoff),
+    Logical(SLoff),
+}
+
+impl ListingStart {
+    fn write(self, payload: &mut StructWriter) {
+        match self {
+            ListingStart::Record(record) => {
+                payload.number_u8(0);
+                payload.sroff(record);
+            }
+            ListingStart::Logical(offset) => {
+                payload.number_u8(1);
+                payload.sloff(offset);
+            }
+        }
+    }
+
+    fn read(payload: &mut StructReader<'_>) -> Result<Self> {
+        match payload.number_u8()? {
+            0 => Ok(ListingStart::Record(payload.sroff()?)),
+            1 => Ok(ListingStart::Logical(payload.sloff()?)),
+            other => Err(Error::new(format!("unknown stream-listing start kind {other}"))),
+        }
+    }
 }
 
 impl Listing {
@@ -956,7 +986,7 @@ impl Listing {
             payload.number_u64(name.range.get());
             payload.number_u32(name.stream.get());
             payload.number_u64(name.created.number());
-            payload.sroff(*from);
+            from.write(payload);
         }
     }
 
@@ -972,7 +1002,7 @@ impl Listing {
                     stream: StreamId::new(payload.number_u32()?),
                     created: TimeSec::new(payload.number_u64()?),
                 },
-                payload.sroff()?,
+                ListingStart::read(payload)?,
             ));
         }
         Ok(Listing { limit, instances, at })
@@ -1040,6 +1070,39 @@ impl ExtentRun {
 mod tests {
     use super::*;
     use crate::wire::Req;
+
+    #[test]
+    fn listing_starts_preserve_record_and_logical_positions() {
+        let listing = Listing {
+            limit: 9,
+            instances: true,
+            at: vec![
+                (
+                    StreamName {
+                        range: RangeId::new(2),
+                        stream: StreamId::new(17),
+                        created: TimeSec::new(1_000_000),
+                    },
+                    ListingStart::Record(SRoff::new(123)),
+                ),
+                (
+                    StreamName {
+                        range: RangeId::new(2),
+                        stream: StreamId::new(18),
+                        created: TimeSec::new(1_000_001),
+                    },
+                    ListingStart::Logical(SLoff::new(1 << 55)),
+                ),
+            ],
+        };
+        let mut payload = StructWriter::new();
+        listing.write_payload(&mut payload);
+        let request = Req::new(Op::ListExtents).structure(payload);
+        let (mut payload, rest) = structure(&request.args(), Op::ListExtents, "listing").unwrap();
+        assert_eq!(Listing::read_payload(&mut payload).unwrap(), listing);
+        assert!(rest.is_empty());
+        payload.done().unwrap();
+    }
 
     #[test]
     fn append_flags_are_one_shared_set_and_old_payloads_default_to_none() {

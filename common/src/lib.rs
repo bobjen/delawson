@@ -23,6 +23,7 @@ pub mod offset;
 pub mod peer;
 pub mod placement;
 pub mod range;
+pub mod reference_tree;
 pub mod registry;
 pub mod retry;
 pub mod ring;
