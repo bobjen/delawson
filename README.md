@@ -156,6 +156,7 @@ On a single 16-core machine running all processes, batch empty object creation c
 object info can do 83K/sec, and batch object info can do 525K/sec. That's parallel throughput,
 not serial. 1-byte object creation/seal is currently 10K/sec, 10KB incompressible objects 
 are 5K/sec (50MB/sec logical), 1MB all-zero objects (very compressible) are 4K/sec (4GB/sec logical).
+ObjectInfo by random logical offset or record number in a yottabyte object was 80K/sec.
 
 ```sh
 scripts/start-laws              # build debug, start every process in the roster
