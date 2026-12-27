@@ -3628,9 +3628,10 @@ impl SNState {
             .map_err(|error| Error::new(format!("get segmented-buffer pool: {error}")))?;
         let stream_map = StreamTable::with_buckets(chunks, MAX_STREAMS, stream_buckets)
             .map_err(|error| Error::new(format!("reserve SN stream table: {error}")))?;
-        let tree_nodes = (max_extents.div_ceil(1 << common::reference_tree::SN_MAX_LEAF_REFS_LOG2))
-            .saturating_mul(2)
-            .max(32_768);
+        let tree_nodes = (max_extents
+            .div_ceil(common::reference_tree::REFERENCE_LEAF_CAPACITY as u32))
+        .saturating_mul(2)
+        .max(32_768);
         let reference_tree_pool = ReferenceTreePool::new(tree_nodes)
             .map_err(|error| Error::new(format!("reserve SN stream reference trees: {error}")))?;
         let extent_table = ExtentTable::new(max_extents)
