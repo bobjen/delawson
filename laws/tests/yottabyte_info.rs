@@ -14,10 +14,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const EXTENTS: u64 = 1 << 25;
+const STREAM_REFERENCES: u64 = 1 << 25;
 const RECORDS_PER_EXTENT: u64 = 1 << 13;
 const LOGICAL_PER_EXTENT: u64 = 1 << 31;
 const RECORDS: u64 = EXTENTS * RECORDS_PER_EXTENT;
 const LOGICAL: u64 = EXTENTS * LOGICAL_PER_EXTENT;
+const FULL_OBJECT_RECORDS: u64 = STREAM_REFERENCES * RECORDS;
 const DEFAULT_LOOKUPS: usize = 10_000;
 const DEFAULT_PIPELINE: usize = 256;
 
@@ -35,6 +37,7 @@ fn time_random_object_info_lookups_by_logical_and_record() {
 
     let cluster = ClusterConfig::load(Path::new(&config_path)).expect("load cluster config");
     let timeout = cluster.timeouts.request_ms.to_duration().expect("request timeout");
+    let full_object = std::env::var_os("YOTTA_FULL_OBJECT").is_some();
     let lookups = std::env::var("YOTTA_LOOKUPS")
         .map(|value| value.parse().expect("YOTTA_LOOKUPS must be an integer"))
         .unwrap_or(DEFAULT_LOOKUPS);
@@ -52,8 +55,12 @@ fn time_random_object_info_lookups_by_logical_and_record() {
     let peer = connect_peer(&cluster, &fe, timeout);
 
     let mut rng = Rng::from_seed(0x796f_7474_6162_7974);
-    let logical: Vec<_> = (0..lookups).map(|_| rng.next_u64() % LOGICAL).collect();
-    let records: Vec<_> = (0..lookups).map(|_| rng.next_u64() % RECORDS).collect();
+    let logical_limit = if full_object { u64::MAX } else { LOGICAL };
+    let record_limit = if full_object { FULL_OBJECT_RECORDS } else { RECORDS };
+    let logical: Vec<_> = (0..lookups).map(|_| rng.next_u64() % logical_limit).collect();
+    let records: Vec<_> = (0..lookups).map(|_| rng.next_u64() % record_limit).collect();
+    let sn_logical: Vec<_> = logical.iter().map(|offset| *offset % LOGICAL).collect();
+    let sn_records: Vec<_> = records.iter().map(|record| *record % RECORDS).collect();
     let logical_requests: Vec<_> = logical
         .iter()
         .map(|offset| object_info_request(&object_path, Start::Logical(OLoff::new(*offset)), true))
@@ -97,13 +104,19 @@ fn time_random_object_info_lookups_by_logical_and_record() {
     let sn_logical_requests: Vec<_> = logical
         .iter()
         .map(|offset| {
-            list_extents_request(described.stream, ListingStart::Logical(SLoff::new(*offset)))
+            list_extents_request(
+                described.stream,
+                ListingStart::Logical(SLoff::new(*offset % LOGICAL)),
+            )
         })
         .collect();
     let sn_record_requests: Vec<_> = records
         .iter()
         .map(|record| {
-            list_extents_request(described.stream, ListingStart::Record(SRoff::new(*record)))
+            list_extents_request(
+                described.stream,
+                ListingStart::Record(SRoff::new(*record % RECORDS)),
+            )
         })
         .collect();
 
@@ -112,7 +125,7 @@ fn time_random_object_info_lookups_by_logical_and_record() {
     time_and_verify_sn(
         &sn,
         "SN only, logical offset",
-        &logical,
+        &sn_logical,
         &sn_logical_requests,
         true,
         expected_extent,
@@ -122,7 +135,7 @@ fn time_random_object_info_lookups_by_logical_and_record() {
     time_and_verify_sn(
         &sn,
         "SN only, record number",
-        &records,
+        &sn_records,
         &sn_record_requests,
         false,
         expected_extent,
@@ -185,9 +198,8 @@ fn lookup_address(cluster: &ClusterConfig, identity: &str, timeout: Duration) ->
 }
 
 fn object_info_request(path: &str, from: Start, extents: bool) -> Req {
-    let mut want = Want { detail: 0, limit: 3, from, ..Want::plain() }
-        .with(Detail::Streams)
-        .with(Detail::Counts);
+    let mut want = Want { detail: 0, limit: if extents { 3 } else { 2 }, from, ..Want::plain() }
+        .with(Detail::Streams);
     if extents {
         want = want.with(Detail::Extents);
     }
@@ -255,7 +267,6 @@ fn time_and_verify_dn(
     for response in responses {
         assert_eq!(response.status, Status::Ok, "{label}: {:?}", response.message());
         let (shape, rest) = Shape::of_args(response.args()).expect("decode DN-only shape");
-        assert_eq!(shape.streams.get(), 1, "DN object stream count");
         assert_eq!(shape.given.get(), 1, "DN stream rows returned");
         let (_, rest) = Described::of_args(rest).expect("decode DN-only object");
         let (_, rest) = StreamRow::of_args(rest).expect("decode DN-only stream");
@@ -340,18 +351,19 @@ fn send_and_collect(
 
 fn verify_response(args: &[common::Arg], expected_extent: ExtentId, expected_first_record: u64) {
     let (shape, rest) = Shape::of_args(args).expect("decode ObjectInfo shape");
-    assert_eq!(shape.streams.get(), 1, "object stream count");
     assert_eq!(shape.given.get(), 1, "stream rows returned");
-    assert_eq!(shape.extents.number(), EXTENTS, "object extent count");
-    assert_eq!(shape.records, ORoff::new(RECORDS), "object record count");
-    assert_eq!(shape.logical, OLoff::new(LOGICAL), "object logical length");
     assert_eq!(shape.entries, 3, "object, stream, and selected extent rows");
 
     let (object, rest) = Described::of_args(rest).expect("decode described object");
     let object = object.expect("object exists");
     assert!(object.packed.is_none(), "large object is not a packed slice");
     let (stream, rest) = StreamRow::of_args(rest).expect("decode stream row");
-    assert_eq!(stream.first_record, ORoff::ZERO, "the sole stream starts at record zero");
+    let expected_stream_first_record = expected_first_record / RECORDS * RECORDS;
+    assert_eq!(
+        stream.first_record,
+        ORoff::new(expected_stream_first_record),
+        "selected stream starts at the expected object record"
+    );
     assert_eq!(stream.records, SRoff::new(RECORDS), "stream record count");
     assert_eq!(stream.totals.extents.get(), EXTENTS as u32, "stream extent count");
     assert_eq!(stream.totals.logical, SLoff::new(LOGICAL), "stream logical length");
@@ -366,7 +378,7 @@ fn verify_response(args: &[common::Arg], expected_extent: ExtentId, expected_fir
     assert_eq!(extent.sn, stream.sn, "extent belongs to the described stream's SN");
     assert_eq!(
         extent.first_record,
-        SRoff::new(expected_first_record),
+        SRoff::new(expected_first_record - expected_stream_first_record),
         "selected extent record position"
     );
     assert_eq!(extent.records, ERoff::new(RECORDS_PER_EXTENT as u32), "records per extent");

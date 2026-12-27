@@ -25,7 +25,7 @@ use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, S
 use common::info::{ExtentRow, ExtentRun, Listing, ListingStart, StreamDone, StreamName, Totals};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::range::Filled;
-use common::reference_tree::{ExtentRefs, ReferenceTreePool};
+use common::reference_tree::{ExtentRefs, SnReferenceTreePool as ReferenceTreePool};
 use common::scn::Scn;
 use common::server::{self, Process, Reply, Service};
 use common::time::{TimeIntSec64, TimeSec};
@@ -3628,7 +3628,7 @@ impl SNState {
             .map_err(|error| Error::new(format!("get segmented-buffer pool: {error}")))?;
         let stream_map = StreamTable::with_buckets(chunks, MAX_STREAMS, stream_buckets)
             .map_err(|error| Error::new(format!("reserve SN stream table: {error}")))?;
-        let tree_nodes = (max_extents.div_ceil(1 << common::reference_tree::MAX_LEAF_REFS_LOG2))
+        let tree_nodes = (max_extents.div_ceil(1 << common::reference_tree::SN_MAX_LEAF_REFS_LOG2))
             .saturating_mul(2)
             .max(32_768);
         let reference_tree_pool = ReferenceTreePool::new(tree_nodes)

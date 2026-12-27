@@ -1213,7 +1213,7 @@ fn write_stream(
     file: &mut impl Write,
     stream: &SnStream,
     extra: Option<&Extra<StreamExtra>>,
-    pool: &common::reference_tree::ReferenceTreePool,
+    pool: &common::reference_tree::SnReferenceTreePool,
 ) -> Result<()> {
     write_piece(file, &stream_head(stream, extra)?)?;
     let mut ids = Vec::with_capacity(REF_CHUNK);
@@ -2244,7 +2244,7 @@ fn read_u64_left(file: &mut impl Read, left: &mut u64) -> Result<u64> {
 fn read_stream(
     file: &mut impl Read,
     left: &mut u64,
-    tree_pool: &common::reference_tree::ReferenceTreePool,
+    tree_pool: &common::reference_tree::SnReferenceTreePool,
     extents: &ExtentTable,
 ) -> Result<(SnStream, Option<(StreamName, Extra<StreamExtra>)>)> {
     let row: StreamHead = read_piece(file, left)?;

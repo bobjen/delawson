@@ -186,6 +186,9 @@ impl Flags {
     pub fn set_extra(&mut self) {
         self.0 |= Self::EXTRA;
     }
+    pub fn clear_extra(&mut self) {
+        self.0 &= !Self::EXTRA;
+    }
     pub fn soft_deleted(self) -> bool {
         self.0 & Self::SOFT_DELETED != 0
     }

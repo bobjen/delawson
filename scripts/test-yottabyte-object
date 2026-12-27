@@ -131,6 +131,7 @@ print("\n".join(found))
 PYGEN
 )
 (( ${#concat_names[@]} == 28 )) || { echo "could not generate same-DN concat names" >&2; exit 1; }
+creation_started_ns=$(date +%s%N)
 echo "$label: appending 64 all-zero 32 MiB blocks"
 for ((i = 0; i < 64; i++)); do
     "$laws" --config "$cluster" append-block "$path" \
@@ -266,3 +267,25 @@ assert stored == (1 << 64) - 2, stored
 print("yottabyte-object: verified 2^25 references to the data stream and 2^63 records")
 print("yottabyte-object: exact logical size is 2^81 bytes; ObjectInfo saturates byte totals at 2^64-2")
 ' "$object_info"
+
+creation_elapsed_ns=$(( $(date +%s%N) - creation_started_ns ))
+python3 - "$creation_elapsed_ns" <<'PYTIME'
+import sys
+print(f"yottabyte-object: full object creation took {int(sys.argv[1]) / 1_000_000_000:.3f} seconds")
+PYTIME
+
+extent_id=$(python3 -c '
+import re, sys
+for line in sys.stdin:
+    if line.lstrip().startswith("extent "):
+        match = re.match(r"\s*extent\s+(\d+)\b", line)
+        if not match:
+            raise SystemExit("could not parse the seed ExtentId")
+        print(match.group(1))
+        break
+else:
+    raise SystemExit("ObjectInfo did not return the seed extent")
+' <<<"$extent_info")
+YOTTA_CONFIG="$cluster" YOTTA_OBJECT="$object3" YOTTA_EXTENT_ID="$extent_id" \
+    YOTTA_FULL_OBJECT=1 YOTTA_LOOKUPS="${YOTTA_LOOKUPS:-100000}" \
+    cargo test --release -p delawson-laws --test yottabyte_info -- --ignored --nocapture

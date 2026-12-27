@@ -1,5 +1,5 @@
 //! DN application checkpoint codec.
-use super::{DNState, Object, Stream};
+use super::{DNState, Object, ObjectStreams, Stream, measure_object_stream};
 use common::deletion::{Extra, Extras, Flags, ReferenceCounts, SharedExtras};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, SnId, StreamId};
@@ -241,7 +241,7 @@ fn object_row(name: &str, object: &Object) -> ObjectRow {
     let (framing, width) = object.framing.wire();
     ObjectRow {
         name: name.to_owned(),
-        flags: object.deletion.bits(),
+        flags: object.streams.persisted_flags(object.deletion).bits(),
         purge_only: object.purge_only,
         id: object.id.number(),
         framing,
@@ -374,15 +374,25 @@ fn write_object_chunks(
                         return;
                     }
                     result = write_piece(&mut bytes, &object_row(name, object));
-                    for (chunk, streams) in object.streams.chunks(REF_CHUNK).enumerate() {
+                    for chunk in 0..object.streams.len().div_ceil(REF_CHUNK) {
                         if result.is_err() {
                             break;
                         }
+                        let first = chunk * REF_CHUNK;
+                        let end = (first + REF_CHUNK).min(object.streams.len());
                         let row = RefRow {
                             object: object.id.number(),
                             created: object.created.number(),
-                            at: (chunk * REF_CHUNK) as u64,
-                            streams: streams.iter().map(|stream| stream.number()).collect(),
+                            at: first as u64,
+                            streams: (first..end)
+                                .map(|index| {
+                                    object
+                                        .streams
+                                        .get(&state.reference_tree_pool, index)
+                                        .expect("object stream-reference index")
+                                        .number()
+                                })
+                                .collect(),
                         };
                         result = write_piece(&mut bytes, &row);
                     }
@@ -835,6 +845,7 @@ fn read_object(
     file: &mut impl Read,
     left: &mut u64,
     streams: &[Stream],
+    pool: &common::reference_tree::DnReferenceTreePool,
 ) -> Result<(Box<str>, Object)> {
     let row: ObjectRow = read_piece(file, left)?;
     let id = ObjectId::of_number(row.id)?;
@@ -883,13 +894,24 @@ fn read_object(
         }
     }
     let name = row.name.into_boxed_str();
+    let mut deletion = Flags::from_bits(row.flags)?;
+    let streams = ObjectStreams::from_ids(pool, references, |id| {
+        measure_object_stream(id, streams, framing)
+    })?;
+    // The shared EXTRA bit also marks the multi-stream sidecar. Keep it out of
+    // deletion accounting for a live object; retained-deletion extras are restored
+    // separately from the checkpoint's object-extra section.
+    if matches!(streams, ObjectStreams::Many(_)) && !deletion.soft_deleted() && !deletion.deleted()
+    {
+        deletion.clear_extra();
+    }
     let object = Object {
         retired_next: std::sync::atomic::AtomicU32::new(u32::MAX),
-        deletion: Flags::from_bits(row.flags)?,
+        deletion,
         purge_only: row.purge_only,
         id,
         framing,
-        streams: references,
+        streams,
         sealed: row.sealed,
         packed: if row.packed {
             Some(PackedSlice {
@@ -999,7 +1021,8 @@ fn read_objects(
                 )
                 .map_err(|_| Error::new("DN checkpoint bucket allocation failed"))?;
             for _ in 0..bucket_count {
-                let (name, object) = read_object(&mut input, &mut left, stream_table)?;
+                let (name, object) =
+                    read_object(&mut input, &mut left, stream_table, &state.reference_tree_pool)?;
                 keys.push(((object.id, object.created), object.deletion.extra()));
                 values.push((name, object));
             }
@@ -1084,19 +1107,19 @@ fn read_stream_extras(
     let mut counts = HashMap::<(StreamId, TimeSec), (u32, u32)>::new();
     let mut count_overflow = false;
     state.object_table.for_each(|object| {
-        for id in &object.streams {
+        object.streams.for_each(&state.reference_tree_pool, |id| {
             let Some(index) =
                 usize::try_from(id.get()).ok().filter(|index| *index < state.stream_table.len())
             else {
                 count_overflow = true;
-                continue;
+                return;
             };
             let stream = &state.stream_table[index];
-            if stream.id != *id {
+            if stream.id != id {
                 count_overflow = true;
-                continue;
+                return;
             }
-            let count = counts.entry((*id, stream.created)).or_default();
+            let count = counts.entry((id, stream.created)).or_default();
             if !object.deletion.soft_deleted() {
                 if let Some(value) = count.0.checked_add(1) {
                     count.0 = value
@@ -1111,7 +1134,7 @@ fn read_stream_extras(
                     count_overflow = true;
                 }
             }
-        }
+        });
     });
     if count_overflow {
         return Err(Error::new("DN stream reference count overflow or invalid reference"));
