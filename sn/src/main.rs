@@ -9312,8 +9312,15 @@ impl SN {
                 &process,
                 &seal,
                 Respond::new(move |answer| {
-                    if answer.status != Status::Ok && answer.status != Status::Sealed {
-                        reply.send(answer);
+                    if answer.status == Status::Sealed {
+                        return reply.send(answer);
+                    }
+                    if answer.status != Status::Ok {
+                        return reply.send(answer);
+                    }
+                    if answer.args().first().is_some_and(|placement| placement.op == Op::ExtentResp)
+                    {
+                        sn.append_intent_successor(onward, intent, answer, 8, reply);
                     } else {
                         sn.append_intent_resolve(onward, intent, 8, reply);
                     }
@@ -9338,10 +9345,52 @@ impl SN {
             done: Respond::new(move |answer| {
                 if answer.status != Status::Ok {
                     reply.send(answer);
+                } else if answer
+                    .args()
+                    .first()
+                    .is_some_and(|placement| placement.op == Op::ExtentResp)
+                {
+                    sn.append_intent_successor(onward, intent, answer, tries, reply);
                 } else {
                     sn.append_intent_resolve(onward, intent, tries, reply);
                 }
             }),
+        }
+    }
+
+    /// Use the extent carried by a completed seal if it is still the stream's open
+    /// tail. If another seal has already advanced the stream, resolve against the
+    /// current tail instead.
+    fn append_intent_successor(
+        self: &Arc<Self>,
+        process: Arc<Process>,
+        intent: AppendIntent,
+        answer: Resp,
+        tries: u32,
+        reply: Respond,
+    ) {
+        let placement = answer.args().first().expect("successor response has a placement");
+        let (extent, _, _, _, _, _) = match append_placement(placement) {
+            Ok(placement) => placement,
+            Err(error) => {
+                return reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
+        };
+        let is_current_open = {
+            let state = self.global_lock.read();
+            state.stream_map.get(&intent.stream).is_some_and(|stream| {
+                !stream.seal_in_progress()
+                    && stream.open_extent(&state.stream_extras, &state.extent_table) == Some(extent)
+                    && state
+                        .extent_table
+                        .get(extent.get() as usize)
+                        .is_some_and(|data| data.id == extent && !data.seal_in_progress())
+            })
+        };
+        if is_current_open {
+            self.append_intent_opened(process, intent, answer, tries, None, reply);
+        } else {
+            self.append_intent_resolve(process, intent, tries, reply);
         }
     }
 
@@ -10520,7 +10569,7 @@ impl SN {
     }
 
     fn seal(&self, process: &Process, request: &Req) -> Resp {
-        self.seal_with(process, request, true, |action, next_ids, name, id, first, next_error| {
+        self.seal_with(process, request, |action, next_ids, name, id, next_error| {
             let result = match next_ids {
                 Some(ids) => self.commit_ext_action(action, ids),
                 None => self.commit_action(action),
@@ -10530,7 +10579,7 @@ impl SN {
                 self.finish_extent_seal_gate(id, answer.clone());
                 return answer;
             }
-            let answer = self.seal_result(name, first, next_error);
+            let answer = self.seal_result(name, next_error);
             self.finish_extent_seal_gate(id, answer.clone());
             answer
         })
@@ -10541,36 +10590,31 @@ impl SN {
         let workers = process.worker_queue();
         let mut reply = Some(reply);
         let mut queued = false;
-        let answer = self.seal_with(
-            process,
-            request,
-            true,
-            |action, next_ids, name, id, first, next_error| {
-                queued = true;
-                let reply = reply.take().expect("seal-extent reply");
-                let result_sn = Arc::clone(&sn);
-                let done = move |result: Result<()>| {
-                    let answer = match result {
-                        Ok(()) => result_sn.seal_result(name, first, next_error),
-                        Err(error) => Resp::error(Status::Internal, error.to_string()),
-                    };
-                    result_sn.finish_extent_seal_gate(id, answer.clone());
-                    reply.send(answer);
+        let answer = self.seal_with(process, request, |action, next_ids, name, id, next_error| {
+            queued = true;
+            let reply = reply.take().expect("seal-extent reply");
+            let result_sn = Arc::clone(&sn);
+            let done = move |result: Result<()>| {
+                let answer = match result {
+                    Ok(()) => result_sn.seal_result(name, next_error),
+                    Err(error) => Resp::error(Status::Internal, error.to_string()),
                 };
-                match next_ids {
-                    Some(ids) => sn.submit_ext_action(workers, action, ids, done),
-                    None => sn.submit_action(workers, action, done),
-                }
-                Resp::ok()
-            },
-        );
+                result_sn.finish_extent_seal_gate(id, answer.clone());
+                reply.send(answer);
+            };
+            match next_ids {
+                Some(ids) => sn.submit_ext_action(workers, action, ids, done),
+                None => sn.submit_action(workers, action, done),
+            }
+            Resp::ok()
+        });
         if !queued {
             reply.expect("unanswered seal-extent reply").send(answer);
         }
     }
 
-    /// Record a completed prior extent without creating its successor. The append
-    /// that follows will reserve and write the successor before publishing it.
+    /// Seal a completed extent and publish its empty successor before waking any
+    /// appenders waiting for the seal.
     fn seal_before_append_async(
         self: &Arc<Self>,
         process: &Process,
@@ -10581,31 +10625,24 @@ impl SN {
         let workers = process.worker_queue();
         let mut reply = Some(reply);
         let mut queued = false;
-        let answer = self.seal_with(
-            process,
-            request,
-            false,
-            |action, next_ids, _name, id, _first, _next_error| {
-                queued = true;
-                let reply = reply.take().expect("seal-before-append reply");
-                let result_sn = Arc::clone(&sn);
-                let done = move |result: Result<()>| {
-                    let answer = match result {
-                        Ok(()) => Resp::ok(),
-                        Err(error) => Resp::error(Status::Internal, error.to_string()),
-                    };
-                    result_sn.finish_extent_seal_gate(id, answer.clone());
-                    reply.send(answer);
+        let answer = self.seal_with(process, request, |action, next_ids, name, id, next_error| {
+            queued = true;
+            let reply = reply.take().expect("seal-before-append reply");
+            let result_sn = Arc::clone(&sn);
+            let done = move |result: Result<()>| {
+                let answer = match result {
+                    Ok(()) => result_sn.seal_result(name, next_error),
+                    Err(error) => Resp::error(Status::Internal, error.to_string()),
                 };
-                match next_ids {
-                    Some(_) => done(Err(Error::new(
-                        "seal-before-append unexpectedly reserved a successor extent",
-                    ))),
-                    None => sn.submit_action(workers, action, done),
-                }
-                Resp::ok()
-            },
-        );
+                result_sn.finish_extent_seal_gate(id, answer.clone());
+                reply.send(answer);
+            };
+            match next_ids {
+                Some(ids) => sn.submit_ext_action(workers, action, ids, done),
+                None => sn.submit_action(workers, action, done),
+            }
+            Resp::ok()
+        });
         if !queued {
             reply.expect("unanswered seal-before-append reply").send(answer);
         }
@@ -10615,13 +10652,11 @@ impl SN {
         &self,
         process: &Process,
         request: &Req,
-        open_next: bool,
         finish: impl FnOnce(
             raft::Action,
             Option<PendingSlots>,
             StreamName,
             ExtentId,
-            SRoff,
             Option<String>,
         ) -> Resp,
     ) -> Resp {
@@ -10690,7 +10725,7 @@ impl SN {
             }
             Err(answer) => return answer,
         }
-        let (first, is_full) = {
+        let is_full = {
             let state = self.global_lock.read();
             let stream = &state.stream_map[&name];
             if stream.sealed_records.plus(SRoff::from_extent(came_to.records)).is_err() {
@@ -10698,15 +10733,16 @@ impl SN {
                 self.finish_extent_seal_gate(id, answer.clone());
                 return answer;
             }
-            let is_full = stream.sealed_len(&state.stream_extras, &state.extent_table) + 1
-                >= process.cluster.extents.per_stream;
-            (stream.sealed_records, is_full)
+            stream.sealed_len(&state.stream_extras, &state.extent_table) + 1
+                >= process.cluster.extents.per_stream
         };
 
         let mut next = None;
         let mut next_error = None;
         let mut next_ids = None;
-        if !is_full && open_next {
+        // Choose and reserve placement before proposing SnSeal, so the seal action
+        // installs the old extent's final totals and the new empty tail together.
+        if !is_full {
             match self.reserve_new_staged_extent() {
                 Ok((extent, ids)) => {
                     next_ids = Some(ids);
@@ -10746,10 +10782,10 @@ impl SN {
                 return answer;
             }
         };
-        finish(action, next_ids, name, id, first, next_error)
+        finish(action, next_ids, name, id, next_error)
     }
 
-    fn seal_result(&self, name: StreamName, first: SRoff, next_error: Option<String>) -> Resp {
+    fn seal_result(&self, name: StreamName, next_error: Option<String>) -> Resp {
         let state = self.global_lock.read();
         let Some(stream) = state.stream_map.get(&name) else {
             return Resp::error(Status::Internal, "Raft removed stream while sealing extent");
@@ -10769,7 +10805,7 @@ impl SN {
             Status::Ok,
             Self::extent_data_args_with_roster(
                 &state.extent_snapshot(open).expect("open extent has valid instance metadata"),
-                first,
+                stream.sealed_records,
                 &state.disk_roster,
             ),
         )
