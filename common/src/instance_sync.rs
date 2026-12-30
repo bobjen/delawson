@@ -12,11 +12,13 @@ use crate::time::TimeSec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstanceState {
     pub created: TimeSec,
+    /// Deletion bits are defined by `crate::deletion::Flags`.
     pub deletion: Flags,
     pub sealed: bool,
     pub logical: ELoff,
     pub compressed: ECoff,
     pub records: ERoff,
+    /// Instance status bits are defined in `crate::instance`.
     pub flags: u8,
 }
 

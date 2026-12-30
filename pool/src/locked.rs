@@ -447,14 +447,16 @@ mod tests {
     use std::collections::HashSet;
     use std::mem::MaybeUninit;
 
+    // FLAG GROUP: TestItem.flags
+    const VALID: u8 = 8;
+
     #[repr(C)]
     struct TestItem {
         link: u32,
+        /// Bit definitions are tagged `FLAG GROUP: TestItem.flags` above.
         flags: u8,
         bytes: [MaybeUninit<u8>; 8],
     }
-
-    const VALID: u8 = 8;
 
     // SAFETY: all fields are initialized before the pool exposes this item.
     unsafe impl PoolItem for TestItem {

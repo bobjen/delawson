@@ -288,10 +288,12 @@ pub const EXTENT_VERSION: u32 = 1;
 /// The constant difference between compressed user data length and physical block size.
 /// Plaintext Holds (12 bytes) + AEGIS-256X2 tag (16 bytes) + Encrypted Header (16 bytes: CRC u64 + Framing u32/u32).
 pub const APPEND_OVERHEAD: usize = 44;
+// FLAG GROUP: Extent.localflags
 const EXTENT_SEAL_IN_PROGRESS: u8 = 0x1;
 
 /// An extent instance held here.
 struct Extent {
+    /// Deletion bits are defined by `common::deletion::Flags`.
     deletion: common::deletion::Flags,
     sn_id: SnId,
     id: ExtentId,
@@ -302,8 +304,10 @@ struct Extent {
     /// Closed: no more appends, however much room is left.
     sealed: bool,
     /// Primary-local admission gate; omitted from journals and checkpoints.
+    /// Bit definitions are tagged `FLAG GROUP: Extent.localflags` near the module constants.
     localflags: Arc<AtomicU8>,
     /// EN-owned status of this local instance, including its local seal state.
+    /// Instance status bits are defined in `common::instance`.
     instance_flags: u8,
     /// Where the next append starts, in stored bytes.
     end: ECoff,
@@ -999,8 +1003,10 @@ struct ExtentState {
     stage_id: common::ids::StageId,
     created: TimeSec,
     updated: TimeSec,
+    /// Deletion bits are defined by `common::deletion::Flags`.
     deletion: common::deletion::Flags,
     sealed: bool,
+    /// Instance status bits are defined in `common::instance`.
     instance_flags: u8,
     open_record: bool,
     end: ECoff,

@@ -124,6 +124,7 @@ pub struct Pool<T: PoolItem, const ALIGN: usize> {
     max_blocks: u32,
     /// Reserved prefix; growth may advance this before new slots are initialized.
     next: AtomicU32,
+    /// Low bits hold the refill count; the high busy bit is `REFILL_BUSY` above.
     refill: AtomicU32,
     growth: Mutex<()>,
     random_probes: usize,

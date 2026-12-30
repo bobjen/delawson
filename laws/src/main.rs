@@ -469,7 +469,7 @@ enum Cmd {
         /// fresh names, so it picks one.
         #[arg(long, default_value_t = 1)]
         trial: usize,
-        /// Detail flags to request. Defaults to streams, extents, instances, and counts;
+        /// `common::range::Detail` bit flags to request. Defaults to streams, extents, instances, and counts;
         /// use `--flags 0` for the old plain object row.
         #[arg(long, default_value_t = BENCH_RICH_FLAGS)]
         flags: u64,

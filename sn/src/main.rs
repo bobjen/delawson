@@ -67,7 +67,9 @@ const SERVES: &[Op] = &[
 ];
 
 const STREAM_NAME_BYTES: usize = 20;
+// FLAG GROUP: SnStream.localflags
 const STREAM_SEAL_IN_PROGRESS: u8 = 0x1;
+// FLAG GROUP: Extent.localflags
 const EXTENT_SEAL_IN_PROGRESS: u8 = 0x1;
 
 fn stream_name(payload: &mut StructReader<'_>) -> common::Result<StreamName> {
@@ -99,6 +101,7 @@ struct SnStream {
     link: u32,
     /// Full key for chain lookup; live bucket chains are ordered by this name.
     name: StreamName,
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
     deletion: Flags,
     /// The SN that created this stream's extents, which is part of their name
     /// (§4.6.3) and what §7.3.3 requires key derivation to use — **the creating SN,
@@ -131,6 +134,7 @@ struct SnStream {
     sealed_stream: bool,
     /// Primary-local admission gate; it is deliberately absent from journals and
     /// checkpoints. The pending waiter list lives in `SNState::seal_gates`.
+    /// Bit definitions are tagged `FLAG GROUP: SnStream.localflags` near module constants.
     localflags: AtomicU8,
 }
 
@@ -451,10 +455,12 @@ type StagePool = pool::DelayedPool<Stage, { align_of::<Stage>() }>;
 #[repr(C)]
 #[derive(Debug)]
 struct Extent {
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
     deletion: Flags,
     /// Finalized independently of any stream that references this extent.
     sealed: bool,
     /// Primary-local admission gate, absent from Raft state and checkpoints.
+    /// Bit definitions are tagged `FLAG GROUP: Extent.localflags` near module constants.
     localflags: AtomicU8,
     logical: ELoff,
     compressed: ECoff,
@@ -467,6 +473,7 @@ struct Extent {
     /// Four common instances inline; overflow lives in this extent's EXTRA sidecar.
     /// Stage instance disks in primary-first order, so FE routes staged reads and appends to [0].
     disks: [SnDiskId; INLINE_EXTENT_INSTANCES],
+    /// Per-instance state bits are defined in `common::instance`.
     instance_flags: [u8; INLINE_EXTENT_INSTANCES],
     /// Total instance count, including any overflow instances.
     instance_count: u8,
@@ -478,6 +485,7 @@ struct Extent {
 
 struct ExtentInstances<'a> {
     disks: &'a [SnDiskId; INLINE_EXTENT_INSTANCES],
+    /// Per-instance state bits from `common::instance`, parallel to `disks`.
     flags: &'a [u8; INLINE_EXTENT_INSTANCES],
     inline_count: usize,
     inline_at: usize,
@@ -1245,11 +1253,13 @@ struct EnSyncExtent {
     updated: TimeSec,
     id: ExtentId,
     created: TimeSec,
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
     deletion: Flags,
     sealed: bool,
     logical: ELoff,
     compressed: ECoff,
     records: ERoff,
+    /// Per-instance state bits are defined in `common::instance`.
     instance_flags: u8,
 }
 
@@ -2007,6 +2017,7 @@ impl Drop for StageTable {
 /// Later lifecycle changes are separate Raft actions that update these flags.
 #[derive(Clone, Debug)]
 struct ExtentData {
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
     deletion: Flags,
     sealed: bool,
     logical: ELoff,
@@ -2025,7 +2036,7 @@ struct ExtentData {
     created: TimeSec,
     /// The **disks** holding its instances as indexes into the SN's disk table, primary first.
     disks: Vec<SnDiskId>,
-    /// Per-instance staged/final/corrupt bits, parallel to `disks`.
+    /// Per-instance state bits from `common::instance`, parallel to `disks`.
     instance_flags: Vec<u8>,
 }
 
@@ -2074,6 +2085,7 @@ struct SealCmd {
 /// An extent description in a Raft action. Disk indexes are local to each SN member,
 /// so the action carries the persistent `(EN, disk)` identity instead.
 struct ExtentRef {
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
     deletion: Flags,
     sealed: bool,
     logical: ELoff,
@@ -2083,6 +2095,7 @@ struct ExtentRef {
     records: ERoff,
     created: TimeSec,
     disks: Vec<(EnId, DiskId)>,
+    /// Per-instance state bits from `common::instance`, parallel to `disks`.
     instance_flags: Vec<u8>,
 }
 

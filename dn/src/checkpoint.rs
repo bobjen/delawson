@@ -77,6 +77,7 @@ impl codec::Wire for RangeMeta {
 
 struct StreamRow {
     id: u64,
+    /// Persisted stream deletion bits from `common::deletion::Flags`.
     flags: u8,
     records: u64,
     created: u64,
@@ -91,6 +92,8 @@ raft::wire_struct!(StreamRow, DnCkStream, {
 
 struct ObjectRow {
     name: String,
+    /// Persisted deletion and sidecar bits from `common::deletion::Flags`;
+    /// `ObjectStreams::persisted_flags` adds the sidecar bit when needed.
     flags: u8,
     purge_only: bool,
     id: u64,

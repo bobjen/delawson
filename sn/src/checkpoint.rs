@@ -548,6 +548,7 @@ raft::wire_struct!(ExtExtra, SnCkExtExtra, {until,soft,hard,max_retention});
 
 struct ExtentRow {
     id: u64,
+    /// Persisted extent deletion and sidecar bits from `common::deletion::Flags`.
     flags: u8,
     sealed: bool,
     logical: u64,
@@ -556,6 +557,7 @@ struct ExtentRow {
     created: u64,
     stage: u64,
     disks: Vec<DiskIndex>,
+    /// Per-instance status bits from `common::instance`, parallel to `disks`.
     instance_flags: Vec<u8>,
     extra: Option<ExtExtra>,
 }
@@ -585,6 +587,7 @@ struct StreamHead {
     range: u64,
     stream: u64,
     created: u64,
+    /// Persisted stream deletion and sidecar bits from `common::deletion::Flags`.
     flags: u8,
     creator: u64,
     sealed_len: u64,

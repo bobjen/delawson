@@ -196,12 +196,17 @@ pub enum Command {
     Members(MemberChange),
     CheckpointStart(MemberId),
 }
+// FLAG GROUP: EntryBuf.status
+const ENTRY_STATUS_WRITTEN: u8 = 0x1;
+const ENTRY_STATUS_DURABLE: u8 = 0x2;
+
 /// A single entry's encoded bytes, shared by journal I/O and apply work.
 #[derive(Debug)]
 pub struct EntryBuf {
     pub(crate) bytes: MessageBytes,
     pub(crate) depth: u8,
     pub(crate) lazy_actions: bool,
+    /// Completion bits are defined by the `FLAG GROUP: EntryBuf.status` constants above.
     status: AtomicU8,
 }
 impl EntryBuf {
@@ -209,16 +214,16 @@ impl EntryBuf {
         Self { bytes, depth, lazy_actions, status: AtomicU8::new(0) }
     }
     pub fn is_written(&self) -> bool {
-        self.status.load(Ordering::Acquire) & 1 != 0
+        self.status.load(Ordering::Acquire) & ENTRY_STATUS_WRITTEN != 0
     }
     pub fn is_durable(&self) -> bool {
-        self.status.load(Ordering::Acquire) & 2 != 0
+        self.status.load(Ordering::Acquire) & ENTRY_STATUS_DURABLE != 0
     }
     pub(crate) fn mark_written(&self) {
-        self.status.fetch_or(1, Ordering::Release);
+        self.status.fetch_or(ENTRY_STATUS_WRITTEN, Ordering::Release);
     }
     pub(crate) fn mark_durable(&self) {
-        self.status.fetch_or(3, Ordering::Release);
+        self.status.fetch_or(ENTRY_STATUS_WRITTEN | ENTRY_STATUS_DURABLE, Ordering::Release);
     }
 }
 

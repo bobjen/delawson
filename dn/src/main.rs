@@ -84,6 +84,7 @@ const SERVES: &[Op] = &[
 /// though the stream itself does not need to know the object's total.
 const OPEN_STREAM_RECORD_LIMIT: u64 = 3 * (1u64 << 62);
 const CREATE_REJECT_KEEP: u64 = 1 << 16;
+// FLAG GROUP: Object.localflags
 const APPEND_IN_PROGRESS: u8 = 0x1;
 const SEAL_IN_PROGRESS: u8 = 0x2;
 const OBJECT_BUSY: u8 = APPEND_IN_PROGRESS | SEAL_IN_PROGRESS;
@@ -838,6 +839,7 @@ impl<'a> Iterator for ObjectStreamIter<'a> {
 struct Object {
     /// Intrusive link used only while this ObjectId waits for delayed reuse.
     retired_next: AtomicU32,
+    /// Deletion bits are defined by `common::deletion::Flags`.
     deletion: Flags,
     /// Permanently skip the soft-delete interval when this object is deleted.
     purge_only: bool,
@@ -862,7 +864,8 @@ struct Object {
     /// A sealed object stored as a slice inside a shared, still-open stream.
     packed: Option<PackedSlice>,
     /// Transient flags, separate from persisted flags in deletion. Most objects
-    /// only have this zeroed byte; append coordination uses bit 0x1.
+    /// only have this zeroed byte. Bit definitions are tagged
+    /// `FLAG GROUP: Object.localflags` near the module constants.
     localflags: AtomicU8,
     keyed: bool,
     created: TimeSec,
@@ -1015,6 +1018,7 @@ struct Stream {
     /// ranges exist (#109).
     /// This word also carries the free-list link while the slot is not live.
     id: StreamId,
+    /// Deletion bits are defined by `common::deletion::Flags`.
     deletion: Flags,
     /// Records in it once sealed, and **`SRoff::NONE` while it is the one being appended to**.
     ///
