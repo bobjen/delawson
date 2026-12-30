@@ -4,7 +4,7 @@ use common::deletion::{Extra, Extras, Flags, ReferenceCounts, SharedExtras};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, SnId, StreamId};
 use common::info::PackedSlice;
-use common::offset::{ELoff, SCoff, SLoff, SRoff};
+use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::time::{TimeIntSec32, TimeSec};
 use common::{Error, Op, Result};
 use raft::codec;
@@ -916,9 +916,9 @@ fn read_object(
         packed: if row.packed {
             Some(PackedSlice {
                 stream_record_offset: SRoff::of_number(row.stream_record_offset)?,
-                records: SRoff::of_number(row.packed_records)?,
-                logical_length: SLoff::of_number(row.packed_logical)?,
-                compressed_length: SCoff::of_number(row.packed_compressed)?,
+                records: ERoff::of_number(row.packed_records)?,
+                logical_length: ELoff::of_number(row.packed_logical)?,
+                compressed_length: ECoff::of_number(row.packed_compressed)?,
                 extent: ExtentId::of_number(row.packed_extent)?,
                 extent_created: TimeSec::new(row.packed_extent_created),
                 extent_logical_offset: ELoff::of_number(row.extent_logical_offset)?,

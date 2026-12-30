@@ -53,9 +53,10 @@ pub struct Described {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedSlice {
     pub stream_record_offset: SRoff,
-    pub records: SRoff,
-    pub logical_length: SLoff,
-    pub compressed_length: SCoff,
+    /// These three measures belong to one extent, so they use its native widths.
+    pub records: ERoff,
+    pub logical_length: ELoff,
+    pub compressed_length: ECoff,
     pub extent: ExtentId,
     pub extent_created: TimeSec,
     /// The object's first logical byte within the backing EN extent. This is
@@ -66,9 +67,9 @@ pub struct PackedSlice {
 impl PackedSlice {
     pub fn write(self, payload: &mut StructWriter) {
         payload.sroff(self.stream_record_offset);
-        payload.sroff(self.records);
-        payload.sloff(self.logical_length);
-        payload.scoff(self.compressed_length);
+        payload.eroff(self.records);
+        payload.eloff(self.logical_length);
+        payload.ecoff(self.compressed_length);
         payload.extent_id(self.extent);
         payload.time_sec(self.extent_created);
         payload.eloff(self.extent_logical_offset);
@@ -77,9 +78,9 @@ impl PackedSlice {
     pub fn read(payload: &mut StructReader<'_>) -> Result<Self> {
         Ok(Self {
             stream_record_offset: payload.sroff()?,
-            records: payload.sroff()?,
-            logical_length: payload.sloff()?,
-            compressed_length: payload.scoff()?,
+            records: payload.eroff()?,
+            logical_length: payload.eloff()?,
+            compressed_length: payload.ecoff()?,
             extent: payload.extent_id()?,
             extent_created: payload.time_sec()?,
             extent_logical_offset: payload.eloff()?,
@@ -102,7 +103,7 @@ impl Described {
     }
 
     pub fn missing_arg() -> Arg {
-        let mut payload = StructWriter::with_capacity(7 * 8 + 3 * 4 + 2);
+        let mut payload = StructWriter::with_capacity(71);
         payload.number_u64(0);
         payload.number_u32(ObjectId::NONE.get());
         payload.number_u64(0);
@@ -125,7 +126,10 @@ impl Described {
 
     pub fn arg(&self) -> Arg {
         let (kind, width) = self.framing.wire();
-        let mut payload = StructWriter::with_capacity(7 * 8 + 3 * 4 + 2);
+        let capacity = 67
+            + if matches!(self.framing, Framing::Fixed(_)) { 4 } else { 0 }
+            + if self.packed.is_some() { 36 } else { 0 };
+        let mut payload = StructWriter::with_capacity(capacity);
         payload.range_id(self.object.range);
         payload.object_id(self.object.object);
         payload.time_sec(self.object.created);
@@ -136,7 +140,9 @@ impl Described {
         payload.sn_id(self.sn);
         payload.flag(self.keyed);
         payload.number_u8(kind);
-        payload.number_u32(width);
+        if let Framing::Fixed(_) = self.framing {
+            payload.number_u32(width);
+        }
         payload.oroff(self.first_record);
         payload.flag(self.packed.is_some());
         if let Some(packed) = self.packed {
@@ -164,7 +170,7 @@ impl Described {
             let sn = payload.sn_id()?;
             let keyed = payload.flag()?;
             let kind = payload.number_u8()?;
-            let width = payload.number_u32()?;
+            let width = if kind == 0 { payload.number_u32()? } else { 0 };
             let first_record = payload.oroff()?;
             let packed =
                 if payload.flag()? { Some(PackedSlice::read(&mut payload)?) } else { None };
@@ -255,6 +261,10 @@ impl InfoRange {
     }
 
     pub fn write(self, payload: &mut StructWriter) {
+        if self.is_full() {
+            payload.number_u8(3);
+            return;
+        }
         payload.number_u8(match self.metric {
             InfoMetric::Records => 0,
             InfoMetric::Logical => 1,
@@ -269,6 +279,7 @@ impl InfoRange {
             0 => InfoMetric::Records,
             1 => InfoMetric::Logical,
             2 => InfoMetric::Extents,
+            3 => return Ok(Self::full()),
             other => return Err(Error::new(format!("no object-info metric of kind {other}"))),
         };
         Ok(Self { metric, start: payload.number_u64()?, length: payload.number_u64()? })
@@ -306,8 +317,16 @@ impl InfoRange {
     }
 }
 
-/// Append the range for each name in a BatchInfo request.
-pub fn write_batch_ranges(ranges: &[InfoRange], payload: &mut StructWriter) {
+/// Append per-name ranges only when they differ from the shared range.
+pub fn write_batch_ranges(
+    ranges: &[InfoRange],
+    count: usize,
+    fallback: InfoRange,
+    payload: &mut StructWriter,
+) {
+    if ranges.len() == count && ranges.iter().all(|range| *range == fallback) {
+        return;
+    }
     payload.number_u64(ranges.len() as u64);
     for range in ranges {
         range.write(payload);
@@ -385,10 +404,9 @@ impl Shape {
     }
 
     pub fn arg(&self) -> Arg {
-        let mut payload = StructWriter::with_capacity(8 * 8);
-        // Preserve the existing 64-bit wire fields and UNKNOWN spelling.
-        payload.number_u64(if self.streams.is_none() { UNKNOWN } else { self.streams.number() });
-        payload.number_u64(self.given.number());
+        let mut payload = StructWriter::with_capacity(6 * 8 + 2 * 4);
+        payload.stream_id(self.streams);
+        payload.stream_id(self.given);
         payload.oeoff(self.extents);
         payload.number_u64(self.entries);
         payload.number_u64(self.next.number());
@@ -402,11 +420,8 @@ impl Shape {
         {
             let (mut payload, rest) = structure(args, Op::ShapeResp, "a shape")?;
             let shape = Shape {
-                streams: match payload.number_u64()? {
-                    UNKNOWN => StreamId::NONE,
-                    count => StreamId::of_number(count)?,
-                },
-                given: StreamId::of_number(payload.number_u64()?)?,
+                streams: payload.stream_id()?,
+                given: payload.stream_id()?,
                 extents: payload.oeoff()?,
                 entries: payload.number_u64()?,
                 next: ORoff::of_number(payload.number_u64()?)?,
@@ -790,7 +805,7 @@ impl StreamRow {
         } else if self.first_extent.is_none() {
             UNKNOWN
         } else {
-            self.first_extent.number().saturating_add(extent.ordinal)
+            self.first_extent.number().saturating_add(u64::from(extent.ordinal))
         }
     }
 
@@ -799,7 +814,7 @@ impl StreamRow {
     }
 
     pub fn arg(&self) -> Arg {
-        let mut payload = StructWriter::with_capacity(6 * 8 + 2 * 4);
+        let mut payload = StructWriter::with_capacity(9 * 8 + 3 * 4);
         payload.stream_id(self.stream);
         payload.sn_id(self.sn);
         payload.oroff(self.first_record);
@@ -811,7 +826,7 @@ impl StreamRow {
         payload.extent_id(self.totals.extents);
         payload.sloff(self.totals.logical);
         payload.scoff(self.totals.compressed);
-        payload.number_u64(self.given.number());
+        payload.extent_id(self.given);
         payload.finish(Op::StreamRowResp)
     }
 
@@ -831,7 +846,7 @@ impl StreamRow {
                 logical: payload.sloff()?,
                 compressed: payload.scoff()?,
             },
-            given: ExtentId::of_number(payload.number_u64()?)?,
+            given: payload.extent_id()?,
         };
         payload.done()?;
         Ok((row, rest))
@@ -871,7 +886,7 @@ pub struct ExtentRow {
     /// Its first logical byte within the stream.
     pub first_logical: SLoff,
     /// Its zero-based extent-reference ordinal within the stream.
-    pub ordinal: u64,
+    pub ordinal: u32,
     /// Records in it, or `UNKNOWN` while it is the one being appended to — which is
     /// also what says it is not sealed.
     pub records: ERoff,
@@ -889,6 +904,83 @@ pub struct ExtentRow {
     pub disks: Vec<(EnId, DiskId)>,
     /// The exact portion selected by a bounded ObjectInfo request.
     pub selected: Option<InfoRange>,
+}
+
+/// Selected record and logical ranges are extent-local and normally fit their
+/// native 32-bit offsets. An open extent can be queried beyond its current end,
+/// so retain a wide form for those requests. Extent selections normally name one
+/// object-wide ordinal and need no length field at all.
+fn write_selected_range(range: InfoRange, payload: &mut StructWriter) {
+    match range.metric {
+        InfoMetric::Records => {
+            if let (Ok(start), Ok(length)) =
+                (u32::try_from(range.start), u32::try_from(range.length))
+            {
+                payload.number_u8(0);
+                payload.number_u32(start);
+                payload.number_u32(length);
+            } else {
+                payload.number_u8(3);
+                payload.number_u64(range.start);
+                payload.number_u64(range.length);
+            }
+        }
+        InfoMetric::Logical => {
+            if let (Ok(start), Ok(length)) =
+                (u32::try_from(range.start), u32::try_from(range.length))
+            {
+                payload.number_u8(1);
+                payload.number_u32(start);
+                payload.number_u32(length);
+            } else {
+                payload.number_u8(4);
+                payload.number_u64(range.start);
+                payload.number_u64(range.length);
+            }
+        }
+        InfoMetric::Extents if range.length == 1 => {
+            payload.number_u8(2);
+            payload.number_u64(range.start);
+        }
+        InfoMetric::Extents => {
+            payload.number_u8(5);
+            payload.number_u64(range.start);
+            payload.number_u64(range.length);
+        }
+    }
+}
+
+fn read_selected_range(payload: &mut StructReader<'_>) -> Result<InfoRange> {
+    let tag = payload.number_u8()?;
+    Ok(match tag {
+        0 => InfoRange {
+            metric: InfoMetric::Records,
+            start: u64::from(payload.number_u32()?),
+            length: u64::from(payload.number_u32()?),
+        },
+        1 => InfoRange {
+            metric: InfoMetric::Logical,
+            start: u64::from(payload.number_u32()?),
+            length: u64::from(payload.number_u32()?),
+        },
+        2 => InfoRange { metric: InfoMetric::Extents, start: payload.number_u64()?, length: 1 },
+        3 => InfoRange {
+            metric: InfoMetric::Records,
+            start: payload.number_u64()?,
+            length: payload.number_u64()?,
+        },
+        4 => InfoRange {
+            metric: InfoMetric::Logical,
+            start: payload.number_u64()?,
+            length: payload.number_u64()?,
+        },
+        5 => InfoRange {
+            metric: InfoMetric::Extents,
+            start: payload.number_u64()?,
+            length: payload.number_u64()?,
+        },
+        other => return Err(Error::new(format!("no selected object-info range of kind {other}"))),
+    })
 }
 
 impl ExtentRow {
@@ -997,7 +1089,7 @@ impl ExtentRow {
         payload.time_sec(self.created);
         payload.sroff(self.first_record);
         payload.sloff(self.first_logical);
-        payload.number_u64(self.ordinal);
+        payload.number_u32(self.ordinal);
         payload.eroff(self.records);
         payload.eloff(self.logical);
         payload.ecoff(self.length);
@@ -1008,7 +1100,7 @@ impl ExtentRow {
         }
         payload.flag(self.selected.is_some());
         if let Some(selected) = self.selected {
-            selected.write(&mut payload);
+            write_selected_range(selected, &mut payload);
         }
         vec![payload.finish(Op::ExtentRowResp)]
     }
@@ -1020,7 +1112,7 @@ impl ExtentRow {
         let created = payload.time_sec()?;
         let first_record = payload.sroff()?;
         let first_logical = payload.sloff()?;
-        let ordinal = payload.number_u64()?;
+        let ordinal = payload.number_u32()?;
         let records = payload.eroff()?;
         let logical = payload.eloff()?;
         let length = payload.ecoff()?;
@@ -1029,7 +1121,8 @@ impl ExtentRow {
         for _ in 0..count {
             disks.push((payload.en_id()?, payload.disk_id()?));
         }
-        let selected = if payload.flag()? { Some(InfoRange::read(&mut payload)?) } else { None };
+        let selected =
+            if payload.flag()? { Some(read_selected_range(&mut payload)?) } else { None };
         payload.done()?;
         Ok((
             ExtentRow {
@@ -1602,7 +1695,7 @@ mod tests {
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(first_record),
             first_logical: SLoff::new(first_record.saturating_mul(100)),
-            ordinal: id.saturating_sub(1),
+            ordinal: u32::try_from(id.saturating_sub(1)).expect("extent ordinal fits"),
             records: ERoff::new(records as u32),
             logical: if records == UNKNOWN {
                 ELoff::NONE

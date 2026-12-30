@@ -9929,7 +9929,8 @@ impl SN {
                 created: sealed.created,
                 first_record: SRoff::new(cursor.record_number()),
                 first_logical: SLoff::new(cursor.logical_offset()),
-                ordinal: cursor.reference_ordinal() as u64,
+                ordinal: u32::try_from(cursor.reference_ordinal())
+                    .expect("per-stream extent ordinal fits in u32"),
                 records: sealed.records,
                 logical: sealed.logical,
                 length: sealed.compressed,
@@ -9968,7 +9969,7 @@ impl SN {
                 created: open.created,
                 first_record: held.sealed_records,
                 first_logical: stream_totals(state, held).logical,
-                ordinal: refs.len() as u64,
+                ordinal: u32::try_from(refs.len()).expect("per-stream extent ordinal fits in u32"),
                 records: ERoff::NONE,
                 logical: ELoff::NONE,
                 length: ECoff::NONE,

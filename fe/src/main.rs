@@ -2697,9 +2697,9 @@ fn in_packed_callers_numbering(
     let first = slice.stream_record_offset.since(extent_first).number();
     let end = first.saturating_add(slice.records.number());
     let mut args = ObjectCovered {
-        records: ORoff::from_stream(slice.records),
-        logical: OLoff::from_stream(slice.logical_length),
-        compressed: OCoff::from_stream(slice.compressed_length),
+        records: ORoff::from_stream(SRoff::from_extent(slice.records)),
+        logical: OLoff::from_extent(slice.logical_length),
+        compressed: OCoff::from_extent(slice.compressed_length),
         next: ORoff::NONE,
         more: false,
     }
@@ -3421,7 +3421,7 @@ fn send(fe: &Arc<FE>, process: &Arc<Process>, spread: &Arc<Mutex<Spread>>, asks:
         payload.flag(true);
         ask.want.write(&mut payload);
         if ask.want.wants(Detail::Extents) {
-            write_batch_ranges(&ranges, &mut payload);
+            write_batch_ranges(&ranges, ask.at.len(), ask.want.range, &mut payload);
         }
         let request = Req::new(Op::BatchInfo).structure(payload);
         let ask = Arc::new(ask);

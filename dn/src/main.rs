@@ -29,7 +29,7 @@ use common::info::{
     UNKNOWN, Wanted, read_batch_ranges, write_batch_ranges,
 };
 use common::logw;
-use common::offset::{OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
+use common::offset::{ECoff, ELoff, OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
 use common::range::{Detail, Start, Want};
 use common::reference_tree::{
     DnReferenceTreePool as ReferenceTreePool, StreamRefs, StreamRefsCursor,
@@ -334,7 +334,7 @@ fn detailed(
                     .map_or(SRoff::ZERO, |slice| slice.stream_record_offset),
                 // ⚠️ UNKNOWN, not zero: how far the stream being appended to reaches is
                 // not the DN's to say (§6.3), and a sealed stream may hold nothing.
-                records: packed.map_or(held.records, |slice| slice.records),
+                records: packed.map_or(held.records, |slice| SRoff::from_extent(slice.records)),
                 created: held.created,
                 // Logical totals are exact once sealed; compressed totals can change later.
                 // ObjectInfo reads SN totals for its reply without changing this cache.
@@ -342,8 +342,8 @@ fn detailed(
                     || visible_totals(object.framing, held.totals(), held.records),
                     |slice| Totals {
                         extents: ExtentId::FIRST,
-                        logical: slice.logical_length,
-                        compressed: slice.compressed_length,
+                        logical: SLoff::from_extent(slice.logical_length),
+                        compressed: SCoff::from_extent(slice.compressed_length),
                     },
                 ),
                 given: ExtentId::FIRST,
@@ -2039,7 +2039,7 @@ impl Object {
     /// not the DN's to say (§6.3).
     fn records(&self, table: &[Stream], pool: &ReferenceTreePool) -> ORoff {
         if let Some(packed) = self.packed {
-            return ORoff::from_stream(packed.records);
+            return ORoff::from_stream(SRoff::from_extent(packed.records));
         }
         let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
         let id = cursor.current();
@@ -2081,7 +2081,7 @@ impl Object {
 
     fn logical(&self, table: &[Stream], pool: &ReferenceTreePool) -> OLoff {
         if let Some(packed) = self.packed {
-            return OLoff::from_stream(packed.logical_length);
+            return OLoff::from_extent(packed.logical_length);
         }
         // Sum in the visible space, before any canonical total can overflow.
         // An unrepresentable byte count does not restrict the object's records.
@@ -2101,7 +2101,7 @@ impl Object {
 
     fn compressed(&self, table: &[Stream], pool: &ReferenceTreePool) -> OCoff {
         if let Some(packed) = self.packed {
-            return OCoff::from_stream(packed.compressed_length);
+            return OCoff::from_extent(packed.compressed_length);
         }
         let prior = self
             .streams
@@ -2143,7 +2143,7 @@ impl Object {
         record: ORoff,
     ) -> Option<(ORoff, &'a Stream)> {
         if let Some(packed) = self.packed {
-            if record < ORoff::from_stream(packed.records) {
+            if record < ORoff::from_stream(SRoff::from_extent(packed.records)) {
                 return self.last(table, pool);
             }
             return None;
@@ -2370,8 +2370,8 @@ fn merge_object_info(mut held: Levelled, runs: &[Option<ExtentReply>], limit: u6
             if let Some(slice) = packed {
                 row.totals = Totals {
                     extents: ExtentId::FIRST,
-                    logical: slice.logical_length,
-                    compressed: slice.compressed_length,
+                    logical: SLoff::from_extent(slice.logical_length),
+                    compressed: SCoff::from_extent(slice.compressed_length),
                 };
             } else {
                 row.totals =
@@ -6083,7 +6083,7 @@ impl DN {
         }
         base_payload.flag(true);
         Want { detail: want.detail & BATCH_ANSWERS, ..want }.write(&mut base_payload);
-        write_batch_ranges(&ranges, &mut base_payload);
+        write_batch_ranges(&ranges, names.len(), want.range, &mut base_payload);
         let base = self.info_many(&Req::new(Op::BatchInfo).structure(base_payload));
         if base.status != Status::Ok {
             return reply.send(base);
@@ -7368,9 +7368,9 @@ fn packed_slice_of_append(
     Ok((
         PackedSlice {
             stream_record_offset,
-            records: SRoff::from_extent(receipt.records),
-            logical_length: SLoff::of_number(metadata.logical_len())?,
-            compressed_length: SCoff::of_number(metadata.payload_len())?,
+            records: receipt.records,
+            logical_length: ELoff::of_number(metadata.logical_len())?,
+            compressed_length: ECoff::of_number(metadata.payload_len())?,
             extent,
             extent_created,
             extent_logical_offset: receipt.logical,

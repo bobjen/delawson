@@ -2687,7 +2687,7 @@ fn build(cmd: &Cmd) -> Result<Req> {
                 asked.write(&mut payload);
             }
             if asked.wants(Detail::Extents) {
-                write_batch_ranges(&ranges, &mut payload);
+                write_batch_ranges(&ranges, paths.len(), asked.range, &mut payload);
             }
             Req::new(Op::BatchInfo).structure(payload)
         }
