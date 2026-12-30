@@ -18,19 +18,40 @@ cleanup. Disconnect stdin, redirect both output streams, and start a new session
 The detached runner alone owns the cleanup trap, which runs after measurements
 (or on failure). Poll its log and status file from separate tool calls.
 
+The launcher copies `config/` into the temporary output directory and sets
+`dn.common_object_small_append_bytes` there to the configured
+`extents.seal_bytes`. Startup requires the packing cap to fit within the extent
+seal limit, so the benchmark keeps them paired if that limit changes without
+editing the checked-in configuration.
+
 From the repository root, this launcher uses a fresh temporary run directory
 and leaves logs and a numeric exit status:
 
 ```bash
 python3 - <<'PYRUN'
-import pathlib, subprocess, tempfile
+import pathlib, shutil, subprocess, tempfile, tomllib
 root = pathlib.Path.cwd()
 output = pathlib.Path(tempfile.mkdtemp(prefix="delawson-object-bench-"))
+config = output / "config"
+shutil.copytree(root / "config", config)
+extent_bytes = tomllib.loads((config / "cluster.toml").read_text())["extents"]["seal_bytes"]
+dn_config = config / "dn.toml"
+lines = dn_config.read_text().splitlines()
+first_table = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
+setting = f"common_object_small_append_bytes = {extent_bytes}"
+for i, line in enumerate(lines[:first_table]):
+    if line.partition("=")[0].strip() == "common_object_small_append_bytes":
+        lines[i] = setting
+        break
+else:
+    lines.insert(first_table, setting)
+dn_config.write_text("\n".join(lines) + "\n")
 runner = output / "run.sh"
 runner.write_text(r'''#!/usr/bin/env bash
 set -euo pipefail
 cd "$1"
 output=$2
+config=$3
 finish() {
     result=$?
     trap - EXIT
@@ -39,7 +60,7 @@ finish() {
     exit "$result"
 }
 trap finish EXIT
-./scripts/start-laws --release --run-dir "$output/run"
+./scripts/start-laws --release --run-dir "$output/run" --config "$config"
 laws=./target/release/laws
 cluster="$output/run/cluster-effective.toml"
 raft_nodes=()
@@ -79,7 +100,7 @@ client=(./target/release/laws --config "$output/run/cluster-effective.toml" --to
 ''')
 with (output / "output.log").open("w") as log:
     child = subprocess.Popen(
-        ["bash", str(runner), str(root), str(output)],
+        ["bash", str(runner), str(root), str(output), str(config)],
         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
         start_new_session=True,
     )

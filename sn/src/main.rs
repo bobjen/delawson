@@ -99,10 +99,11 @@ fn read_names(payload: &mut StructReader<'_>, count: u64) -> Result<Vec<StreamNa
 struct SnStream {
     /// Next stream in its hash bucket while live, or next pool slot while free.
     link: u32,
+    /// The sole sealed extent when there is one. With multiple sealed extents,
+    /// the EXTRA sidecar owns the complete ordered reference sequence.
+    sealed: ExtentId,
     /// Full key for chain lookup; live bucket chains are ordered by this name.
     name: StreamName,
-    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
-    deletion: Flags,
     /// The SN that created this stream's extents, which is part of their name
     /// (§4.6.3) and what §7.3.3 requires key derivation to use — **the creating SN,
     /// never the serving one**, because a reassigned stream keeps its old extents'
@@ -115,15 +116,14 @@ struct SnStream {
     /// reassignment arrives, the exceptions want an override out of line, not a field
     /// inline on the rule.
     creator: SnId,
-    /// The sole sealed extent when there is one. With multiple sealed extents,
-    /// the EXTRA sidecar owns the complete ordered reference sequence.
-    sealed: ExtentId,
-    /// The extent appends are landing in, once anything has asked for one.
-    open: Option<ExtentId>,
     /// Records in the sealed extents, which is where the open extent's numbering
     /// starts from. **Stream-local**, which is the space above the extent's and below
     /// the object's — see `offset` for why all three are separate types.
     sealed_records: SRoff,
+    /// The extent appends are landing in, once anything has asked for one.
+    open: Option<ExtentId>,
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
+    deletion: Flags,
     /// Sealed: no more appends and no more concatenates, so the object this belongs
     /// to needs another stream for anything further.
     ///
@@ -137,6 +137,8 @@ struct SnStream {
     /// Bit definitions are tagged `FLAG GROUP: SnStream.localflags` near module constants.
     localflags: AtomicU8,
 }
+
+const _: () = assert!(std::mem::size_of::<SnStream>() == 64);
 
 impl SnStream {
     fn new(created: TimeSec, creator: SnId) -> Self {
@@ -360,20 +362,22 @@ fn target_stage_count(
 /// Its extent-reference count is reconstructed from extents when a checkpoint is loaded.
 #[repr(C)]
 struct Stage {
+    /// Intrusive link while this slot waits in DelayedPool's retirement lists.
+    retired_next: AtomicU32,
     id: StageId,
+    /// When its last extent reference was removed. Unreferenced stages remain reusable
+    /// until StageDeletionDelay expires.
+    empty_since: AtomicU64,
+    extent_refs: AtomicU32,
     /// The four EN disks storing this stage, primary first. Checkpoints preserve this order.
     disks: [SnDiskId; STAGE_INSTANCES],
     /// Process-local confirmation that the primary EN has created this stage.
     ready: AtomicBool,
-    extent_refs: AtomicU32,
-    /// When its last extent reference was removed. Unreferenced stages remain reusable
-    /// until StageDeletionDelay expires.
-    empty_since: AtomicU64,
     /// Guard against retiring this persistent ID more than once.
     retired: AtomicBool,
-    /// Intrusive link while this slot waits in DelayedPool's retirement lists.
-    retired_next: AtomicU32,
 }
+
+const _: () = assert!(std::mem::size_of::<Stage>() == 40);
 
 impl Stage {
     fn blank() -> Self {

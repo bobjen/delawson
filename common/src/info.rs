@@ -442,8 +442,9 @@ impl Shape {
 /// 32 bits — and what makes recycling one safe, once #110's gate exists
 /// (`A-NAME-IS-NEVER-REMINTED-IN-ITS-OWN-SECOND`).
 ///
-/// **Sixteen bytes, like a GUID, and §17.34 measures the difference**: a list of these compresses
-/// where a list of GUIDs cannot, and they carry fields a GUID would need stored beside it.
+/// **Twenty bytes on the wire**, and §17.34 measures the difference: a list of these compresses
+/// where a list of GUIDs cannot, and they carry fields a GUID would need stored beside it. On
+/// 64-bit targets the Rust structure is 24 bytes in memory because of alignment padding.
 macro_rules! name {
     ($name:ident, $minter:ident, $minted:ty, $what:ident, $what_ty:ty, $mints:literal) => {
         #[doc = concat!("What names one of ", $mints, " for ever.")]

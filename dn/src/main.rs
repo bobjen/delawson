@@ -839,18 +839,7 @@ impl<'a> Iterator for ObjectStreamIter<'a> {
 struct Object {
     /// Intrusive link used only while this ObjectId waits for delayed reuse.
     retired_next: AtomicU32,
-    /// Deletion bits are defined by `common::deletion::Flags`.
-    deletion: Flags,
-    /// Permanently skip the soft-delete interval when this object is deleted.
-    purge_only: bool,
-    /// ⚠️ **`u32`, minted per range**, so an object's name is `(RangeId, ObjectId, CreateSec)` —
-    /// the same triple as a stream's and an extent's (§17.35.2). **A path is not part of it**: a
-    /// path points at a name and may be repointed as often as a user likes, which is exactly what
-    /// a creation second cannot pin and does not have to.
     id: ObjectId,
-    /// Where one record ends and the next begins, declared here and never
-    /// changed: everything that reads or writes this object's records needs it.
-    framing: Framing,
     /// The streams this object is made of, in order. SN commits the first stream
     /// before the DN action publishes the object that refers to it. Empty objects
     /// have none until their first nonempty append.
@@ -858,18 +847,27 @@ struct Object {
     /// A stream fills, so an object grows more of them; the last is the one appends
     /// go to and the record ranges say which holds what.
     streams: ObjectStreams,
+    /// A sealed object stored as a slice inside a shared, still-open stream.
+    packed: Option<PackedSlice>,
+    created: TimeSec,
+    /// Where one record ends and the next begins, declared here and never
+    /// changed: everything that reads or writes this object's records needs it.
+    framing: Framing,
+    /// Deletion bits are defined by `common::deletion::Flags`.
+    deletion: Flags,
+    /// Permanently skip the soft-delete interval when this object is deleted.
+    purge_only: bool,
     /// The object-level seal is independent of its tail stream and remains
     /// meaningful for an empty object with no stream.
     sealed: bool,
-    /// A sealed object stored as a slice inside a shared, still-open stream.
-    packed: Option<PackedSlice>,
     /// Transient flags, separate from persisted flags in deletion. Most objects
     /// only have this zeroed byte. Bit definitions are tagged
     /// `FLAG GROUP: Object.localflags` near the module constants.
     localflags: AtomicU8,
     keyed: bool,
-    created: TimeSec,
 }
+
+const _: () = assert!(std::mem::size_of::<Object>() == 96);
 
 /// One extension's waiters and completion result, independent of the DN state lock.
 struct ObjectEvent {
@@ -1424,9 +1422,11 @@ impl pool::DelayedItem for Object {
 #[repr(C)]
 struct ObjectNameIndex {
     link: u32,
-    name: Box<str>,
     id: ObjectId,
+    name: Box<str>,
 }
+
+const _: () = assert!(std::mem::size_of::<ObjectNameIndex>() == 24);
 
 impl ObjectNameIndex {
     fn blank() -> Self {
