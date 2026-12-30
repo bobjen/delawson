@@ -1,6 +1,6 @@
 //! DN application checkpoint codec.
 use super::{DNState, Object, ObjectStreamListTable, ObjectStreams, Stream, measure_object_stream};
-use common::deletion::{Extra, Extras, Flags, ReferenceCounts, SharedExtras};
+use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, SnId, StreamId};
 use common::info::PackedSlice;
@@ -158,7 +158,6 @@ pub(super) struct StreamExtraOut {
 
 pub(super) struct Restored {
     pub state: DNState,
-    pub object_extras: Extras<(ObjectId, TimeSec)>,
     pub stream_extras: SharedExtras<(StreamId, TimeSec)>,
     pub next_object: u64,
     pub next_stream: u64,
@@ -166,17 +165,24 @@ pub(super) struct Restored {
 }
 
 pub(super) fn capture_extras(
-    objects: &Extras<(ObjectId, TimeSec)>,
+    state: &DNState,
     streams: &SharedExtras<(StreamId, TimeSec)>,
 ) -> (Vec<ObjExtraOut>, Vec<StreamExtraOut>) {
-    let mut object_rows: Vec<_> = objects
-        .iter()
-        .map(|(&(object, created), extra)| ObjExtraOut {
-            object: object.number(),
-            created: created.number(),
-            until: extra.retain_until.number(),
-        })
-        .collect();
+    let mut object_rows = Vec::new();
+    state.object_table.for_each(|object| {
+        if object.deletion.soft_deleted() {
+            let id = common::ids::ObjectStreamListId::new(object.streams.tail_or_sidecar);
+            let sidecar = state
+                .object_stream_lists
+                .get(id)
+                .expect("soft-deleted object has a checkpoint sidecar");
+            object_rows.push(ObjExtraOut {
+                object: object.id.number(),
+                created: object.created.number(),
+                until: sidecar.retention.retain_until.number(),
+            });
+        }
+    });
     object_rows.sort_unstable_by_key(|row| (row.object, row.created));
     let mut stream_rows: Vec<_> = streams
         .iter()
@@ -248,7 +254,7 @@ fn object_row(name: &str, object: &Object, lists: &ObjectStreamListTable) -> Obj
         id: object.id.number(),
         framing,
         width: u64::from(width),
-        stream_count: object.streams.len(lists) as u64,
+        stream_count: object.streams.len(object.deletion, lists) as u64,
         keyed: object.keyed,
         created: object.created.number(),
         sealed: object.sealed,
@@ -379,7 +385,8 @@ fn write_object_chunks(
                         &mut bytes,
                         &object_row(name, object, &state.object_stream_lists),
                     );
-                    let stream_count = object.streams.len(&state.object_stream_lists);
+                    let stream_count =
+                        object.streams.len(object.deletion, &state.object_stream_lists);
                     for chunk in 0..stream_count.div_ceil(REF_CHUNK) {
                         if result.is_err() {
                             break;
@@ -902,8 +909,8 @@ fn read_object(
         }
     }
     let name = row.name.into_boxed_str();
-    let deletion = Flags::from_bits(row.flags)?;
-    let streams = ObjectStreams::from_ids(lists, pool, references, |id| {
+    let mut deletion = Flags::from_bits(row.flags)?;
+    let streams = ObjectStreams::from_ids(lists, pool, &mut deletion, references, |id| {
         measure_object_stream(id, streams, framing)
     })?;
     let object = Object {
@@ -1030,7 +1037,7 @@ fn read_objects(
                     object_stream_lists,
                     &state.reference_tree_pool,
                 )?;
-                keys.push(((object.id, object.created), object.deletion.extra()));
+                keys.push(((object.id, object.created), object.deletion.soft_deleted()));
                 values.push((name, object));
             }
             let before = next_slot;
@@ -1080,8 +1087,8 @@ fn read_object_extras(
     file: &mut File,
     range: Range,
     refs: &mut HashMap<ObjKey, bool>,
-) -> Result<Extras<(ObjectId, TimeSec)>> {
-    let mut extras = Extras::default();
+    state: &mut DNState,
+) -> Result<()> {
     let mut section = read_section(file, range, Op::DnCkObjX, None)?;
     for _ in 0..section.count {
         let row: ObjExtra = read_piece(file, &mut section.left)?;
@@ -1093,7 +1100,20 @@ fn read_object_extras(
             return Err(Error::new("DN object extra flag does not match checkpoint data"));
         }
         *extra = false;
-        extras.restore(key, Extra { retain_until: TimeSec::new(row.until), references: () });
+        let object = state
+            .object_table
+            .object_mut(key.0)
+            .filter(|object| object.created == key.1 && object.deletion.soft_deleted())
+            .ok_or_else(|| Error::new("DN checkpoint retention names an unknown object"))?;
+        if !object.deletion.extra() {
+            return Err(Error::new("DN soft-deleted object has no sidecar"));
+        }
+        let id = common::ids::ObjectStreamListId::new(object.streams.tail_or_sidecar);
+        let sidecar = state
+            .object_stream_lists
+            .get_mut(id)
+            .ok_or_else(|| Error::new("DN object sidecar is missing during checkpoint load"))?;
+        sidecar.retention.retain_until = TimeSec::new(row.until);
     }
     if section.left != 0 {
         return Err(Error::new("trailing DN object extras"));
@@ -1101,7 +1121,7 @@ fn read_object_extras(
     if refs.values().any(|extra| *extra) {
         return Err(Error::new("DN object extra is missing from checkpoint"));
     }
-    Ok(extras)
+    Ok(())
 }
 
 fn read_stream_extras(
@@ -1239,7 +1259,7 @@ pub(super) fn read_state(path: &Path, expected: RangeId, workers: usize) -> Resu
     )?;
     let mut refs =
         read_objects(&mut file, footer.objects, &footer.object_chunks, &mut state, workers)?;
-    let object_extras = read_object_extras(&mut file, footer.object_extras, &mut refs)?;
+    read_object_extras(&mut file, footer.object_extras, &mut refs, &mut state)?;
     let stream_extras = read_stream_extras(&mut file, footer.stream_extras, &state)?;
 
     let object_floor = refs.keys().map(|(id, _)| id.get() as u64 + 1).max().unwrap_or(0);
@@ -1249,7 +1269,6 @@ pub(super) fn read_state(path: &Path, expected: RangeId, workers: usize) -> Resu
     }
     Ok(Restored {
         state,
-        object_extras,
         stream_extras,
         next_object: meta.next_object.number(),
         next_stream: meta.next_stream.number(),

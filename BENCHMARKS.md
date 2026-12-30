@@ -131,7 +131,8 @@ Run `python3 scripts/bench-sealed-small-object-info.py --extent-bytes N` for
 100,000 sealed 9-byte objects, followed by three 5-second ObjectInfo and
 BatchObjectInfo trials. Creation uses 16 clients × depth 16; ObjectInfo uses
 16 × 128, and BatchObjectInfo uses 16 × 16. Detail flags are 23, and
-`per_stream` is 1,048,576. The script owns detached build, startup, population,
+`per_stream` defaults to 1,048,576; pass `--per-stream N` to change the SN
+stream extent limit. The script owns detached build, startup, population,
 measurement, and cleanup; poll the printed `output.log` and `status` files.
 Pass `--create-clients N` and `--create-depth N` to reduce population
 concurrency if tiny extents expose rollover races; both default to 16. Lookup

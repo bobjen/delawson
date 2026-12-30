@@ -2,8 +2,9 @@
 """Detached 100K sealed 9-byte-object ObjectInfo benchmark.
 
 The extent size and DN small-append threshold are set from one
---extent-bytes value. The common-object seal limit remains at its configured
-value because a common object can span many extents.
+--extent-bytes value. --per-stream controls the SN stream extent limit. The
+common-object seal limit remains at its configured value because a common
+object can span many extents.
 """
 
 from __future__ import annotations
@@ -38,7 +39,11 @@ def set_number(text: str, key: str, value: int, *, insert_after: str | None = No
 
 
 def worker(
-    extent_bytes: int, create_clients: int, create_depth: int, output: pathlib.Path
+    extent_bytes: int,
+    per_stream: int,
+    create_clients: int,
+    create_depth: int,
+    output: pathlib.Path,
 ) -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     laws = root / "target/release/laws"
@@ -135,7 +140,7 @@ def worker(
     cluster_path = config_dir / "cluster.toml"
     cluster_text = cluster_path.read_text()
     cluster_text = set_number(cluster_text, "seal_bytes", extent_bytes)
-    cluster_text = set_number(cluster_text, "per_stream", PER_STREAM)
+    cluster_text = set_number(cluster_text, "per_stream", per_stream)
     cluster_path.write_text(cluster_text)
 
     dn_path = config_dir / "dn.toml"
@@ -155,7 +160,7 @@ def worker(
     result = 0
     try:
         print(
-            f"=== {OBJECTS:,} sealed 9-byte objects; extent seal and DN packing limits {extent_bytes} bytes; DN common-object seal limit remains configured; create={create_clients}x{create_depth}; per_stream={PER_STREAM} ===",
+            f"=== {OBJECTS:,} sealed 9-byte objects; extent seal and DN packing limits {extent_bytes} bytes; DN common-object seal limit remains configured; create={create_clients}x{create_depth}; per_stream={per_stream} ===",
             flush=True,
         )
         run(
@@ -269,6 +274,7 @@ def worker(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--extent-bytes", type=int, required=True)
+    parser.add_argument("--per-stream", type=int, default=PER_STREAM)
     parser.add_argument("--create-clients", type=int, default=16)
     parser.add_argument("--create-depth", type=int, default=16)
     parser.add_argument("--output-root", type=pathlib.Path, default=pathlib.Path("/tmp"))
@@ -277,13 +283,21 @@ def main() -> int:
     args = parser.parse_args()
     if args.extent_bytes < 9 or args.extent_bytes > 0xFFFF_FFFF:
         parser.error("--extent-bytes must be between 9 and 2^32-1")
+    if args.per_stream < 1:
+        parser.error("--per-stream must be positive")
     if args.create_clients < 1 or args.create_depth < 1:
         parser.error("--create-clients and --create-depth must be positive")
 
     if args.worker:
         if args.output is None:
             parser.error("worker mode requires --output")
-        return worker(args.extent_bytes, args.create_clients, args.create_depth, args.output)
+        return worker(
+            args.extent_bytes,
+            args.per_stream,
+            args.create_clients,
+            args.create_depth,
+            args.output,
+        )
 
     args.output_root.mkdir(parents=True, exist_ok=True)
     output = pathlib.Path(
@@ -299,6 +313,8 @@ def main() -> int:
             str(pathlib.Path(__file__).resolve()),
             "--extent-bytes",
             str(args.extent_bytes),
+            "--per-stream",
+            str(args.per_stream),
             "--create-clients",
             str(args.create_clients),
             "--create-depth",
