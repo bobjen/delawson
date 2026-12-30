@@ -7920,19 +7920,25 @@ mod tests {
     fn objects_larger_than_byte_offset_space_still_have_record_access() {
         let mut object = grown();
         object.framing = Framing::Bytes;
-        object.streams = vec![StreamId::new(0), StreamId::new(1)];
         let table: Vec<_> = (0..2)
             .map(|n| Stream { logical: SLoff::new((1u64 << 63) - 4), ..held(n, 0, Some(1)) })
             .collect();
+        object.streams =
+            test_object_streams(vec![StreamId::new(0), StreamId::new(1)], &table, Framing::Bytes);
         // Payload length fits even though length-prefixed framing would overflow.
-        assert_eq!(object.logical(&table).number(), u64::MAX - 7);
+        assert_eq!(object.logical(&table, test_tree_pool()).number(), u64::MAX - 7);
         let table: Vec<_> = table
             .into_iter()
             .map(|s| Stream { logical: SLoff::new((1u64 << 63) + 10), ..s })
             .collect();
-        assert_eq!(object.logical(&table), OLoff::MAX);
-        assert_eq!(object.records(&table), ORoff::new(2));
-        assert_eq!(object.holding(&table, ORoff::new(1)).unwrap().1.id, StreamId::new(1));
+        object.streams =
+            test_object_streams(vec![StreamId::new(0), StreamId::new(1)], &table, Framing::Bytes);
+        assert_eq!(object.logical(&table, test_tree_pool()), OLoff::MAX);
+        assert_eq!(object.records(&table, test_tree_pool()), ORoff::new(2));
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(1)).unwrap().1.id,
+            StreamId::new(1)
+        );
     }
 
     #[test]
@@ -7966,7 +7972,10 @@ mod tests {
         install(&dn, stream);
         dn.retain_streams(&[StreamId::FIRST]).unwrap();
         let mut object = grown();
-        object.streams = vec![StreamId::FIRST, StreamId::FIRST];
+        let table = dn.streams();
+        object.streams =
+            test_object_streams(vec![StreamId::FIRST, StreamId::FIRST], &table, object.framing);
+        drop(table);
         install_object(&dn, "/retry", object);
         dn.objects.store(1, Ordering::Relaxed);
         let process = testing::process();
@@ -8090,13 +8099,13 @@ mod tests {
             table[id.get() as usize].logical = SLoff::new(100);
             table[id.get() as usize].compressed = SCoff::new(80);
         }
-        let mut first = grown();
-        first.streams = vec![id];
-        let mut second = grown();
-        second.streams = vec![id, id];
         let table = dn.streams();
-        assert_eq!(first.logical(&table), OLoff::new(112));
-        assert_eq!(second.logical(&table), OLoff::new(224));
+        let mut first = grown();
+        first.streams = ObjectStreams::One(id);
+        let mut second = grown();
+        second.streams = test_object_streams(vec![id, id], &table, second.framing);
+        assert_eq!(first.logical(&table, test_tree_pool()), OLoff::new(112));
+        assert_eq!(second.logical(&table, test_tree_pool()), OLoff::new(224));
         drop(table);
         // A failed concat gives back every repeated reference it acquired.
         install_object(&dn, "/failed", second);
@@ -8160,17 +8169,21 @@ mod tests {
             localflags: AtomicU8::new(0),
             keyed: false,
             created: TimeSec::new(100),
-            streams: vec![StreamId::new(0), StreamId::new(1)],
+            streams: test_object_streams(
+                vec![StreamId::new(0), StreamId::new(1)],
+                &table,
+                Framing::Lf,
+            ),
             sealed: false,
             packed: None,
         };
-        let extents: OEoff = object.cached_extents(&table);
-        let logical: OLoff = object.logical(&table);
-        let compressed: OCoff = object.compressed(&table);
+        let extents: OEoff = object.cached_extents(&table, test_tree_pool());
+        let logical: OLoff = object.logical(&table, test_tree_pool());
+        let compressed: OCoff = object.compressed(&table, test_tree_pool());
         assert_eq!(extents, OEoff::new(2 * ExtentId::MAX.number()));
         assert_eq!(logical, OLoff::new(2 * ((1 << 32) + 18)));
         assert_eq!(compressed, OCoff::new(2 * ((1 << 32) + 3)));
-        let described = detailed(
+        let described = test_detailed(
             &object,
             &table,
             RangeId::FIRST,
@@ -8272,13 +8285,22 @@ mod tests {
             let mut stale = read.clone();
             stale.stream_created = TimeSec::new(4);
             dn.apply_seal_state(&mut state, &stale).unwrap();
-            assert_eq!(state.object_table.get("/x").unwrap().streams, [StreamId::new(7)]);
+            let ids: Vec<_> = state
+                .object_table
+                .get("/x")
+                .unwrap()
+                .stream_ids(&state.stream_table, &state.reference_tree_pool)
+                .collect();
+            assert_eq!(ids, vec![StreamId::new(7)]);
             assert!(state.stream_table[7].records.is_none());
             dn.apply_seal_state(&mut state, &read).unwrap();
-            assert_eq!(
-                state.object_table.get("/x").unwrap().streams,
-                [StreamId::new(7), StreamId::new(8)]
-            );
+            let ids: Vec<_> = state
+                .object_table
+                .get("/x")
+                .unwrap()
+                .stream_ids(&state.stream_table, &state.reference_tree_pool)
+                .collect();
+            assert_eq!(ids, vec![StreamId::new(7), StreamId::new(8)]);
             assert_eq!(
                 (state.stream_table[7].records, state.stream_table[7].totals()),
                 (cmd.done.records, cmd.done.totals)
@@ -8302,7 +8324,7 @@ mod tests {
                 purge_only: false,
                 id: ObjectId::new(2),
                 framing: Framing::Lf,
-                streams: vec![stream],
+                streams: ObjectStreams::One(stream),
                 sealed: false,
                 packed: None,
                 localflags: AtomicU8::new(0),
@@ -8351,7 +8373,7 @@ mod tests {
                     purge_only: false,
                     id: ObjectId::new(next_id.fetch_add(1, Ordering::Relaxed)),
                     framing: Framing::Lf,
-                    streams: Vec::new(),
+                    streams: ObjectStreams::new(),
                     sealed: false,
                     packed: None,
                     localflags: AtomicU8::new(0),
@@ -8433,6 +8455,45 @@ mod tests {
 
     use super::*;
     use common::info::{Shape, StreamRow, UNKNOWN};
+
+    fn test_tree_pool() -> &'static ReferenceTreePool {
+        static POOL: std::sync::OnceLock<ReferenceTreePool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| ReferenceTreePool::new(128).expect("test reference tree pool"))
+    }
+
+    fn test_object_streams(
+        ids: Vec<StreamId>,
+        table: &[Stream],
+        framing: Framing,
+    ) -> ObjectStreams {
+        ObjectStreams::from_ids(test_tree_pool(), ids, |id| {
+            measure_object_stream(id, table, framing)
+        })
+        .expect("test object stream references")
+    }
+
+    fn test_detailed(
+        object: &Object,
+        table: &[Stream],
+        range: RangeId,
+        dn: DnId,
+        want: &Want,
+        limit: u64,
+    ) -> Option<Levelled> {
+        super::detailed(object, table, test_tree_pool(), range, dn, want, limit)
+    }
+
+    fn test_describe_at(
+        object: &Object,
+        table: &[Stream],
+        range: RangeId,
+        dn: DnId,
+        record: Option<ORoff>,
+        want: &Want,
+        limit: u64,
+    ) -> Option<Answering> {
+        super::describe_at(object, table, test_tree_pool(), range, dn, record, want, limit)
+    }
     use common::range::Start;
     use common::testing;
 
@@ -8508,7 +8569,7 @@ mod tests {
                 purge_only: false,
                 id: ObjectId::new(1),
                 framing: Framing::Lf,
-                streams: Vec::new(),
+                streams: ObjectStreams::new(),
                 sealed: false,
                 packed: None,
                 localflags: AtomicU8::new(0),
@@ -8530,7 +8591,7 @@ mod tests {
         assert!(described.sn.is_none());
         let levelled = {
             let state = dn.state_read();
-            detailed(
+            test_detailed(
                 state.object_table.get("/half").unwrap(),
                 &state.stream_table,
                 dn.mine,
@@ -8546,7 +8607,7 @@ mod tests {
 
         // Once the stream is named it describes normally.
         let stream = install(&dn, held(7, 0, None));
-        dn.objects_mut().get_mut("/half").unwrap().streams.push(stream);
+        dn.objects_mut().get_mut("/half").unwrap().streams = ObjectStreams::One(stream);
         let args = dn.look("/half").expect("an object");
         // ⚠️ Read through the shape rather than by index: the stream is a whole name now
         // (#109), so its id is no longer argument one, and an index would have gone on
@@ -8619,7 +8680,7 @@ mod tests {
             purge_only: false,
             id: ObjectId::new(1),
             framing: Framing::Lf,
-            streams: Vec::new(),
+            streams: ObjectStreams::new(),
             sealed: false,
             packed: None,
             localflags: AtomicU8::new(0),
@@ -8627,42 +8688,61 @@ mod tests {
             created: TimeSec::new(1_000_000),
         };
         // Two sealed streams and one still open.
-        object.streams.push(StreamId::new(1));
-        object.streams.push(StreamId::new(2));
-        object.streams.push(StreamId::new(3));
+        object.add_stream(test_tree_pool(), &table, StreamId::new(1)).unwrap();
+        object.add_stream(test_tree_pool(), &table, StreamId::new(2)).unwrap();
+        object.add_stream(test_tree_pool(), &table, StreamId::new(3)).unwrap();
 
-        assert_eq!(object.holding(&table, ORoff::new(0)).unwrap().1.id, StreamId::new(1));
-        assert_eq!(object.holding(&table, ORoff::new(9)).unwrap().1.id, StreamId::new(1));
-        assert_eq!(object.holding(&table, ORoff::new(10)).unwrap().1.id, StreamId::new(2));
-        assert_eq!(object.holding(&table, ORoff::new(14)).unwrap().1.id, StreamId::new(2));
-        assert_eq!(object.holding(&table, ORoff::new(15)).unwrap().1.id, StreamId::new(3));
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(0)).unwrap().1.id,
+            StreamId::new(1)
+        );
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(9)).unwrap().1.id,
+            StreamId::new(1)
+        );
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(10)).unwrap().1.id,
+            StreamId::new(2)
+        );
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(14)).unwrap().1.id,
+            StreamId::new(2)
+        );
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(15)).unwrap().1.id,
+            StreamId::new(3)
+        );
         // Past everything sealed goes to the open stream, whose reach is not known
         // here — the SN and EN say whether the record is really there.
-        assert_eq!(object.holding(&table, ORoff::new(1000)).unwrap().1.id, StreamId::new(3));
+        assert_eq!(
+            object.holding(&table, test_tree_pool(), ORoff::new(1000)).unwrap().1.id,
+            StreamId::new(3)
+        );
         // And an append always goes to the last.
-        assert_eq!(object.last(&table).unwrap().1.id, StreamId::new(3));
+        assert_eq!(object.last(&table, test_tree_pool()).unwrap().1.id, StreamId::new(3));
         assert!(!object.append_blocked());
     }
 
     /// An object with three streams, two sealed and one still growing.
     fn grown() -> Object {
-        let mut object = Object {
+        let streams = test_object_streams(
+            vec![StreamId::new(1), StreamId::new(2), StreamId::new(3)],
+            &grown_streams(),
+            Framing::Lf,
+        );
+        Object {
             retired_next: AtomicU32::new(u32::MAX),
             deletion: Flags::default(),
             purge_only: false,
             id: ObjectId::new(1),
             framing: Framing::Lf,
-            streams: Vec::new(),
+            streams,
             sealed: false,
             packed: None,
             localflags: AtomicU8::new(0),
             keyed: false,
             created: TimeSec::new(1_000_000),
-        };
-        object.streams.push(StreamId::new(1));
-        object.streams.push(StreamId::new(2));
-        object.streams.push(StreamId::new(3));
-        object
+        }
     }
 
     /// What a caller sees, with no SN asked — so every stream row says `given` zero.
@@ -8681,7 +8761,7 @@ mod tests {
     fn scoped_summary(base: ORoff) -> (Levelled, ExtentRun, ExtentRow) {
         let want = Want::plain().with(Detail::Streams).with(Detail::Counts);
         let mut summary =
-            detailed(&grown(), &grown_streams(), RangeId::new(0), DnId::new(0), &want, 100)
+            test_detailed(&grown(), &grown_streams(), RangeId::new(0), DnId::new(0), &want, 100)
                 .unwrap();
         summary.rows.truncate(1);
         summary.rows[0].first_record = base;
@@ -8910,6 +8990,10 @@ mod tests {
 
     fn visible_extent(extent: &ExtentRow) -> ExtentRow {
         ExtentRow {
+            first_logical: SLoff::of_number(
+                extent.first_logical.number() + extent.first_record.number(),
+            )
+            .unwrap(),
             logical: common::offset::ELoff::of_number(
                 extent.logical.number() + extent.records.number(),
             )
@@ -8983,7 +9067,7 @@ mod tests {
     #[test]
     fn wanting_nothing_answers_the_bare_row() {
         assert!(
-            detailed(
+            test_detailed(
                 &grown(),
                 &grown_streams(),
                 RangeId::new(0),
@@ -8995,7 +9079,7 @@ mod tests {
             "nothing levelled to build"
         );
         let object = grown();
-        match describe_at(
+        match test_describe_at(
             &object,
             &grown_streams(),
             RangeId::new(0),
@@ -9021,7 +9105,7 @@ mod tests {
         let want = Want::plain().with(Detail::Streams).with(Detail::Counts);
         // Two entries: one for the object, so room for one stream.
         let args = flat(
-            detailed(
+            test_detailed(
                 &grown(),
                 &grown_streams(),
                 RangeId::new(0),
@@ -9049,7 +9133,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..8 {
             let args = flat(
-                detailed(
+                test_detailed(
                     &object,
                     &grown_streams(),
                     RangeId::new(0),
@@ -9081,7 +9165,7 @@ mod tests {
         let want = Want::plain().with(Detail::Streams);
         let given = |asked, configured| {
             let args = flat(
-                detailed(
+                test_detailed(
                     &grown(),
                     &grown_streams(),
                     RangeId::new(0),
@@ -9105,7 +9189,7 @@ mod tests {
     fn the_growing_stream_says_unknown_and_not_zero() {
         let want = Want::plain().with(Detail::Streams);
         let args = flat(
-            detailed(
+            test_detailed(
                 &grown(),
                 &grown_streams(),
                 RangeId::new(0),
@@ -9128,7 +9212,7 @@ mod tests {
     fn counts_alone_bring_no_rows_but_say_where_rows_start() {
         let want = Want::plain().with(Detail::Counts);
         let args = flat(
-            detailed(&grown(), &grown_streams(), RangeId::new(0), DnId::new(0), &want, 100)
+            test_detailed(&grown(), &grown_streams(), RangeId::new(0), DnId::new(0), &want, 100)
                 .expect("an answer"),
         );
         let (shape, rows) = read_back(&args);
@@ -9155,7 +9239,7 @@ mod tests {
                     purge_only: false,
                     id: ObjectId::new(n as u32 + 1),
                     framing: Framing::Lf,
-                    streams: vec![stream],
+                    streams: ObjectStreams::One(stream),
                     sealed: false,
                     packed: None,
                     localflags: AtomicU8::new(0),

@@ -1481,7 +1481,7 @@ mod tests {
         let shape = Shape { streams: StreamId::NONE, ..Shape::plain() };
         let args = shape.args();
         let (mut payload, _) = structure(&args, Op::ShapeResp, "shape").unwrap();
-        assert_eq!(payload.number_u64().unwrap(), UNKNOWN);
+        assert_eq!(payload.stream_id().unwrap(), StreamId::NONE);
         assert_eq!(Shape::of_args(&args).unwrap().0, shape);
     }
 
@@ -1747,7 +1747,7 @@ mod tests {
         let mut args = extent(1, 0, 40).args();
         let payload = args[0].bytes_mut();
         let mut writer = crate::wire::MessageBytes::from(std::mem::take(payload));
-        writer.write_at(40, &99u32.to_le_bytes()).unwrap();
+        writer.write_at(52, &99u32.to_le_bytes()).unwrap();
         *payload = writer.into();
         assert!(ExtentRow::of_args(&args).is_err());
         assert!(ExtentRow::of_args(&args[..0]).is_err(), "and a short row too");

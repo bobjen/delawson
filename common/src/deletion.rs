@@ -216,6 +216,80 @@ impl<R: Default> Default for Extra<R> {
     }
 }
 
+impl<R> Extra<R> {
+    /// Apply the same owner-local deletion transition used by Extras, without
+    /// requiring a hash map when the owner already has a direct sidecar index.
+    pub fn transition(
+        &mut self,
+        flags: &mut Flags,
+        now: TimeSec,
+        retention: Option<TimeIntSec64>,
+        hard: bool,
+        maximum: TimeIntSec64,
+    ) -> Result<bool> {
+        if flags.retired() {
+            return Ok(false);
+        }
+        match (retention, hard) {
+            (Some(interval), true) => {
+                check_limit(interval, maximum)?;
+                let until = deadline(now, interval)?;
+                if flags.soft_deleted() {
+                    self.delete(flags, now).map(|_| false)
+                } else {
+                    if until >= now {
+                        return Err(Error::new("combined deletion requires expired retention"));
+                    }
+                    self.retain_until = until;
+                    flags.0 |= Flags::EXTRA | Flags::SOFT_DELETED | Flags::DELETED;
+                    Ok(true)
+                }
+            }
+            (Some(interval), false) => {
+                check_limit(interval, maximum)?;
+                let until = deadline(now, interval)?;
+                if flags.soft_deleted() {
+                    return Ok(false);
+                }
+                self.retain_until = until;
+                flags.0 |= Flags::EXTRA | Flags::SOFT_DELETED;
+                Ok(true)
+            }
+            (None, true) => self.delete(flags, now).map(|_| false),
+            (None, false) => Err(Error::new("empty deletion request")),
+        }
+    }
+
+    pub fn remaining(&self, now: TimeSec) -> Result<TimeIntSec64> {
+        let delta = i128::from(self.retain_until.number()) - i128::from(now.number());
+        if delta < 0 {
+            return Ok(TimeIntSec64::MIN);
+        }
+        let value = i64::try_from(delta).map_err(|_| Error::new("retention interval overflow"))?;
+        let interval = TimeIntSec64::new(value);
+        valid_interval(interval)?;
+        Ok(interval)
+    }
+
+    pub fn reclaimable(&self, flags: Flags, now: TimeSec) -> bool {
+        flags.deleted() && flags.extra() && self.retain_until < now
+    }
+
+    pub fn delete(&self, flags: &mut Flags, now: TimeSec) -> Result<bool> {
+        if !flags.soft_deleted() || !flags.extra() || !(self.retain_until < now) {
+            return Err(Error::new("hard delete requires soft deletion with expired retention"));
+        }
+        let first = !flags.deleted();
+        flags.0 |= Flags::DELETED;
+        Ok(first)
+    }
+
+    pub fn clear_extra(&mut self, flags: &mut Flags) {
+        flags.0 &= !Flags::EXTRA;
+        self.retain_until = TimeSec::EPOCH;
+    }
+}
+
 #[derive(Debug)]
 pub struct Extras<K, R = ()>(HashMap<K, Extra<R>>);
 impl<K, R> Default for Extras<K, R> {

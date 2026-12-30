@@ -3735,6 +3735,7 @@ mod tests {
             left: 1,
             asked: n,
             want,
+            ranges: vec![InfoRange::default(); n],
             limit,
             got: vec![None; n],
             failed: None,

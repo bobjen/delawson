@@ -2,7 +2,7 @@
 use super::{
     DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
     FailureDomainLevel, FailureDomainMap, MAX_STREAMS, SNState, STAGE_INSTANCES, SnStream, Stage,
-    StageTable, StreamExtra,
+    StageTable, StreamExtra, StreamExtraTable,
 };
 use common::btree::DiskExtentTree;
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
@@ -1190,6 +1190,7 @@ fn write_disk_extent_indexes(
 fn stream_head(
     stream: &SnStream,
     extra: Option<&Extra<StreamExtra>>,
+    stream_extras: &StreamExtraTable,
     extents: &ExtentTable,
 ) -> Result<StreamHead> {
     if stream.deletion.extra() != extra.is_some() {
@@ -1201,17 +1202,9 @@ fn stream_head(
         created: stream.name.created.number(),
         flags: stream.deletion.bits(),
         creator: stream.creator.get(),
-        sealed_len: u64::try_from(
-            if let Some(extra) = extra
-                && !extra.references.extents.is_empty()
-            {
-                extra.references.extents.len()
-            } else {
-                usize::from(!stream.last.is_none() && extents[stream.last.get() as usize].sealed)
-            },
-        )
-        .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?,
-        open: stream.open_extent(extents).map(|id| u64::from(id.get())),
+        sealed_len: u64::try_from(stream.sealed_len(stream_extras, extents))
+            .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?,
+        open: stream.open_extent(stream_extras, extents).map(|id| u64::from(id.get())),
         sealed_records: stream.sealed_records.number(),
         sealed_stream: stream.sealed_stream,
         retain_until: stream
@@ -1226,9 +1219,11 @@ fn write_stream(
     stream: &SnStream,
     extra: Option<&Extra<StreamExtra>>,
     pool: &common::reference_tree::SnReferenceTreePool,
+    stream_extras: &StreamExtraTable,
     extents: &ExtentTable,
 ) -> Result<()> {
-    write_piece(file, &stream_head(stream, extra, extents)?)?;
+    write_piece(file, &stream_head(stream, extra, stream_extras, extents)?)?;
+    let sealed_len = stream.sealed_len(stream_extras, extents);
     let mut ids = Vec::with_capacity(REF_CHUNK);
     let mut error = None;
     let mut write_id = |id: ExtentId| {
@@ -1244,14 +1239,10 @@ fn write_stream(
             ids = Vec::with_capacity(REF_CHUNK);
         }
     };
-    if let Some(extra) = extra
-        && !extra.references.extents.is_empty()
-    {
-        extra.references.extents.for_each(pool, |id| {
-            write_id(id);
-        });
-    } else if !stream.last.is_none() && extents[stream.last.get() as usize].sealed {
-        write_id(stream.last);
+    if let Some(extra) = extra {
+        extra.references.extents.for_each_prefix(pool, sealed_len, |id| write_id(id));
+    } else if sealed_len != 0 {
+        write_id(stream.tail(stream_extras));
     }
     if let Some(error) = error {
         return Err(error);
@@ -1283,8 +1274,9 @@ fn encode_stream_chunk(state: &SNState, first: u64, span: u64) -> Result<(u64, V
             if let Err(error) = write_stream(
                 &mut bytes,
                 stream,
-                state.stream_extras.get(&stream.name),
+                state.stream_extras.get_for(stream),
                 &state.reference_tree_pool,
+                &state.stream_extras,
                 &state.extent_table,
             ) {
                 result = Err(error);
@@ -2261,7 +2253,8 @@ fn read_stream(
     left: &mut u64,
     tree_pool: &common::reference_tree::SnReferenceTreePool,
     extents: &ExtentTable,
-) -> Result<(SnStream, Option<(StreamName, Extra<StreamExtra>)>)> {
+    stream_extras: &StreamExtraTable,
+) -> Result<SnStream> {
     let row: StreamHead = read_piece(file, left)?;
     let name = of_name(NameRow { range: row.range, stream: row.stream, created: row.created })?;
     let flags = Flags::from_bits(row.flags)?;
@@ -2292,28 +2285,39 @@ fn read_stream(
     }
     let mut stream = SnStream::with_flags(name, SnId::new(row.creator), flags);
     let last_sealed = sealed.last().copied().unwrap_or(ExtentId::NONE);
-    let tail_ids = if has_tail { sealed } else { Vec::new() };
-    let tail = ExtentRefs::from_ids(tree_pool, tail_ids, |id| {
-        let extent = extents
-            .get(id.get() as usize)
-            .ok_or_else(|| Error::new("SN checkpoint stream references an unknown extent"))?;
-        Ok((extent.records.number(), extent.logical.number(), u64::from(extent.compressed.get())))
-    })?;
-    stream.last = open.unwrap_or(last_sealed);
+    let tail = open.unwrap_or(last_sealed);
+    let mut references = sealed;
+    if let Some(open) = open {
+        references.push(open);
+    }
     stream.sealed_records = SRoff::of_number(row.sealed_records)?;
     stream.sealed_stream = row.sealed_stream;
-    let extra = if flags.extra() {
-        Some((
-            name,
+    if flags.extra() {
+        let refs = ExtentRefs::from_ids(tree_pool, references, |id| {
+            let extent = extents
+                .get(id.get() as usize)
+                .ok_or_else(|| Error::new("SN checkpoint stream references an unknown extent"))?;
+            if Some(id) == open {
+                return Ok((0, 0, 0));
+            }
+            Ok((
+                extent.records.number(),
+                extent.logical.number(),
+                u64::from(extent.compressed.get()),
+            ))
+        })?;
+        stream_extras.install(
+            &mut stream,
             Extra {
                 retain_until: row.retain_until.map_or(TimeSec::EPOCH, TimeSec::new),
-                references: StreamExtra { extents: tail },
+                references: StreamExtra { tail, extents: refs },
             },
-        ))
+            tree_pool,
+        )?;
     } else {
-        None
-    };
-    Ok((stream, extra))
+        stream.tail_or_extra = tail.get();
+    }
+    Ok(stream)
 }
 
 fn read_streams(
@@ -2359,11 +2363,11 @@ fn read_streams(
     if slot_at != slots.len() {
         return Err(Error::new("SN checkpoint stream slot count mismatch"));
     }
-    let extras = Mutex::new(Vec::new());
     let restored = AtomicU64::new(0);
     let table = &state.stream_map;
     let tree_pool = &state.reference_tree_pool;
     let extents = &state.extent_table;
+    let stream_extras = &state.stream_extras;
     raft::checkpoint::read_chunks(&*file, chunks, workers, "SN streams", |chunk, bytes| {
         let chunk_end = chunk
             .first
@@ -2394,7 +2398,6 @@ fn read_streams(
             )
             .ok_or_else(|| Error::new("SN checkpoint stream slot range overflow"))?;
         let mut loaded = 0u64;
-        let mut found = Vec::new();
         for bucket in chunk.first..chunk_end {
             let bucket_count = read_u64_left(&mut input, &mut left)?;
             let bucket_count = usize::try_from(bucket_count)
@@ -2407,9 +2410,10 @@ fn read_streams(
                     if made == bucket_count || next_error.is_some() {
                         return Ok(None);
                     }
-                    let (stream, extra) =
-                        match read_stream(&mut input, &mut left, tree_pool, extents) {
-                            Ok(value) => value,
+                    let stream =
+                        match read_stream(&mut input, &mut left, tree_pool, extents, stream_extras)
+                        {
+                            Ok(stream) => stream,
                             Err(error) => {
                                 next_error = Some(error);
                                 return Ok(None);
@@ -2426,9 +2430,6 @@ fn read_streams(
                     };
                     at += 1;
                     made += 1;
-                    if let Some(extra) = extra {
-                        found.push(extra);
-                    }
                     Ok(Some((index, stream)))
                 })
             }
@@ -2446,7 +2447,6 @@ fn read_streams(
         if left != 0 || loaded != chunk.items || at != slot_end {
             return Err(Error::new("trailing or missing SN checkpoint stream data"));
         }
-        extras.lock().map_err(|_| Error::new("SN checkpoint extra queue poisoned"))?.extend(found);
         restored.fetch_add(loaded, Ordering::Relaxed);
         Ok(())
     })?;
@@ -2455,13 +2455,6 @@ fn read_streams(
         .stream_map
         .finish_restore(loaded)
         .map_err(|error| Error::new(format!("finish SN stream restore: {error}")))?;
-    let extras =
-        extras.into_inner().map_err(|_| Error::new("SN checkpoint extra queue poisoned"))?;
-    for (name, value) in extras {
-        if state.stream_extras.restore(name, value).is_some() {
-            return Err(Error::new("duplicate SN checkpoint stream extra"));
-        }
-    }
     slots.clear();
     Ok(())
 }

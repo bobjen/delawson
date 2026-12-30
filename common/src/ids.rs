@@ -142,6 +142,7 @@ id!(SnDiskId, "an SN disk index");
 id!(RangeId, u64, "a range");
 id!(ObjectId, "an object");
 id!(StreamId, "a stream");
+id!(StreamExtraId, "a stream extra");
 id!(ExtentId, "an extent");
 // A process-local EN slot for an extent instance. Checkpoints store this slot
 // beside the persistent disk/SN/extent identity, then remap it on load.

@@ -724,6 +724,102 @@ impl<
         }
     }
 
+    /// Visit the first count references without walking the remaining suffix.
+    pub fn for_each_prefix(
+        &self,
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        count: usize,
+        mut visit: impl FnMut(I),
+    ) {
+        let count = count.min(self.len());
+        match &self.repr {
+            Repr::Empty => {}
+            Repr::One(id) => {
+                if count != 0 {
+                    visit(*id);
+                }
+            }
+            Repr::Array(ids) => ids.references[..count].iter().copied().for_each(visit),
+            Repr::Leaf(leaf) => leaf.references[..count].iter().copied().for_each(visit),
+            Repr::Tree { root } => visit_prefix_node(pool, *root, count, &mut visit),
+        }
+    }
+    /// Add the final reference's newly known lengths when an open tail is sealed.
+    pub fn increase_last(
+        &mut self,
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        records: u64,
+        logical: u64,
+        compressed: u64,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Err(Error::new("cannot update the tail of an empty reference list"));
+        }
+        let new_records = checked_records(self.records, records)?;
+        let new_logical = capped_total(self.logical, logical);
+        match &mut self.repr {
+            Repr::Empty => unreachable!(),
+            Repr::One(_) | Repr::Array(_) => {}
+            Repr::Leaf(leaf) => {
+                leaf.compressed = capped_total(leaf.compressed, compressed);
+                let prefix = leaf.prefixes.last_mut().expect("nonempty leaf has a prefix");
+                prefix.records = checked_records(prefix.records, records)?;
+                prefix.logical = capped_total(prefix.logical, logical);
+            }
+            Repr::Tree { root } => {
+                increase_tree_last(pool, *root, records, logical, compressed)?;
+            }
+        }
+        self.records = new_records;
+        self.logical = new_logical;
+        Ok(())
+    }
+    /// Remove an open tail that was inserted with zero lengths and never finalized.
+    pub fn pop_zero_tail(
+        &mut self,
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+    ) -> Option<I> {
+        if self.len == 0 {
+            return None;
+        }
+        let id = self.get(pool, self.len() - 1).expect("tail index is in range");
+        match &mut self.repr {
+            Repr::Empty => unreachable!(),
+            Repr::One(_) => self.repr = Repr::Empty,
+            Repr::Array(items) => {
+                items.references.pop();
+            }
+            Repr::Leaf(leaf) => {
+                leaf.references.pop();
+                leaf.prefixes.truncate(leaf.references.len().div_ceil(INLINE_CAPACITY));
+            }
+            Repr::Tree { root } => pop_tree_tail(pool, *root),
+        }
+        self.len -= 1;
+        Some(id)
+    }
+
     pub fn get(
         &self,
         pool: &ReferenceTreePool<
@@ -2128,6 +2224,167 @@ fn visit_node<
             visit_node(pool, child.index, visit);
         }
     }
+}
+
+fn visit_prefix_node<
+    I: ReferenceId,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+    count: usize,
+    visit: &mut impl FnMut(I),
+) {
+    if count == 0 {
+        return;
+    }
+    let header = pool.header(index);
+    if header.kind == LEAF_KIND as u32 {
+        let leaf = unsafe {
+            &*(&pool.node(index).leaf
+                as *const ManuallyDrop<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>)
+                .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
+        };
+        for id in leaf.references[..count.min(header.count as usize)].iter().copied() {
+            visit(I::from_raw(id));
+        }
+        return;
+    }
+    let branch = unsafe {
+        &*(&pool.node(index).branch as *const ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>()
+    };
+    let mut remaining = count;
+    for child in branch.children[..header.count as usize].iter() {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(child.references as usize);
+        visit_prefix_node(pool, child.index, take, visit);
+        remaining -= take;
+    }
+}
+fn increase_tree_last<
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+    records: u64,
+    logical: u64,
+    compressed: u64,
+) -> Result<()> {
+    let header = pool.header(index);
+    if header.kind == LEAF_KIND as u32 {
+        let leaf = unsafe {
+            &mut *(&mut pool.node_mut(index).leaf
+                as *mut ManuallyDrop<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>)
+                .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
+        };
+        leaf.header.records = checked_records(leaf.header.records, records)?;
+        leaf.header.logical = capped_total(leaf.header.logical, logical);
+        leaf.header.compressed = capped_total(leaf.header.compressed, compressed);
+        let prefix = &mut leaf.prefixes[(leaf.header.count as usize - 1) / INLINE_CAPACITY];
+        prefix.records = checked_records(prefix.records, records)?;
+        prefix.logical = capped_total(prefix.logical, logical);
+        return Ok(());
+    }
+    let count = header.count as usize;
+    let child_index = unsafe {
+        let branch = &*(&pool.node(index).branch
+            as *const ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>();
+        branch.children[count - 1].index
+    };
+    increase_tree_last(pool, child_index, records, logical, compressed)?;
+    let branch = unsafe {
+        &mut *(&mut pool.node_mut(index).branch as *mut ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>()
+    };
+    let child = pool.summary(child_index);
+    let previous = if count > 1 { branch.children[count - 2] } else { Child::default() };
+    let cumulative_records = checked_records(previous.records, child.records)?;
+    let cumulative_logical = capped_total(previous.logical, child.logical);
+    let cumulative_references = previous.references + child.references;
+    branch.children[count - 1] = Child {
+        index: child_index,
+        references: cumulative_references,
+        records: cumulative_records,
+        logical: cumulative_logical,
+    };
+    branch.header.references = cumulative_references;
+    branch.header.records = cumulative_records;
+    branch.header.logical = cumulative_logical;
+    branch.header.compressed = capped_total(branch.header.compressed, compressed);
+    Ok(())
+}
+fn pop_tree_tail<
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+) {
+    let header = pool.header(index);
+    if header.kind == LEAF_KIND as u32 {
+        let leaf = unsafe {
+            &mut *(&mut pool.node_mut(index).leaf
+                as *mut ManuallyDrop<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>)
+                .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
+        };
+        assert!(leaf.header.count != 0);
+        leaf.header.count -= 1;
+        leaf.header.references -= 1;
+        return;
+    }
+    let count = header.count as usize;
+    let child_index = unsafe {
+        let branch = &*(&pool.node(index).branch
+            as *const ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>();
+        branch.children[count - 1].index
+    };
+    pop_tree_tail(pool, child_index);
+    let branch = unsafe {
+        &mut *(&mut pool.node_mut(index).branch as *mut ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>()
+    };
+    branch.header.references -= 1;
+    branch.children[count - 1].references -= 1;
 }
 
 fn get_node<

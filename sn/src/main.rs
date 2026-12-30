@@ -21,7 +21,9 @@ use common::config::{SNConfig, ServiceKind};
 use common::deletion::{
     Delete, Extra, Extras, Flags, SharedExtras, Target, bad, read_soft_deleted,
 };
-use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
+use common::ids::{
+    DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamExtraId, StreamId,
+};
 use common::info::{
     ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing, StreamDone, StreamName, Totals,
 };
@@ -99,9 +101,9 @@ fn read_names(payload: &mut StructReader<'_>, count: u64) -> Result<Vec<StreamNa
 struct SnStream {
     /// Next stream in its hash bucket while live, or next pool slot while free.
     link: u32,
-    /// The final extent in the stream, whether open or sealed. When a sealed
-    /// stream has multiple extents, its final sealed extent is also in the sidecar.
-    last: ExtentId,
+    /// EXTRA clear: final ExtentId. EXTRA set: a compact StreamExtraId pool index.
+    /// The sidecar's ordered extent list includes its final extent even while open.
+    tail_or_extra: u32,
     /// Full key for chain lookup; live bucket chains are ordered by this name.
     name: StreamName,
     /// The SN that created this stream's extents, which is part of their name
@@ -157,7 +159,7 @@ impl SnStream {
             name,
             deletion,
             creator,
-            last: ExtentId::NONE,
+            tail_or_extra: ExtentId::NONE.get(),
             sealed_records: SRoff::ZERO,
             sealed_stream: false,
             localflags: AtomicU8::new(0),
@@ -169,7 +171,7 @@ impl SnStream {
         self.name = name;
         self.deletion = stream.deletion;
         self.creator = stream.creator;
-        self.last = stream.last;
+        self.tail_or_extra = stream.tail_or_extra;
         self.sealed_records = stream.sealed_records;
         self.sealed_stream = stream.sealed_stream;
         self.localflags.store(0, Ordering::Release);
@@ -181,7 +183,7 @@ impl SnStream {
         self.name = StreamName::default();
         self.deletion = Flags::default();
         self.creator = SnId::FIRST;
-        self.last = ExtentId::NONE;
+        self.tail_or_extra = ExtentId::NONE.get();
         self.sealed_records = SRoff::ZERO;
         self.sealed_stream = false;
         self.localflags.store(0, Ordering::Release);
@@ -191,33 +193,253 @@ impl SnStream {
         self.localflags.load(Ordering::Acquire) & STREAM_SEAL_IN_PROGRESS != 0
     }
 
-    fn open_extent(&self, extents: &ExtentTable) -> Option<ExtentId> {
-        (!self.last.is_none() && !extents[self.last.get() as usize].sealed).then_some(self.last)
+    fn extra_id(&self) -> Option<StreamExtraId> {
+        self.deletion.extra().then(|| StreamExtraId::new(self.tail_or_extra))
     }
 
-    fn sealed_len(&self, extras: &Extras<StreamName, StreamExtra>, extents: &ExtentTable) -> usize {
-        let sidecar = self
-            .deletion
-            .extra()
-            .then(|| extras.get(&self.name).map(|extra| &extra.references.extents))
-            .flatten();
-        if let Some(sidecar) = sidecar
-            && !sidecar.is_empty()
-        {
-            return sidecar.len();
+    fn tail(&self, extras: &StreamExtraTable) -> ExtentId {
+        if let Some(id) = self.extra_id() {
+            extras.get(id).map_or(ExtentId::NONE, |extra| extra.references.tail)
+        } else {
+            ExtentId::new(self.tail_or_extra)
         }
-        usize::from(!self.last.is_none() && extents[self.last.get() as usize].sealed)
+    }
+
+    fn open_extent(&self, extras: &StreamExtraTable, extents: &ExtentTable) -> Option<ExtentId> {
+        let tail = self.tail(extras);
+        (!tail.is_none() && !extents[tail.get() as usize].sealed).then_some(tail)
+    }
+
+    fn sealed_len(&self, extras: &StreamExtraTable, extents: &ExtentTable) -> usize {
+        if let Some(id) = self.extra_id() {
+            let Some(extra) = extras.get(id) else { return 0 };
+            let count = extra.references.extents.len();
+            count.saturating_sub(usize::from(self.open_extent(extras, extents).is_some()))
+        } else {
+            let tail = ExtentId::new(self.tail_or_extra);
+            usize::from(!tail.is_none() && extents[tail.get() as usize].sealed)
+        }
     }
 }
 
 #[derive(Default)]
 struct StreamExtra {
-    /// The complete sealed reference sequence for a multi-extent stream. This
-    /// sidecar also holds retention metadata while a stream is soft-deleted.
+    /// The final extent is cached for O(1) open-tail checks and is also in extents.
+    tail: ExtentId,
+    /// Complete ordered extent references, including the open final extent.
     extents: ExtentRefs,
 }
 
 const MAX_STREAMS: u32 = u32::MAX;
+
+#[repr(C)]
+struct StreamExtraSlot {
+    extra: Extra<StreamExtra>,
+}
+
+unsafe impl pool::PoolItem for StreamExtraSlot {
+    unsafe fn init(slot: *mut Self) {
+        // SAFETY: the pool supplies aligned, fresh storage for one stream-extra slot.
+        unsafe { slot.write(Self { extra: Extra::default() }) };
+    }
+}
+
+type StreamExtraPool = pool::Pool<StreamExtraSlot, { align_of::<StreamExtraSlot>() }>;
+
+/// Process-local sidecars addressed directly by compact StreamExtraId values.
+/// A slot is retained until checkpoint replay or process restart.
+struct StreamExtraTable {
+    slots: StreamExtraPool,
+    base: NonNull<StreamExtraSlot>,
+    len: AtomicUsize,
+}
+
+// SAFETY: the pool mapping is stable; global SN state locks protect slot contents.
+unsafe impl Send for StreamExtraTable {}
+unsafe impl Sync for StreamExtraTable {}
+
+impl StreamExtraTable {
+    fn new() -> Result<Self> {
+        let slots = StreamExtraPool::new(MAX_STREAMS, 0)
+            .map_err(|error| Error::new(format!("reserve SN stream-extra pool: {error}")))?;
+        let base = slots.base_ptr();
+        let len = AtomicUsize::new(slots.issued_blocks() as usize);
+        Ok(Self { slots, base, len })
+    }
+
+    fn ptr(&self, id: StreamExtraId) -> Option<*mut StreamExtraSlot> {
+        let index = id.get();
+        if id.is_none() || index as usize >= self.len.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(unsafe { self.base.as_ptr().add(index as usize) })
+    }
+
+    fn get(&self, id: StreamExtraId) -> Option<&Extra<StreamExtra>> {
+        let ptr = self.ptr(id)?;
+        if self.slots.is_free(id.get()).ok()? {
+            return None;
+        }
+        Some(unsafe { &(*ptr).extra })
+    }
+
+    fn get_mut(&mut self, id: StreamExtraId) -> Option<&mut Extra<StreamExtra>> {
+        let ptr = self.ptr(id)?;
+        if self.slots.is_free(id.get()).ok()? {
+            return None;
+        }
+        Some(unsafe { &mut (*ptr).extra })
+    }
+
+    fn get_for(&self, stream: &SnStream) -> Option<&Extra<StreamExtra>> {
+        self.get(stream.extra_id()?)
+    }
+
+    fn ensure_for_stream(
+        &self,
+        stream: &mut SnStream,
+        extents: &ExtentTable,
+        tree_pool: &ReferenceTreePool,
+    ) -> Result<()> {
+        if let Some(id) = stream.extra_id() {
+            return self
+                .get(id)
+                .map(|_| ())
+                .ok_or_else(|| Error::new("stream EXTRA flag has no StreamExtra slot"));
+        }
+        let tail = ExtentId::new(stream.tail_or_extra);
+        let ids = if tail.is_none() { Vec::new() } else { vec![tail] };
+        let references = ExtentRefs::from_ids(tree_pool, ids, |id| {
+            let extent = extents
+                .get(id.get() as usize)
+                .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
+            if !extent.sealed {
+                return Ok((0, 0, 0));
+            }
+            Ok((
+                extent.records.number(),
+                extent.logical.number(),
+                SCoff::from_extent(extent.compressed).number(),
+            ))
+        })?;
+        self.install(
+            stream,
+            Extra {
+                retain_until: TimeSec::EPOCH,
+                references: StreamExtra { tail, extents: references },
+            },
+            tree_pool,
+        )
+    }
+
+    fn transition(
+        &mut self,
+        stream: &mut SnStream,
+        now: TimeSec,
+        retention: Option<TimeIntSec64>,
+        hard: bool,
+        maximum: TimeIntSec64,
+        extents: &ExtentTable,
+        tree_pool: &ReferenceTreePool,
+    ) -> Result<bool> {
+        if stream.deletion.retired() {
+            return Ok(false);
+        }
+        if retention.is_none() && !hard {
+            return Err(Error::new("empty deletion request"));
+        }
+        if retention.is_some() && !stream.deletion.soft_deleted() {
+            self.ensure_for_stream(stream, extents, tree_pool)?;
+        }
+        let id = stream
+            .extra_id()
+            .ok_or_else(|| Error::new("stream deletion has no retention sidecar"))?;
+        self.get_mut(id)
+            .ok_or_else(|| Error::new("stream deletion sidecar is missing"))?
+            .transition(&mut stream.deletion, now, retention, hard, maximum)
+    }
+
+    fn remaining(&self, stream: &SnStream, now: TimeSec) -> Result<TimeIntSec64> {
+        self.get_for(stream).ok_or_else(|| Error::new("missing retention metadata"))?.remaining(now)
+    }
+
+    fn reclaimable(&self, stream: &SnStream, now: TimeSec) -> bool {
+        self.get_for(stream).is_some_and(|extra| extra.reclaimable(stream.deletion, now))
+    }
+
+    fn reclaim(
+        &mut self,
+        stream: &mut SnStream,
+        now: TimeSec,
+        tree_pool: &ReferenceTreePool,
+    ) -> bool {
+        let Some(id) = stream.extra_id() else { return false };
+        let Some(extra) = self.get_mut(id) else { return false };
+        if !extra.reclaimable(stream.deletion, now) {
+            return false;
+        }
+        extra.references.extents.clear(tree_pool);
+        extra.clear_extra(&mut stream.deletion);
+        stream.tail_or_extra = ExtentId::NONE.get();
+        true
+    }
+
+    fn allocate(
+        &self,
+        extra: Extra<StreamExtra>,
+    ) -> std::result::Result<StreamExtraId, (Error, Extra<StreamExtra>)> {
+        let block = match self.slots.alloc_with_len(&self.len) {
+            Ok(block) => block,
+            Err(error) => {
+                return Err((Error::new(format!("allocate SN stream-extra slot: {error}")), extra));
+            }
+        };
+        let id = StreamExtraId::new(block.index());
+        unsafe { (*self.base.as_ptr().add(id.get() as usize)).extra = extra };
+        std::mem::forget(block);
+        Ok(id)
+    }
+
+    fn install(
+        &self,
+        stream: &mut SnStream,
+        extra: Extra<StreamExtra>,
+        tree_pool: &ReferenceTreePool,
+    ) -> Result<()> {
+        let id = match self.allocate(extra) {
+            Ok(id) => id,
+            Err((error, mut extra)) => {
+                extra.references.extents.clear(tree_pool);
+                return Err(error);
+            }
+        };
+        stream.tail_or_extra = id.get();
+        stream.deletion.set_extra();
+        Ok(())
+    }
+
+    fn clear(&mut self, tree_pool: &ReferenceTreePool) {
+        let len = self.len.load(Ordering::Acquire);
+        for index in 0..len {
+            let index = index as u32;
+            if !self.slots.is_free(index).expect("issued stream-extra slot") {
+                let slot = unsafe { &mut *self.base.as_ptr().add(index as usize) };
+                slot.extra.references.extents.clear(tree_pool);
+                slot.extra = Extra::default();
+                unsafe { self.slots.release_allocated(index) }
+                    .expect("release stream-extra slot during replay");
+            }
+        }
+    }
+}
+
+impl Drop for StreamExtraTable {
+    fn drop(&mut self) {
+        for index in 0..self.len.load(Ordering::Acquire) {
+            unsafe { std::ptr::drop_in_place(self.base.as_ptr().add(index)) };
+        }
+    }
+}
 type StreamTable = pool::LinearHash<
     'static,
     SnStream,
@@ -3610,7 +3832,7 @@ struct SNState {
     disk_usage_built_at: Option<TimeSec>,
     /// Side metadata whose lifetime follows its owning stream or extent.
     retired_streams: std::collections::HashSet<StreamName>,
-    stream_extras: Extras<StreamName, StreamExtra>,
+    stream_extras: StreamExtraTable,
     extent_extras: SharedExtras<(ExtentId, TimeSec)>,
     /// Primary-only waiters for an extent that is being created by Raft.
     /// The global lock protects the map; each value has a lock-free waiter stack.
@@ -3670,6 +3892,7 @@ impl SNState {
             .map_err(|error| Error::new(format!("reserve SN staging area table: {error}")))?;
         let disk_extent_indexes = DiskExtentIndexes::new(max_extents)
             .map_err(|error| Error::new(format!("reserve SN disk extent indexes: {error}")))?;
+        let stream_extras = StreamExtraTable::new()?;
         Ok(Self {
             stream_map,
             reference_tree_pool,
@@ -3685,7 +3908,7 @@ impl SNState {
             initial_placement_level: FailureDomainLevel::Disk,
             disk_usage_built_at: None,
             retired_streams: std::collections::HashSet::new(),
-            stream_extras: Extras::default(),
+            stream_extras,
             extent_extras: Extras::default(),
             pending_opens: HashMap::new(),
             seal_gates: HashMap::new(),
@@ -3813,6 +4036,7 @@ enum OpenCheck {
 struct StreamRefs<'a> {
     inline: ExtentId,
     tail: Option<&'a ExtentRefs>,
+    tail_len: usize,
     pool: &'a ReferenceTreePool,
 }
 
@@ -3918,21 +4142,21 @@ impl StreamExtentCursor<'_> {
 
 impl StreamRefs<'_> {
     fn len(&self) -> usize {
-        if self.inline.is_none() { self.tail.map_or(0, ExtentRefs::len) } else { 1 }
+        if self.inline.is_none() { self.tail_len } else { 1 }
     }
 
     fn for_each(&self, mut visit: impl FnMut(ExtentId)) {
         if !self.inline.is_none() {
             visit(self.inline);
         } else if let Some(tail) = self.tail {
-            tail.for_each(self.pool, visit);
+            tail.for_each_prefix(self.pool, self.tail_len, visit);
         }
     }
 
     #[cfg(test)]
     fn get(&self, index: usize) -> Option<ExtentId> {
         if self.inline.is_none() {
-            self.tail?.get(self.pool, index)
+            (index < self.tail_len).then(|| self.tail?.get(self.pool, index)).flatten()
         } else {
             (index == 0).then_some(self.inline)
         }
@@ -3943,6 +4167,9 @@ impl StreamRefs<'_> {
         ordinal: usize,
         mut measure: impl FnMut(ExtentId) -> Result<(u64, u64)>,
     ) -> Result<Option<StreamExtentCursor<'a>>> {
+        if ordinal >= self.len() {
+            return Ok(None);
+        }
         if !self.inline.is_none() {
             if ordinal != 0 {
                 return Ok(None);
@@ -4015,23 +4242,22 @@ impl StreamRefs<'_> {
 
 fn stream_refs_with<'a>(
     stream: &SnStream,
-    extras: &'a Extras<StreamName, StreamExtra>,
+    extras: &'a StreamExtraTable,
     pool: &'a ReferenceTreePool,
     extents: &ExtentTable,
 ) -> StreamRefs<'a> {
-    let tail = stream
-        .deletion
-        .extra()
-        .then(|| extras.get(&stream.name).map(|extra| &extra.references.extents))
-        .flatten()
-        .filter(|references| !references.is_empty());
-    let inline =
-        if tail.is_none() && !stream.last.is_none() && extents[stream.last.get() as usize].sealed {
-            stream.last
-        } else {
-            ExtentId::NONE
-        };
-    StreamRefs { inline, tail, pool }
+    let extra = extras.get_for(stream);
+    let tail = extra.map(|extra| &extra.references.extents);
+    let tail_len = tail.map_or(0, ExtentRefs::len).saturating_sub(usize::from(
+        stream.open_extent(extras, extents).is_some() && tail.is_some(),
+    ));
+    let tail_id = stream.tail(extras);
+    let inline = if tail.is_none() && !tail_id.is_none() && extents[tail_id.get() as usize].sealed {
+        tail_id
+    } else {
+        ExtentId::NONE
+    };
+    StreamRefs { inline, tail, tail_len, pool }
 }
 
 fn stream_refs<'a>(state: &'a SNState, stream: &SnStream) -> StreamRefs<'a> {
@@ -4041,7 +4267,8 @@ fn stream_refs<'a>(state: &'a SNState, stream: &SnStream) -> StreamRefs<'a> {
 fn stream_totals(state: &SNState, stream: &SnStream) -> Totals {
     let refs = stream_refs(state, stream);
     let extents = &state.extent_table;
-    let count = refs.len() as u64 + u64::from(stream.open_extent(extents).is_some());
+    let count =
+        refs.len() as u64 + u64::from(stream.open_extent(&state.stream_extras, extents).is_some());
     let logical = refs
         .prefix(refs.len(), |id| {
             let extent = extents
@@ -4076,116 +4303,78 @@ fn stream_totals(state: &SNState, stream: &SnStream) -> Totals {
 
 fn push_sealed_reference(
     stream: &mut SnStream,
-    stream_extras: &mut Extras<StreamName, StreamExtra>,
+    stream_extras: &mut StreamExtraTable,
     pool: &ReferenceTreePool,
-    extents: &ExtentTable,
+    _extents: &ExtentTable,
     id: ExtentId,
     records: ERoff,
     logical: ELoff,
     compressed: ECoff,
 ) -> Result<()> {
-    let sidecar_len =
-        stream_extras.get(&stream.name).map_or(0, |extra| extra.references.extents.len());
-    // Keep an empty sealed extent live but unreferenced. GC can reclaim it later;
-    // immediately retiring it can race with append completion and warm sync.
+    if stream.tail(stream_extras) != id {
+        return Err(Error::new("sealed extent is not the stream tail"));
+    }
+
     if records.number() == 0 && logical.number() == 0 {
-        if stream.last == id {
-            if sidecar_len == 0 {
-                stream.last = ExtentId::NONE;
-            } else {
-                let extra =
-                    stream_extras.get(&stream.name).expect("nonempty stream sidecar exists");
-                let previous = extra
-                    .references
-                    .extents
-                    .get(pool, sidecar_len - 1)
-                    .expect("sidecar tail exists");
-                if sidecar_len == 1 {
-                    if stream.deletion.soft_deleted() {
-                        stream_extras
-                            .get_mut(&stream.name)
-                            .expect("single-reference stream sidecar exists")
-                            .references
-                            .extents
-                            .clear(pool);
-                    } else {
-                        let mut extra = stream_extras
-                            .remove(&stream.name)
-                            .expect("single-reference stream sidecar exists");
-                        extra.references.extents.clear(pool);
-                        stream.deletion.clear_extra();
-                    }
-                }
-                stream.last = previous;
+        if let Some(extra_id) = stream.extra_id() {
+            let extra = stream_extras.get_mut(extra_id).expect("stream EXTRA sidecar is installed");
+            let removed = extra.references.extents.pop_zero_tail(pool);
+            if removed != Some(id) {
+                return Err(Error::new("zero-length sealed extent is not the sidecar tail"));
             }
+            extra.references.tail = extra
+                .references
+                .extents
+                .get(pool, extra.references.extents.len().saturating_sub(1))
+                .unwrap_or(ExtentId::NONE);
+            if extra.references.extents.len() <= 1 && !stream.deletion.soft_deleted() {
+                let inline = extra.references.extents.get(pool, 0).unwrap_or(ExtentId::NONE);
+                extra.references.extents.clear(pool);
+                stream.tail_or_extra = inline.get();
+                stream.deletion.clear_extra();
+            }
+        } else {
+            stream.tail_or_extra = ExtentId::NONE.get();
         }
         return Ok(());
     }
-    let measure = |reference: ExtentId| {
-        let (extent_records, extent_logical, extent_compressed) = if reference == id {
-            (records.number(), logical.number(), SCoff::from_extent(compressed).number())
-        } else {
-            let extent = extents
-                .get(reference.get() as usize)
-                .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
-            (
-                extent.records.number(),
-                extent.logical.number(),
-                SCoff::from_extent(extent.compressed).number(),
-            )
-        };
-        Ok((extent_records, extent_logical, extent_compressed))
-    };
-    if sidecar_len != 0 {
+
+    if let Some(extra_id) = stream.extra_id() {
         stream_extras
-            .get_mut(&stream.name)
-            .expect("stream EXTRA sidecar was installed")
+            .get_mut(extra_id)
+            .expect("stream EXTRA sidecar is installed")
             .references
             .extents
-            .push(
+            .increase_last(
                 pool,
-                id,
                 records.number(),
                 logical.number(),
                 SCoff::from_extent(compressed).number(),
-                measure,
             )?;
-    } else if stream.last.is_none() {
-        stream.last = id;
-    } else if stream.last != id {
-        let previous = stream.last;
-        let references = ExtentRefs::from_ids(pool, vec![previous, id], measure)?;
-        if !stream.deletion.extra() {
-            stream_extras.restore(stream.name, Extra::default());
-            stream.deletion.set_extra();
-        }
-        stream_extras
-            .get_mut(&stream.name)
-            .expect("stream EXTRA sidecar was installed")
-            .references = StreamExtra { extents: references };
     }
-    stream.last = id;
     Ok(())
 }
 
-/// Move a sealed inline tail into the sidecar before replacing it with a new open tail.
+/// Move an inline sealed tail into a sidecar before replacing it with a new open tail.
 fn set_open_tail(
     stream: &mut SnStream,
-    stream_extras: &mut Extras<StreamName, StreamExtra>,
+    stream_extras: &mut StreamExtraTable,
     pool: &ReferenceTreePool,
     extents: &ExtentTable,
     id: ExtentId,
 ) -> Result<()> {
-    if !stream.last.is_none() {
-        let previous = &extents[stream.last.get() as usize];
-        if !previous.sealed {
-            return Err(Error::new("stream already has an open extent"));
-        }
-        let sidecar_len =
-            stream_extras.get(&stream.name).map_or(0, |extra| extra.references.extents.len());
-        if sidecar_len == 0 {
-            let previous_id = stream.last;
-            let references = ExtentRefs::from_ids(pool, vec![previous_id], |reference| {
+    let previous = stream.tail(stream_extras);
+    if !previous.is_none() && !extents[previous.get() as usize].sealed {
+        return Err(Error::new("stream already has an open extent"));
+    }
+
+    if let Some(extra_id) = stream.extra_id() {
+        let extra = stream_extras.get_mut(extra_id).expect("stream EXTRA sidecar is installed");
+        let references = &mut extra.references.extents;
+        references.push(pool, id, 0, 0, 0, |reference| {
+            if reference == id {
+                Ok((0, 0, 0))
+            } else {
                 let extent = extents
                     .get(reference.get() as usize)
                     .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
@@ -4194,19 +4383,38 @@ fn set_open_tail(
                     extent.logical.number(),
                     SCoff::from_extent(extent.compressed).number(),
                 ))
-            })?;
-            if !stream.deletion.extra() {
-                stream_extras.restore(stream.name, Extra::default());
-                stream.deletion.set_extra();
             }
-            stream_extras
-                .get_mut(&stream.name)
-                .expect("stream EXTRA sidecar was installed")
-                .references = StreamExtra { extents: references };
-        }
+        })?;
+        extra.references.tail = id;
+        return Ok(());
     }
-    stream.last = id;
-    Ok(())
+
+    if previous.is_none() {
+        stream.tail_or_extra = id.get();
+        return Ok(());
+    }
+
+    let references = ExtentRefs::from_ids(pool, vec![previous, id], |reference| {
+        if reference == id {
+            return Ok((0, 0, 0));
+        }
+        let extent = extents
+            .get(reference.get() as usize)
+            .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
+        Ok((
+            extent.records.number(),
+            extent.logical.number(),
+            SCoff::from_extent(extent.compressed).number(),
+        ))
+    })?;
+    stream_extras.install(
+        stream,
+        Extra {
+            retain_until: TimeSec::EPOCH,
+            references: StreamExtra { tail: id, extents: references },
+        },
+        pool,
+    )
 }
 
 fn sealed_reply(state: &SNState, stream: &SnStream, status: Status) -> Resp {
@@ -4250,7 +4458,7 @@ fn open_check(state: &SNState, name: StreamName) -> OpenCheck {
     if !stream.deletion.readable(false) {
         return OpenCheck::Answer(bad("stream is deleted"));
     }
-    if let Some(id) = stream.open_extent(&state.extent_table) {
+    if let Some(id) = stream.open_extent(&state.stream_extras, &state.extent_table) {
         return OpenCheck::Extent(
             state.extent_snapshot(id).expect("open extent has valid instance metadata"),
             stream.sealed_records,
@@ -4274,7 +4482,7 @@ fn check_delete(
     if flags.retired() {
         return Ok(());
     }
-    let old_until = state.stream_extras.get(&name).map(|extra| extra.retain_until);
+    let old_until = state.stream_extras.get_for(stream).map(|extra| extra.retain_until);
     match (retention, hard) {
         (Some(interval), true) if !flags.soft_deleted() => {
             if interval.get() >= 0 {
@@ -4309,7 +4517,7 @@ fn check_delete(
     if reference_overflow {
         return Err(Error::new("extent reference count overflow"));
     }
-    if let Some(id) = stream.open_extent(&state.extent_table) {
+    if let Some(id) = stream.open_extent(&state.stream_extras, &state.extent_table) {
         let count = copies.entry(id).or_default();
         *count =
             count.checked_add(1).ok_or_else(|| Error::new("extent reference count overflow"))?;
@@ -6233,7 +6441,7 @@ fn apply_sn_slot_with_changes(
                     return Err(Error::new("stream is deleted"));
                 } else if let Some(done) = cmd.done
                     && (!stream.sealed_stream
-                        || stream.open_extent(extent_table).is_some()
+                        || stream.open_extent(stream_extras, extent_table).is_some()
                         || stream.sealed_len(stream_extras, extent_table) != 0
                         || stream.sealed_records != done.records)
                 {
@@ -6280,7 +6488,7 @@ fn apply_sn_slot_with_changes(
             if map.get(&cmd.destination).is_some_and(|stream| {
                 !stream.deletion.readable(false)
                     || stream.sealed_stream
-                    || stream.open_extent(extent_table).is_some()
+                    || stream.open_extent(stream_extras, extent_table).is_some()
                     || stream.sealed_len(stream_extras, extent_table) != 0
             }) {
                 return Err(Error::new("concat destination is not empty and open"));
@@ -6296,9 +6504,9 @@ fn apply_sn_slot_with_changes(
                     return Err(Error::new("cannot concatenate deleted streams"));
                 }
                 if !left.sealed_stream
-                    || left.open_extent(extent_table).is_some()
+                    || left.open_extent(stream_extras, extent_table).is_some()
                     || !right.sealed_stream
-                    || right.open_extent(extent_table).is_some()
+                    || right.open_extent(stream_extras, extent_table).is_some()
                 {
                     return Err(Error::new("only sealed streams may be concatenated"));
                 }
@@ -6372,6 +6580,7 @@ fn apply_sn_slot_with_changes(
             let new_stream_refs = StreamRefs {
                 inline,
                 tail: (!new_refs.is_empty()).then_some(&new_refs),
+                tail_len: new_refs.len(),
                 pool: reference_tree_pool,
             };
             let mut retained = 0usize;
@@ -6410,16 +6619,32 @@ fn apply_sn_slot_with_changes(
                 return Err(error);
             }
             let destination = map.get_mut(&cmd.destination).expect("concat destination exists");
-            destination.last = last;
-            if !new_refs.is_empty() {
-                stream_extras.restore(
-                    cmd.destination,
-                    Extra {
-                        retain_until: TimeSec::EPOCH,
-                        references: StreamExtra { extents: new_refs },
-                    },
-                );
-                destination.deletion.set_extra();
+            if new_refs.is_empty() {
+                destination.tail_or_extra = inline.get();
+            } else {
+                let extra = Extra {
+                    retain_until: TimeSec::EPOCH,
+                    references: StreamExtra { tail: last, extents: new_refs },
+                };
+                match stream_extras.allocate(extra) {
+                    Ok(id) => {
+                        destination.tail_or_extra = id.get();
+                        destination.deletion.set_extra();
+                    }
+                    Err((error, mut extra)) => {
+                        extra.references.extents.for_each(reference_tree_pool, |id| {
+                            let extent = &mut extent_table[id.get() as usize];
+                            extent_extras
+                                .release(&(extent.id, extent.created), &mut extent.deletion)
+                                .expect("rollback retained concat extent");
+                        });
+                        extra.references.extents.clear(reference_tree_pool);
+                        if inserted {
+                            map.remove(&cmd.destination);
+                        }
+                        return Err(error);
+                    }
+                }
             }
             destination.sealed_records = records;
             // Concatenation fills an existing appendable stream. Its sources are
@@ -6466,7 +6691,7 @@ fn apply_sn_slot_with_changes(
                     if !held.deletion.readable(false) || held.sealed_stream {
                         return Err(Error::new("open action names a deleted or sealed stream"));
                     }
-                    if held.open_extent(extent_table).is_some() {
+                    if held.open_extent(stream_extras, extent_table).is_some() {
                         return Ok(());
                     }
                     held.sealed_records
@@ -6643,7 +6868,7 @@ fn apply_sn_slot_with_changes(
             let held = stream_map
                 .get_mut(&cmd.name)
                 .ok_or_else(|| Error::new("seal action names no stream"))?;
-            if held.open_extent(extent_table) != Some(cmd.id) {
+            if held.open_extent(stream_extras, extent_table) != Some(cmd.id) {
                 return Ok(());
             }
             if !extent_table.is_live(cmd.id) {
@@ -6801,7 +7026,7 @@ fn apply_sn_slot_with_changes(
             if held.sealed_stream {
                 return Ok(());
             }
-            if held.open_extent(extent_table) != Some(cmd.id) {
+            if held.open_extent(stream_extras, extent_table) != Some(cmd.id) {
                 return Err(Error::new("seal-stream action names a stale extent"));
             }
             if !extent_table.is_live(cmd.id) {
@@ -6860,21 +7085,22 @@ fn apply_sn_slot_with_changes(
             };
             let first_hard = cmd.hard && !stream.deletion.deleted();
             let first = state.stream_extras.transition(
-                cmd.name,
-                &mut stream.deletion,
+                stream,
                 now,
                 cmd.retention.map(TimeIntSec64::new),
                 cmd.hard,
                 maximum,
+                &state.extent_table,
+                &state.reference_tree_pool,
             )?;
-            let interval = state.stream_extras.remaining(&cmd.name, now)?;
+            let interval = state.stream_extras.remaining(stream, now)?;
             let refs = stream_refs_with(
                 stream,
                 &state.stream_extras,
                 &state.reference_tree_pool,
                 &state.extent_table,
             );
-            let open = stream.open_extent(&state.extent_table);
+            let open = stream.open_extent(&state.stream_extras, &state.extent_table);
             let mut ids = Vec::with_capacity(refs.len() + usize::from(open.is_some()));
             refs.for_each(|id| ids.push(id));
             drop(refs);
@@ -6953,18 +7179,16 @@ fn apply_sn_slot_with_changes(
 
             if cmd.hard {
                 let was_sealed = {
-                    let stream = state
-                        .stream_map
+                    let SNState { stream_map, stream_extras, reference_tree_pool, .. } =
+                        &mut *state;
+                    let stream = stream_map
                         .get_mut(&cmd.name)
                         .ok_or_else(|| Error::new("hard delete lost its stream during apply"))?;
                     let was_sealed = stream.sealed_stream;
-                    if !state.stream_extras.reclaimable(&cmd.name, stream.deletion, now) {
+                    if !stream_extras.reclaimable(stream, now) {
                         return Err(Error::new("hard-deleted stream retention has not expired"));
                     }
-                    if let Some(extra) = state.stream_extras.get_mut(&cmd.name) {
-                        extra.references.extents.clear(&state.reference_tree_pool);
-                    }
-                    assert!(state.stream_extras.reclaim(&cmd.name, &mut stream.deletion, now));
+                    assert!(stream_extras.reclaim(stream, now, reference_tree_pool));
                     was_sealed
                 };
                 state.stream_map.remove(&cmd.name);
@@ -6998,9 +7222,7 @@ impl raft::execution::Application for SNState {
     fn reset(&mut self) {
         // The committed action history is the source of truth during a Raft restore.
         let pool = &self.reference_tree_pool;
-        for (_, extra) in self.stream_extras.iter_mut() {
-            extra.references.extents.clear(pool);
-        }
+        self.stream_extras.clear(pool);
         self.stream_map.clear();
         self.disk_extent_indexes.clear();
         self.extent_table.reset();
@@ -7014,7 +7236,6 @@ impl raft::execution::Application for SNState {
         self.initial_placement_level = FailureDomainLevel::Disk;
         self.disk_usage_built_at = None;
         self.retired_streams.clear();
-        self.stream_extras = Extras::default();
         self.extent_extras = Extras::default();
         self.seal_gates.clear();
         self.extent_seal_gates.clear();
@@ -8676,7 +8897,9 @@ impl SN {
                     for name in &names {
                         let stream = state.stream_map.get(name).expect("checked stream exists");
                         if !stream.sealed_stream
-                            || stream.open_extent(&state.extent_table).is_some()
+                            || stream
+                                .open_extent(&state.stream_extras, &state.extent_table)
+                                .is_some()
                             || stream.sealed_len(&state.stream_extras, &state.extent_table) != 0
                             || stream.sealed_records != done.records
                         {
@@ -8782,7 +9005,9 @@ impl SN {
                     for name in &names {
                         let stream = state.stream_map.get(name).expect("checked stream exists");
                         if !stream.sealed_stream
-                            || stream.open_extent(&state.extent_table).is_some()
+                            || stream
+                                .open_extent(&state.stream_extras, &state.extent_table)
+                                .is_some()
                             || stream.sealed_len(&state.stream_extras, &state.extent_table) != 0
                             || stream.sealed_records != done.records
                         {
@@ -8918,7 +9143,9 @@ impl SN {
             if let Some(destination_stream) = map.get(&destination) {
                 if !destination_stream.deletion.readable(false)
                     || destination_stream.sealed_stream
-                    || destination_stream.open_extent(&state.extent_table).is_some()
+                    || destination_stream
+                        .open_extent(&state.stream_extras, &state.extent_table)
+                        .is_some()
                     || destination_stream.sealed_len(&state.stream_extras, &state.extent_table) != 0
                 {
                     return Resp::error(
@@ -8938,7 +9165,7 @@ impl SN {
             Some(stream) => (
                 stream.deletion,
                 stream.sealed_stream,
-                stream.open_extent(&state.extent_table).is_some(),
+                stream.open_extent(&state.stream_extras, &state.extent_table).is_some(),
                 stream.sealed_len(&state.stream_extras, &state.extent_table),
                 stream.sealed_records,
             ),
@@ -8948,7 +9175,7 @@ impl SN {
             Some(stream) => (
                 stream.deletion,
                 stream.sealed_stream,
-                stream.open_extent(&state.extent_table).is_some(),
+                stream.open_extent(&state.stream_extras, &state.extent_table).is_some(),
                 stream.sealed_len(&state.stream_extras, &state.extent_table),
                 stream.sealed_records,
             ),
@@ -9251,7 +9478,7 @@ impl SN {
                     self.fail_open(name, error.clone());
                     return reply.send(error);
                 }
-                if let Some(id) = stream.open_extent(&state.extent_table) {
+                if let Some(id) = stream.open_extent(&state.stream_extras, &state.extent_table) {
                     let extent =
                         state.extent_snapshot(id).expect("open extent has valid instance metadata");
                     let first = stream.sealed_records;
@@ -9928,7 +10155,7 @@ impl SN {
         });
         if references_deleted
             || held
-                .open_extent(extents)
+                .open_extent(&state.stream_extras, extents)
                 .is_some_and(|id| extents[id.get() as usize].deletion.deleted())
         {
             return Resp::error(Status::NotFound, "extent is deleted");
@@ -9955,7 +10182,7 @@ impl SN {
             )
             .id(0);
         }
-        match held.open_extent(extents) {
+        match held.open_extent(&state.stream_extras, extents) {
             // How far the open extent reaches is not known here — an SN keeps its
             // record totals lazily — so anything at or past its first record is
             // routed to it and the EN says whether it is there.
@@ -10041,7 +10268,9 @@ impl SN {
         let first = match range.metric {
             InfoMetric::Records => {
                 let from = SRoff::new(range.start);
-                if held.open_extent(extents).is_some() && from >= held.sealed_records {
+                if held.open_extent(&state.stream_extras, extents).is_some()
+                    && from >= held.sealed_records
+                {
                     refs.len()
                 } else if range.start == 0 {
                     0
@@ -10078,7 +10307,7 @@ impl SN {
                         .expect("sealed extent logical totals are valid");
                     cursor.map_or_else(
                         || {
-                            if held.open_extent(extents).is_some() {
+                            if held.open_extent(&state.stream_extras, extents).is_some() {
                                 refs.len()
                             } else {
                                 refs.len().saturating_sub(1)
@@ -10191,7 +10420,7 @@ impl SN {
         // an open extent is unknown, so a range beginning beyond its current base may
         // still be satisfied as it grows.
         let totals = stream_totals(state, held);
-        if let Some(open) = held.open_extent(extents) {
+        if let Some(open) = held.open_extent(&state.stream_extras, extents) {
             let open = &extents[open.get() as usize];
             let first_record = held.sealed_records;
             let first_logical = totals.logical;
@@ -10267,13 +10496,13 @@ impl SN {
         if !stream.deletion.readable(false) {
             return Some(bad("stream is deleted"));
         }
-        if stream.open_extent(&state.extent_table) == Some(id) {
+        if stream.open_extent(&state.stream_extras, &state.extent_table) == Some(id) {
             return None;
         }
         if stream.sealed_stream {
             return Some(sealed_reply(&state, stream, Status::Sealed));
         }
-        let Some(open) = stream.open_extent(&state.extent_table) else {
+        let Some(open) = stream.open_extent(&state.stream_extras, &state.extent_table) else {
             let mut already_sealed = false;
             stream_refs(&state, stream).for_each(|sealed| already_sealed |= sealed == id);
             if already_sealed {
@@ -10417,10 +10646,9 @@ impl SN {
             }
             if id.is_none() {
                 let state = self.global_lock.read();
-                let open = state
-                    .stream_map
-                    .get(&name)
-                    .and_then(|stream| stream.open_extent(&state.extent_table));
+                let open = state.stream_map.get(&name).and_then(|stream| {
+                    stream.open_extent(&state.stream_extras, &state.extent_table)
+                });
                 if let Some(open) = open {
                     self.finish_extent_seal_gate(
                         open,
@@ -10528,7 +10756,7 @@ impl SN {
         if stream.sealed_stream {
             return sealed_reply(&state, stream, Status::Sealed);
         }
-        let Some(open) = stream.open_extent(&state.extent_table) else {
+        let Some(open) = stream.open_extent(&state.stream_extras, &state.extent_table) else {
             return Resp::error(
                 Status::Internal,
                 next_error.unwrap_or_else(|| {
@@ -10558,7 +10786,7 @@ impl SN {
         if stream.sealed_stream {
             return Some(sealed_reply(&state, stream, Status::Ok));
         }
-        if stream.open_extent(&state.extent_table) != Some(id) {
+        if stream.open_extent(&state.stream_extras, &state.extent_table) != Some(id) {
             return Some(Resp::error(Status::BadRequest, "seal-stream named a stale extent"));
         }
         if stream.sealed_records.plus(SRoff::from_extent(came_to.records)).is_err() {
@@ -10693,7 +10921,7 @@ impl SN {
         if stream.seal_in_progress() {
             return Err(Resp::error(Status::BadRequest, "stream is already sealing"));
         }
-        if stream.open_extent(&state.extent_table) != Some(id) {
+        if stream.open_extent(&state.stream_extras, &state.extent_table) != Some(id) {
             return Ok(false);
         }
         let Some(extent) = state.extent_table.get(id.get() as usize) else {
@@ -10745,7 +10973,7 @@ impl SN {
             if stream.sealed_stream {
                 return sealed_reply(&state, stream, Status::Sealed);
             }
-            if stream.open_extent(&state.extent_table) != Some(id) {
+            if stream.open_extent(&state.stream_extras, &state.extent_table) != Some(id) {
                 return Resp::error(Status::BadRequest, "seal-stream named a stale extent");
             }
             if stream.seal_in_progress() {
@@ -10826,7 +11054,7 @@ impl SN {
         if !held.deletion.readable(false) {
             return Err(Full::from(Error::new("stream is deleted")));
         }
-        if held.open_extent(extent_table) == Some(id) {
+        if held.open_extent(stream_extras, extent_table) == Some(id) {
             let extent = id;
             let sealed_records = held
                 .sealed_records
@@ -10925,7 +11153,7 @@ impl SN {
         extents: &mut ExtentTable,
         held: &mut SnStream,
         count: &mut u64,
-        stream_extras: &mut Extras<StreamName, StreamExtra>,
+        stream_extras: &mut StreamExtraTable,
         reference_tree_pool: &ReferenceTreePool,
         disk_count: usize,
         second: TimeSec,
@@ -10937,7 +11165,7 @@ impl SN {
         // Where the open extent starts is the stream's running total, whether the extent
         // was already there or is being made now.
         let first = held.sealed_records;
-        if let Some(id) = held.open_extent(extents) {
+        if let Some(id) = held.open_extent(stream_extras, extents) {
             return Ok(Placed {
                 extent: extents[id.get() as usize]
                     .snapshot(&[])
@@ -11338,14 +11566,22 @@ mod tests {
         for id in &ids {
             state.extent_table[id.get() as usize].sealed = true;
         }
-        stream.last = ids.last().copied().unwrap_or(ExtentId::NONE);
+        let tail = ids.last().copied().unwrap_or(ExtentId::NONE);
         if ids.len() > 1 {
-            let tail = extent_refs(state, ids);
-            stream.deletion.set_extra();
-            state.stream_extras.restore(
-                stream.name,
-                Extra { retain_until: TimeSec::EPOCH, references: StreamExtra { extents: tail } },
-            );
+            let references = extent_refs(state, ids);
+            let SNState { stream_extras, reference_tree_pool, .. } = state;
+            stream_extras
+                .install(
+                    stream,
+                    Extra {
+                        retain_until: TimeSec::EPOCH,
+                        references: StreamExtra { tail, extents: references },
+                    },
+                    reference_tree_pool,
+                )
+                .unwrap();
+        } else {
+            stream.tail_or_extra = tail.get();
         }
     }
 
@@ -11367,7 +11603,7 @@ mod tests {
             state.streams += 1;
             let original = &state.stream_map[&source];
             let mut snapshot = SnStream::with_flags(other, original.creator, original.deletion);
-            snapshot.last = original.last;
+            snapshot.tail_or_extra = original.tail_or_extra;
             snapshot.sealed_records = original.sealed_records;
             snapshot.sealed_stream = original.sealed_stream;
             put_stream(&mut state.stream_map, other, snapshot);
@@ -11425,7 +11661,8 @@ mod tests {
         seal_for_concat(&sn, named(0, 7));
         let id = {
             let state = sn.global_lock.read();
-            state.stream_map[&named(0, 7)].last
+            let stream = &state.stream_map[&named(0, 7)];
+            stream.tail(&state.stream_extras)
         };
         {
             let mut state = sn.global_lock.write();
@@ -11722,7 +11959,12 @@ mod tests {
             state.extent_table[ids[2].get() as usize].sealed = true;
             set_stream_extent_ids(&mut state, &mut stream, vec![ids[1], ids[2]]);
         }
-        stream.last = ids[3];
+        {
+            let mut state = sn.global_lock.write();
+            let SNState { stream_extras, reference_tree_pool, extent_table, .. } = &mut *state;
+            set_open_tail(&mut stream, stream_extras, reference_tree_pool, extent_table, ids[3])
+                .unwrap();
+        }
         stream.sealed_records = SRoff::new(14);
         let mut from = 0;
         for (id, first, next) in [
@@ -12918,7 +13160,7 @@ mod tests {
             .ok_or_else(|| Error::new("sync test extent has no staging area"))?;
         stage.extent_refs.fetch_add(1, Ordering::AcqRel);
         stage.empty_since.store(u64::MAX, Ordering::Release);
-        state.stream_map.get_mut(&name).expect("sync test stream").last = id;
+        state.stream_map.get_mut(&name).expect("sync test stream").tail_or_extra = id.get();
         state.extents += 1;
         Ok(())
     }
@@ -13184,8 +13426,15 @@ mod tests {
         apply_sn_action(&mut secondary, 1, &action).unwrap();
 
         assert!(used);
-        assert_eq!(primary.stream_map[&name].open_extent(&primary.extent_table), Some(id));
-        assert_eq!(secondary.stream_map[&name].open_extent(&secondary.extent_table), Some(id));
+        assert_eq!(
+            primary.stream_map[&name].open_extent(&primary.stream_extras, &primary.extent_table),
+            Some(id)
+        );
+        assert_eq!(
+            secondary.stream_map[&name]
+                .open_extent(&secondary.stream_extras, &secondary.extent_table),
+            Some(id)
+        );
         assert!(primary.extent_table.is_live(id));
         assert!(secondary.extent_table.is_live(id));
         assert_eq!(primary.extent_table[id.get() as usize].deletion.bits(), Flags::live().bits());
@@ -13353,7 +13602,10 @@ mod tests {
         .unwrap();
 
         assert!(apply_sn_action(&mut state, 2, &seal).is_err());
-        assert_eq!(state.stream_map[&name].open_extent(&state.extent_table), Some(current));
+        assert_eq!(
+            state.stream_map[&name].open_extent(&state.stream_extras, &state.extent_table),
+            Some(current)
+        );
         assert_eq!(
             state.stream_map[&name].sealed_len(&state.stream_extras, &state.extent_table),
             0
@@ -13951,7 +14203,9 @@ mod tests {
         });
         assert_eq!(sn.open_extent(&process, &open_req).status, Status::Ok);
         let state = sn.global_lock.read();
-        let extent_id = state.stream_map[&first].open_extent(&state.extent_table).unwrap();
+        let extent_id = state.stream_map[&first]
+            .open_extent(&state.stream_extras, &state.extent_table)
+            .unwrap();
         drop(state);
         let seal_req = Req::new(Op::SealExtent).structure({
             let mut payload = StructWriter::new();
@@ -14048,7 +14302,8 @@ mod tests {
 
         assert_eq!(sn.open_extent(&process, &open_req).status, Status::Ok);
         let state = sn.global_lock.read();
-        let id = state.stream_map[&name].open_extent(&state.extent_table).unwrap();
+        let id =
+            state.stream_map[&name].open_extent(&state.stream_extras, &state.extent_table).unwrap();
         drop(state);
         let commit = sn.on_raft(|_, node| Ok(node.state().commit)).unwrap();
         assert_eq!(sn.open_extent(&process, &open_req).status, Status::Ok);
@@ -14069,7 +14324,8 @@ mod tests {
         };
         assert_eq!(sn.seal(&process, &seal(Op::SealExtent, id, came(7, 90))).status, Status::Ok);
         let state = sn.global_lock.read();
-        let next = state.stream_map[&name].open_extent(&state.extent_table).unwrap();
+        let next =
+            state.stream_map[&name].open_extent(&state.stream_extras, &state.extent_table).unwrap();
         drop(state);
         assert_eq!(sn.seal_stream(&seal(Op::SealStream, next, came(3, 50))).status, Status::Ok);
 
@@ -14255,7 +14511,7 @@ mod tests {
             assert_eq!(refs.len(), 2, "A || A has two extent references");
             assert_eq!(destination.sealed_records, SRoff::new(24));
             assert!(
-                destination.open_extent(&state.extent_table).is_none(),
+                destination.open_extent(&state.stream_extras, &state.extent_table).is_none(),
                 "concatenation does not open an extent"
             );
             assert!(!destination.sealed_stream, "the result remains appendable");
@@ -14398,7 +14654,7 @@ mod tests {
         assert!(first.extent.id.is_some());
         assert_eq!(sn.config.max_extents, 2);
         assert_eq!(sn.global_lock.read().extent_table.len(), 2);
-        stream.last = ExtentId::NONE;
+        stream.tail_or_extra = ExtentId::NONE.get();
         let result = {
             let mut state = sn.global_lock.write();
             let SNState { extent_table, extents, stream_extras, reference_tree_pool, .. } =
