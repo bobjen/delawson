@@ -430,6 +430,8 @@ ops! {
     AppendPayloadResp = 253, "append-payload-response";
     AppendRouteResp = 254, "append-route-response";
     DnStreamDone = 257, "dn-stream-done-action";
+    // Operator request to make this exact KS, SN, or DN member write a snapshot.
+    ForceCheckpoint = 258, "force-checkpoint";
 }
 
 impl std::fmt::Display for Op {

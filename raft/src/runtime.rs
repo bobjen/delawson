@@ -190,6 +190,25 @@ enum CheckpointPlan {
     Produce { state: State, snapshot: raft::Snapshot, mark: journal::CheckpointMark },
     Copy { after: u64, primary: Option<(MemberId, u64)>, peers: Vec<(MemberId, bool)> },
 }
+
+pub enum ForceCheckpointResult {
+    NotMember,
+    NotEligible(String),
+    Written { member_slot: u32, sequence: u64, index: u64 },
+}
+
+enum ForceCheckpointStart {
+    NotMember,
+    NotEligible(String),
+    Ready { member_slot: u32, sequence: u64 },
+}
+
+enum ForceCheckpointWait {
+    Waiting,
+    NotEligible(String),
+    Written { member_slot: u32, sequence: u64, index: u64 },
+}
+
 pub struct Runtime<S> {
     pub options: Options,
     pub runtime: Settings,
@@ -960,6 +979,67 @@ pub trait Host:
         _now: u64,
     ) -> Result<Option<journal::CheckpointWriter<'a>>> {
         Ok(None)
+    }
+    /// Ask this member to produce a checkpoint and wait until its local journal
+    /// records a newer checkpoint sequence. Multi-member primaries do not produce
+    /// snapshots under the current lease protocol; an applying follower does.
+    fn force_checkpoint(
+        &self,
+        member_slot: Option<u32>,
+        timeout: Duration,
+    ) -> Result<ForceCheckpointResult> {
+        let start = self.on_raft(move |host, node| {
+            if let Some(requested) = member_slot {
+                let actual =
+                    (node.id != UNASSIGNED).then_some((node.id % raft::INCARNATION) as u32);
+                if actual != Some(requested) {
+                    return Ok(ForceCheckpointStart::NotMember);
+                }
+            }
+            if let Err(error) = checkpoint_writer_eligibility(host, node) {
+                return Ok(ForceCheckpointStart::NotEligible(error.to_string()));
+            }
+            let sequence = node.journal.checkpoint_sequence();
+            let member_slot = (node.id % raft::INCARNATION) as u32;
+            host.checkpoint_requested.store(true, Ordering::SeqCst);
+            Ok(ForceCheckpointStart::Ready { member_slot, sequence })
+        })?;
+        let (member_slot, before) = match start {
+            ForceCheckpointStart::NotMember => return Ok(ForceCheckpointResult::NotMember),
+            ForceCheckpointStart::NotEligible(error) => {
+                return Ok(ForceCheckpointResult::NotEligible(error));
+            }
+            ForceCheckpointStart::Ready { member_slot, sequence } => (member_slot, sequence),
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.on_raft(move |host, node| {
+                let sequence = node.journal.checkpoint_sequence();
+                let index = node.state().snapshot.index;
+                if sequence > before {
+                    return Ok(ForceCheckpointWait::Written { member_slot, sequence, index });
+                }
+                match checkpoint_writer_eligibility(host, node) {
+                    Ok(()) => Ok(ForceCheckpointWait::Waiting),
+                    Err(error) => Ok(ForceCheckpointWait::NotEligible(error.to_string())),
+                }
+            })?;
+            match status {
+                ForceCheckpointWait::Written { member_slot, sequence, index } => {
+                    return Ok(ForceCheckpointResult::Written { member_slot, sequence, index });
+                }
+                ForceCheckpointWait::NotEligible(error) => {
+                    return Ok(ForceCheckpointResult::NotEligible(error));
+                }
+                ForceCheckpointWait::Waiting => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    "timed out waiting for this member to write its checkpoint",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     fn peer_message(&self) -> Option<crate::Action>;
     fn receive_client(&self, process: &Process, action: crate::Action) -> Result<Resp>;
@@ -3604,6 +3684,65 @@ pub trait Host:
             .insert(peer, handle.thread().clone());
         self.raft_workers.lock().map_err(|_| Error::new("worker lock poisoned"))?.push(handle);
         Ok(())
+    }
+}
+
+fn checkpoint_writer_eligibility<H: Host>(host: &H, node: &Node) -> Result<()> {
+    let members = node.state().membership().members();
+    if node.id == UNASSIGNED
+        || node.journal.failed
+        || node.repairing
+        || !host.ready.load(Ordering::SeqCst)
+    {
+        return Err(Error::new("this member is not ready to write a checkpoint"));
+    }
+    if node.role == Role::Leader && members.len() > 1 {
+        return Err(Error::new(
+            "a multi-member primary does not write checkpoints; target an applying secondary",
+        ));
+    }
+    if node.role != Role::Follower && !(node.role == Role::Leader && members.len() == 1) {
+        return Err(Error::new("this member's current Raft role cannot write a checkpoint"));
+    }
+    if node.role != Role::Leader && !host.applying.load(Ordering::SeqCst) {
+        return Err(Error::new("this member is not an applying checkpoint writer"));
+    }
+    if !host.application_available()
+        || host.application_generation.load(Ordering::SeqCst) != node.state().generation
+    {
+        return Err(Error::new("this member's application state is not ready to checkpoint"));
+    }
+    if !host.can_checkpoint(node.state()) {
+        return Err(Error::new("this member's Raft state cannot be checkpointed"));
+    }
+    Ok(())
+}
+
+pub fn force_checkpoint_member(request: &Req) -> Result<Option<u32>> {
+    let (mut payload, rest) =
+        structure(request.args(), Op::ForceCheckpoint, "a force-checkpoint request")?;
+    if !rest.is_empty() {
+        return Err(Error::new("a force-checkpoint request has trailing arguments"));
+    }
+    let member_slot = if payload.flag()? { Some(payload.number_u32()?) } else { None };
+    payload.done()?;
+    Ok(member_slot)
+}
+
+pub fn handle_force_checkpoint<H: Host>(host: &H, request: &Req) -> Resp {
+    let member_slot = match force_checkpoint_member(request) {
+        Ok(member_slot) => member_slot,
+        Err(error) => return Resp::error(Status::BadRequest, error.to_string()),
+    };
+    match host.force_checkpoint(member_slot, Duration::from_secs(1800)) {
+        Ok(ForceCheckpointResult::NotMember) => {
+            Resp::error(Status::NotFound, "this process is not the requested Raft member")
+        }
+        Ok(ForceCheckpointResult::NotEligible(error)) => Resp::error(Status::BadRequest, error),
+        Ok(ForceCheckpointResult::Written { member_slot, sequence, index }) => Resp::text(format!(
+            "member slot {member_slot} wrote checkpoint at Raft index {index}, sequence {sequence}"
+        )),
+        Err(error) => Resp::error(Status::Internal, error.to_string()),
     }
 }
 

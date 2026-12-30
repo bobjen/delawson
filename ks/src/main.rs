@@ -165,6 +165,7 @@ impl Service for Ks {
         match request.op() {
             Op::Raft => self.raft_rpc(process, request),
             Op::ForwardRequest => self.receive_forward(process, request),
+            Op::ForceCheckpoint => raft::runtime::handle_force_checkpoint(self, request),
             Op::Register => self.register_request(process, request, true),
             Op::Lookup => self.forward(request).unwrap_or_else(|| self.lookup(request)),
             Op::Unlock => match self.unlock(request) {

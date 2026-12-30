@@ -3033,6 +3033,9 @@ impl Service for DN {
                 reply.send(answer)
             });
         }
+        if request.op() == Op::ForceCheckpoint {
+            return reply.send(raft::runtime::handle_force_checkpoint(self.as_ref(), &request));
+        }
         if SERVES.contains(&request.op()) {
             if self.is_primary() {
                 return self.dispatch(process, request, reply.into());

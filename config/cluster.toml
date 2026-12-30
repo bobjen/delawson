@@ -45,17 +45,17 @@ quorum = 3
 # A fraction rather than a percentage, on purpose (§18.2).
 # expansion = 1.33333333
 
-# ⚠️ Deliberately tiny. The design's figure is 32 MB compressed, and on one box that
+# ⚠️ Deliberately small. The design's figure is 32 MB compressed, and on one box that
 # would mean nothing ever seals — so sealing, the SN opening the next extent, and a
-# read spanning both would all be untested paths. Small here makes the rare case the
-# common one. Raise it before quoting a throughput number, since sealing every few
-# records is not what a real cluster does.
-seal_bytes = 4096
+# read spanning both would all be untested paths. This 4 MiB limit also accommodates
+# DN's default 2 MiB small-object packing cap. Raise it before quoting a throughput
+# number, since sealing every few megabytes is not what a real cluster does.
+seal_bytes = 4194304
 
 # ⚠️ Also deliberately tiny, for the same reason: a real stream holds as many extents
 # as its SN has memory for, so on one box a stream would never fill and the DN would
-# never have to give an object a second stream. Three extents means it happens every
-# few kilobytes.
+# never have to give an object a second stream. Three extents means it happens after
+# roughly a dozen MiB.
 per_stream = 3
 
 [rings]

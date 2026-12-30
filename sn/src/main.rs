@@ -7422,6 +7422,7 @@ impl SN {
     fn answer_local(&self, process: &Process, request: &Req) -> Resp {
         match request.op() {
             Op::Raft => self.raft_rpc(process, request),
+            Op::ForceCheckpoint => raft::runtime::handle_force_checkpoint(self, request),
             Op::SoftDeleteStream | Op::DeleteStream => self.delete_stream(process, request),
             Op::CreateStream => self.create(request),
             Op::ConcatStreams => self.concat_streams(request),

@@ -205,6 +205,18 @@ enum Cmd {
     },
     /// What a process says about itself.
     Status,
+    /// Make one KS, SN, or DN ring member write a checkpoint.
+    Checkpoint {
+        /// Ring name, such as SN0.
+        #[arg(long)]
+        ring: String,
+        /// Raft member slot (for a seven-member ring, 0 through 6).
+        #[arg(long, conflicts_with = "machine")]
+        member: Option<u32>,
+        /// Machine-level failure-domain label; every ring member on that machine is asked.
+        #[arg(long, conflicts_with = "member")]
+        machine: Option<String>,
+    },
     /// Ask a process to stop.
     Shutdown {
         /// Every configured process, in reverse cold-start order.
@@ -837,6 +849,9 @@ fn run(cli: Cli) -> Result<()> {
     if matches!(cli.cmd, Cmd::LogHistogram { .. } | Cmd::LogGrep { .. } | Cmd::LogLines { .. }) {
         timeout = timeout.max(Duration::from_secs(1800));
     }
+    if matches!(cli.cmd, Cmd::Checkpoint { .. }) {
+        timeout = timeout.max(Duration::from_secs(1860));
+    }
 
     match &cli.cmd {
         Cmd::ReadBytes { path, offset, length, output, expect, read_soft_deleted } => {
@@ -1015,6 +1030,19 @@ fn run(cli: Cli) -> Result<()> {
                 )?;
             }
             Ok(())
+        }
+        Cmd::Checkpoint { ring, member, machine } => {
+            if cli.to.is_some() || cli.at.is_some() {
+                return Err(Error::new(
+                    "checkpoint uses --ring and either --member or --machine, not --to or --at",
+                ));
+            }
+            if member.is_none() && machine.is_none() {
+                return Err(Error::new(
+                    "checkpoint requires either --member <ORDINAL> or --machine <NAME>",
+                ));
+            }
+            force_checkpoint_in_ring(&cluster, ring, *member, machine.as_deref(), timeout)
         }
         Cmd::Shutdown { all } => {
             // Reverse cold-start order: nothing outlives what it depends on, and
@@ -2609,6 +2637,134 @@ fn targets(cluster: &ClusterConfig, cli: &Cli, kind: ServiceKind) -> Result<Vec<
     Ok(targets)
 }
 
+fn members_of_ring(
+    cluster: &ClusterConfig,
+    ring: &str,
+) -> Result<Vec<common::config::ServiceEntry>> {
+    let ring_identity = cluster
+        .ring_identities
+        .get(ring)
+        .ok_or_else(|| Error::new(format!("ring {ring} is not in the roster")))?;
+    let members: Vec<_> = [ServiceKind::Ks, ServiceKind::Sn, ServiceKind::Dn]
+        .into_iter()
+        .flat_map(|kind| cluster.services_of_kind(kind))
+        .filter(|entry| cluster.ring_identities.get(&entry.identity) == Some(ring_identity))
+        .cloned()
+        .collect();
+    if members.is_empty() {
+        return Err(Error::new(format!("no KS, SN, or DN members are listed for ring {ring}")));
+    }
+    if members.iter().any(|member| member.kind != members[0].kind) {
+        return Err(Error::new(format!("ring {ring} contains different service kinds")));
+    }
+    Ok(members)
+}
+
+fn request_member_checkpoint(
+    cluster: &ClusterConfig,
+    member: &common::config::ServiceEntry,
+    member_slot: Option<u32>,
+    timeout: Duration,
+) -> Result<(Target, Resp)> {
+    let mut payload = common::StructWriter::new();
+    payload.flag(member_slot.is_some());
+    if let Some(member_slot) = member_slot {
+        payload.number_u32(member_slot);
+    }
+    let request = Req::new(Op::ForceCheckpoint).structure(payload);
+    let address = match cluster.fixed_address(&member.identity) {
+        Some(address) => address,
+        None => lookup(cluster, &member.identity)?,
+    };
+    let target = Target { identity: member.identity.clone(), address };
+    let response = open(&target, timeout, &cluster.messaging)?.call(&request)?;
+    Ok((target, response))
+}
+
+fn force_checkpoint_in_ring(
+    cluster: &ClusterConfig,
+    ring: &str,
+    member_slot: Option<u32>,
+    machine: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let members = members_of_ring(cluster, ring)?;
+    if let Some(machine) = machine {
+        let machine_level = cluster
+            .failure_domains
+            .levels
+            .iter()
+            .position(|level| level == "machine")
+            .ok_or_else(|| Error::new("the failure-domain hierarchy has no machine level"))?;
+        let on_machine: Vec<_> = members
+            .into_iter()
+            .filter(|member| member.domain.get(machine_level).is_some_and(|name| name == machine))
+            .collect();
+        if on_machine.is_empty() {
+            return Err(Error::new(format!(
+                "ring {ring} has no roster members on machine {machine}"
+            )));
+        }
+        let mut failures = Vec::new();
+        for member in on_machine {
+            match request_member_checkpoint(cluster, &member, None, timeout) {
+                Ok((target, response)) if response.status == Status::Ok => {
+                    report(&target, &response)?;
+                }
+                Ok((target, response)) => failures.push(format!(
+                    "{}: {}",
+                    target.identity,
+                    response.message().unwrap_or_else(|| response.status.to_string())
+                )),
+                Err(error) => failures.push(format!("{}: {error}", member.identity)),
+            }
+        }
+        return if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(format!(
+                "some members of ring {ring} on machine {machine} could not write checkpoints: {}",
+                failures.join("; ")
+            )))
+        };
+    }
+
+    let mut failures = Vec::new();
+    for member in members {
+        let (target, response) =
+            match request_member_checkpoint(cluster, &member, member_slot, timeout) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    failures.push(format!("{}: {error}", member.identity));
+                    continue;
+                }
+            };
+        match response.status {
+            Status::Ok => return report(&target, &response),
+            Status::NotFound if member_slot.is_some() => continue,
+            Status::BadRequest if member_slot.is_none() => {
+                failures.push(format!(
+                    "{}: {}",
+                    target.identity,
+                    response.message().unwrap_or_else(|| "not eligible to checkpoint".into())
+                ));
+            }
+            _ => return report(&target, &response),
+        }
+    }
+    if let Some(member_slot) = member_slot {
+        let details =
+            if failures.is_empty() { String::new() } else { format!("; {}", failures.join("; ")) };
+        return Err(Error::new(format!(
+            "could not checkpoint member slot {member_slot} in ring {ring}: no reachable process in the ring had that member slot{details}"
+        )));
+    }
+    Err(Error::new(format!(
+        "no member of ring {ring} could write a checkpoint: {}",
+        failures.join("; ")
+    )))
+}
+
 fn build(cmd: &Cmd) -> Result<Req> {
     Ok(match cmd {
         Cmd::Unlock { key_file, share } => {
@@ -2945,6 +3101,7 @@ fn name(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::Ping { .. } => "ping",
         Cmd::Status => "status",
+        Cmd::Checkpoint { .. } => "checkpoint",
         Cmd::Shutdown { .. } => "shutdown",
         Cmd::Services => "services",
         Cmd::Placement => "placement",
