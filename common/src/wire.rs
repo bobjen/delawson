@@ -430,6 +430,19 @@ ops! {
     AppendPayloadResp = 253, "append-payload-response";
     AppendRouteResp = 254, "append-route-response";
     DnStreamDone = 257, "dn-stream-done-action";
+    ListExtentRanges = 433, "list-extent-ranges";
+    ExtentRangeSetResp = 434, "extent-range-set-response";
+    StreamExtentRangeResp = 435, "stream-extent-range-response";
+    ExtentRangeMatchResp = 436, "extent-range-match-response";
+    ListExtentRangesResp = 437, "list-extent-ranges-response", Op::GROUP;
+    ExtentRangeStreamResp = 438, "extent-range-stream-response";
+    ExtentInfoResp = 439, "extent-info-response";
+    ExtentReferenceResp = 440, "extent-reference-response";
+    BatchObjectInfoRangesResp = 441, "batch-object-info-ranges-response";
+    UserRangeHeadResp = 442, "user-range-head-response";
+    UserRangeSegmentResp = 443, "user-range-segment-response";
+    ObjectRangeInfoResp = 444, "object-range-info-response";
+    ObjectRangeContextResp = 445, "object-range-context-response";
 }
 
 impl std::fmt::Display for Op {

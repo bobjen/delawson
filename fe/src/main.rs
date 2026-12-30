@@ -33,12 +33,14 @@ use common::framing::Framing;
 use common::ids::StageId;
 use common::ids::{DiskId, DnId, EnId, ExtentId, SnId, StreamId};
 use common::info::{
-    AppendFlags, Batch, Described, Expecting, Shape, StreamDone, StreamName, UNKNOWN, Wanted,
+    AppendFlags, Batch, BatchObjectInfoRanges, Described, Expecting, ExtentInfo, ExtentOffset,
+    ExtentRangeSet, ExtentRangeStream, ExtentReference, ExtentRow, INDEX_NONE, InfoMetric,
+    InfoRange, ObjectRangeInfo, Shape, StreamDone, StreamExtentRange, StreamName, StreamRow,
+    Totals, UNKNOWN, UserRangeEnd, UserRangeSegment, UserRangeStart, Wanted, read_batch_ranges,
+    write_batch_ranges,
 };
 use common::logw;
-#[cfg(test)]
-use common::offset::ELoff;
-use common::offset::{ERoff, OCoff, OEoff, OLoff, ORoff, SRoff};
+use common::offset::{ELoff, ERoff, OCoff, OEoff, OLoff, ORoff, SRoff};
 use common::range::{
     Budget, Detail, ExtentCovered, ExtentRange, ExtentStart, Filled, ObjectCovered, ObjectPiece,
     Piece, Range, Start, Want,
@@ -2864,6 +2866,8 @@ struct Spread {
     left: usize,
     asked: usize,
     want: Want,
+    /// Per-name ranges; kept in caller order while names are routed to DNs.
+    ranges: Vec<Option<InfoRange>>,
     limit: u64,
     got: Vec<Option<Slot>>,
     /// Set when a DN refused, so the whole batch fails rather than silently dropping the
@@ -2877,6 +2881,320 @@ struct Spread {
     owners: Vec<usize>,
     dns: Vec<String>,
     names: Vec<String>,
+}
+
+/// Convert the legacy per-object rows assembled from DNs into shared stream,
+/// range, extent-info, and occurrence tables. User ranges become linked segments
+/// so a range crossing streams does not repeat the shared metadata.
+fn range_indexed_batch_answer(args: &[Arg], ranges: &[Option<InfoRange>]) -> Result<Vec<Arg>> {
+    #[derive(Clone, Copy)]
+    struct PendingSegment {
+        stream: usize,
+        first: u64,
+        last: u64,
+        metric: InfoMetric,
+        start_offset: ExtentOffset,
+        end_offset: ExtentOffset,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SelectedExtent {
+        ordinal: u64,
+        selection: InfoRange,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SelectedGroup {
+        first: SelectedExtent,
+        last: SelectedExtent,
+    }
+
+    struct StreamBuild {
+        info: ExtentRangeStream,
+        references: std::collections::BTreeMap<u64, ExtentReference>,
+    }
+
+    fn selected_end(selection: InfoRange) -> u64 {
+        if selection.length == UNKNOWN {
+            UNKNOWN
+        } else {
+            selection.start.saturating_add(selection.length)
+        }
+    }
+
+    fn record_offset(value: u64) -> Result<ERoff> {
+        if value == UNKNOWN {
+            return Ok(ERoff::NONE);
+        }
+        let offset = ERoff::of_number(value)?;
+        if offset.is_none() {
+            return Err(common::Error::new("extent-local record offset uses the NONE sentinel"));
+        }
+        Ok(offset)
+    }
+
+    fn logical_offset(value: u64) -> Result<ELoff> {
+        if value == UNKNOWN {
+            return Ok(ELoff::NONE);
+        }
+        let offset = ELoff::of_number(value)?;
+        if offset.is_none() {
+            return Err(common::Error::new("extent-local logical offset uses the NONE sentinel"));
+        }
+        Ok(offset)
+    }
+
+    fn pending_segment(stream: usize, group: SelectedGroup) -> Result<PendingSegment> {
+        let first = group.first;
+        let last = group.last;
+        let (start_offset, end_offset) = match first.selection.metric {
+            InfoMetric::Records => (
+                ExtentOffset::Record(record_offset(first.selection.start)?),
+                ExtentOffset::Record(record_offset(selected_end(last.selection))?),
+            ),
+            InfoMetric::Logical => (
+                ExtentOffset::Logical(logical_offset(first.selection.start)?),
+                ExtentOffset::Logical(logical_offset(selected_end(last.selection))?),
+            ),
+            InfoMetric::Extents => (ExtentOffset::None, ExtentOffset::None),
+        };
+        Ok(PendingSegment {
+            stream,
+            first: first.ordinal,
+            last: last.ordinal,
+            metric: first.selection.metric,
+            start_offset,
+            end_offset,
+        })
+    }
+
+    let (batch, body) = Batch::of_args(args)?;
+    let pieces = Batch::pieces(body, batch.given)?;
+    let mut objects = Vec::with_capacity(pieces.len());
+    let mut pending = Vec::with_capacity(pieces.len());
+    let mut streams: Vec<StreamBuild> = Vec::new();
+    let mut stream_indexes = HashMap::new();
+    let mut extent_infos: Vec<ExtentInfo> = Vec::new();
+    let mut extent_indexes = HashMap::new();
+
+    for (object_index, piece) in pieces.iter().enumerate() {
+        let (shape, rest) = Shape::of_args(piece)?;
+        let (described, rest) = Described::of_args(rest)?;
+        let requested = ranges.get(object_index).copied().flatten();
+        let mut object_segments = Vec::new();
+
+        let mut rest = rest;
+        for _ in 0..shape.given.number() {
+            let (stream_row, after_stream) = StreamRow::of_args(rest)?;
+            rest = after_stream;
+            let (extent_rows, after_extents) =
+                ExtentRow::some_of_args(rest, stream_row.given.number())?;
+            rest = after_extents;
+
+            let object = described.ok_or_else(|| {
+                common::Error::new("an object with stream rows has no object name")
+            })?;
+            let name = StreamName {
+                range: object.object.range,
+                stream: stream_row.stream,
+                created: stream_row.created,
+            };
+            let stream_key = (stream_row.sn, name);
+            let stream_index = if let Some(index) = stream_indexes.get(&stream_key).copied() {
+                index
+            } else {
+                if streams.len() >= usize::from(u16::MAX) {
+                    return Err(common::Error::new("stream table has at least 2^16 entries"));
+                }
+                let index = streams.len();
+                let totals = if described.is_some_and(|row| row.packed.is_some()) {
+                    Totals::unknown()
+                } else {
+                    stream_row.totals
+                };
+                streams.push(StreamBuild {
+                    info: ExtentRangeStream {
+                        name,
+                        sn: stream_row.sn,
+                        totals,
+                        first_range: 0,
+                        end_range: 0,
+                    },
+                    references: std::collections::BTreeMap::new(),
+                });
+                stream_indexes.insert(stream_key, index);
+                index
+            };
+
+            let mut group: Option<SelectedGroup> = None;
+            for extent in extent_rows {
+                let selected = match (requested, extent.selected) {
+                    (Some(_), Some(selected)) => Some(selected),
+                    (Some(_), None) => None,
+                    (None, _) => Some(InfoRange {
+                        metric: InfoMetric::Extents,
+                        start: stream_row.object_extent_ordinal(&extent, object.packed),
+                        length: 1,
+                    }),
+                };
+                let Some(selected) = selected else { continue };
+                let key = (stream_index, extent.id, extent.created);
+                if !extent_indexes.contains_key(&key) {
+                    if extent_infos.len() >= usize::from(u16::MAX) {
+                        return Err(common::Error::new(
+                            "extent-info table has at least 2^16 entries",
+                        ));
+                    }
+                    let index = extent_infos.len() as u64;
+                    extent_infos.push(ExtentInfo {
+                        id: extent.id,
+                        created: extent.created,
+                        records: extent.records,
+                        logical: extent.logical,
+                        length: extent.length,
+                        disks: extent.disks.clone(),
+                    });
+                    extent_indexes.insert(key, index);
+                }
+                let info_index = extent_indexes[&key];
+                let reference = ExtentReference {
+                    extent_info: info_index,
+                    first_record: extent.first_record,
+                    first_logical: extent.first_logical,
+                    ordinal: extent.ordinal,
+                };
+                if let Some(previous) =
+                    streams[stream_index].references.insert(extent.ordinal, reference)
+                    && previous != reference
+                {
+                    return Err(common::Error::new(
+                        "one stream position has inconsistent extent metadata",
+                    ));
+                }
+
+                let current = SelectedExtent { ordinal: extent.ordinal, selection: selected };
+                if let Some(previous) = group.as_mut()
+                    && previous.last.ordinal.saturating_add(1) == current.ordinal
+                    && previous.first.selection.metric == current.selection.metric
+                {
+                    previous.last = current;
+                } else {
+                    if let Some(previous) = group.take() {
+                        object_segments.push(pending_segment(stream_index, previous)?);
+                    }
+                    group = Some(SelectedGroup { first: current, last: current });
+                }
+            }
+            if let Some(group) = group.take() {
+                object_segments.push(pending_segment(stream_index, group)?);
+            }
+        }
+        if !rest.is_empty() {
+            return Err(common::Error::new("batch object-info row has trailing arguments"));
+        }
+        objects.push(described.map(|row| ObjectRangeInfo {
+            object: row.object,
+            dn: row.dn,
+            keyed: row.keyed,
+            framing: row.framing,
+        }));
+        pending.push(object_segments);
+    }
+
+    let mut tables = ExtentRangeSet {
+        streams: streams.iter().map(|stream| stream.info).collect(),
+        ranges: Vec::new(),
+        matches: Vec::new(),
+        extent_infos,
+        references: Vec::new(),
+    };
+    let mut positions = HashMap::new();
+    for (stream_index, stream) in streams.iter().enumerate() {
+        let first_range = tables.ranges.len() as u64;
+        let mut iter = stream.references.iter().peekable();
+        while let Some((&first_ordinal, first)) = iter.peek().copied() {
+            if tables.ranges.len() >= usize::from(u16::MAX) {
+                return Err(common::Error::new("extent-range table has at least 2^16 entries"));
+            }
+            let first_reference = tables.references.len() as u64;
+            let mut end_ordinal = first_ordinal;
+            while let Some((&ordinal, reference)) = iter.peek().copied() {
+                if ordinal != end_ordinal && ordinal != end_ordinal.saturating_add(1) {
+                    break;
+                }
+                end_ordinal = ordinal;
+                if tables.references.len() >= usize::from(u16::MAX) {
+                    return Err(common::Error::new(
+                        "extent-reference table has at least 2^16 entries",
+                    ));
+                }
+                tables.references.push(*reference);
+                positions.insert(
+                    (stream_index, ordinal),
+                    (tables.ranges.len() as u64, ordinal - first_ordinal),
+                );
+                iter.next();
+            }
+            tables.ranges.push(StreamExtentRange {
+                stream: stream_index as u64,
+                first_ordinal,
+                first_reference,
+                references: end_ordinal - first_ordinal + 1,
+                first_record: first.first_record,
+                first_logical: first.first_logical,
+                next_ordinal: UNKNOWN,
+                next_record: SRoff::NONE,
+            });
+        }
+        tables.streams[stream_index].first_range = first_range;
+        tables.streams[stream_index].end_range = tables.ranges.len() as u64;
+    }
+
+    let mut heads = Vec::with_capacity(pending.len());
+    let mut segments = Vec::new();
+    for object_segments in pending {
+        if object_segments.is_empty() {
+            heads.push(INDEX_NONE);
+            continue;
+        }
+        let first_segment = segments.len() as u64;
+        if first_segment >= INDEX_NONE {
+            return Err(common::Error::new("user-range segment table has at least 2^16 entries"));
+        }
+        heads.push(first_segment);
+        for (index, pending) in object_segments.iter().enumerate() {
+            let (range, start_extent) = positions
+                .get(&(pending.stream, pending.first))
+                .copied()
+                .ok_or_else(|| common::Error::new("user range start has no extent reference"))?;
+            let (end_range, end_extent) =
+                positions
+                    .get(&(pending.stream, pending.last))
+                    .copied()
+                    .ok_or_else(|| common::Error::new("user range end has no extent reference"))?;
+            if range != end_range {
+                return Err(common::Error::new("one user-range segment crosses extent ranges"));
+            }
+            let end_extent = if pending.metric == InfoMetric::Extents {
+                end_extent.saturating_add(1)
+            } else {
+                end_extent
+            };
+            if segments.len() >= usize::from(u16::MAX) {
+                return Err(common::Error::new(
+                    "user-range segment table has at least 2^16 entries",
+                ));
+            }
+            let has_next = index + 1 != object_segments.len();
+            segments.push(UserRangeSegment {
+                metric: pending.metric,
+                has_next,
+                start: UserRangeStart { range, extent: start_extent, offset: pending.start_offset },
+                end: UserRangeEnd { extent: end_extent, offset: pending.end_offset },
+            });
+        }
+    }
+    BatchObjectInfoRanges { objects, user_ranges: heads, segments, tables }.args()
 }
 
 impl Spread {
@@ -3067,6 +3385,16 @@ impl Spread {
         let covered = Batch { asked: self.asked as u64, given, entries, next };
         let mut out = covered.args();
         out.append(&mut args);
+        if self.want.detail & Detail::Extents.bit() != 0 {
+            let count = usize::try_from(given).expect("returned batch count fits usize");
+            let normalized = match range_indexed_batch_answer(&out, &self.ranges[..count]) {
+                Ok(args) => args,
+                Err(error) => return Resp::error(Status::Internal, error.to_string()),
+            };
+            let mut indexed = covered.args();
+            indexed.extend(normalized);
+            return Resp::from_args(Status::Ok, indexed).id(0);
+        }
         Resp::from_args(Status::Ok, out).id(0)
     }
 }
@@ -3084,7 +3412,7 @@ impl FE {
     /// **Round two spends the slack**, if the first DN left any, on the summaries nearest
     /// the front — sized from the exact stream counts the summaries reported.
     fn batch(self: &Arc<Self>, process: &Arc<Process>, request: &Req, mut reply: Reply) {
-        let (names, want) = {
+        let (names, want, ranges) = {
             let (mut payload, rest) =
                 match structure(&request.args(), Op::BatchInfo, "a batch-object-info request") {
                     Ok(value) => value,
@@ -3112,7 +3440,7 @@ impl FE {
                 Ok(value) => value,
                 Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
             };
-            let want = if has_want {
+            let mut want = if has_want {
                 match Want::read(&mut payload) {
                     Ok(want) => want,
                     Err(e) => {
@@ -3122,6 +3450,13 @@ impl FE {
             } else {
                 Want::plain()
             };
+            let ranges = match read_batch_ranges(&mut payload, count, want.range) {
+                Ok(ranges) => ranges,
+                Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+            };
+            if ranges.iter().any(Option::is_some) {
+                want = want.with(Detail::Extents);
+            }
             if let Err(e) = payload.done() {
                 return reply.send(Resp::error(Status::BadRequest, e.to_string()));
             }
@@ -3131,13 +3466,14 @@ impl FE {
                     "a batch-object-info request has trailing arguments",
                 ));
             }
-            (names, want)
+            (names, want, ranges)
         };
         let dns: Vec<String> =
             process.all_of(ServiceKind::Dn).iter().map(|dn| dn.to_string()).collect();
-        // Nothing to divide: one DN owns everything, or there is one name. The request goes
-        // through untouched, which is also the path every measurement so far was taken on.
-        if dns.len() < 2 || names.len() < 2 {
+        // Rich extent answers pass through Spread even with one DN or one name so the FE
+        // can return the shared tables and user-range links as the client-facing format.
+        let indexed = want.detail & Detail::Extents.bit() != 0;
+        if dns.is_empty() || names.is_empty() || (!indexed && (dns.len() < 2 || names.len() < 2)) {
             return self.onward(process, request, reply);
         }
 
@@ -3158,6 +3494,7 @@ impl FE {
             left: asks.len(),
             asked: names.len(),
             want,
+            ranges,
             limit,
             got: vec![None; keep],
             failed: None,
@@ -3386,6 +3723,7 @@ fn plan(dns: &[String], owners: &[usize], want: Want, limit: u64) -> Vec<Ask> {
                     limit: at.len() as u64,
                     from: want.from,
                     expect: want.expect,
+                    range: want.range,
                 }
             };
             Ask { dn: dns[*dn].clone(), at: at.clone(), want }
@@ -3395,9 +3733,9 @@ fn plan(dns: &[String], owners: &[usize], want: Want, limit: u64) -> Vec<Ask> {
 
 /// Send a round of asks, and answer when the last one is back.
 fn send(fe: &Arc<FE>, process: &Arc<Process>, spread: &Arc<Mutex<Spread>>, asks: Vec<Ask>) {
-    let names: Vec<String> = {
+    let (names, ranges): (Vec<String>, Vec<Option<InfoRange>>) = {
         let held = spread.lock().expect("spread");
-        held.names.clone()
+        (held.names.clone(), held.ranges.clone())
     };
     for ask in asks {
         let mut payload = StructWriter::new();
@@ -3407,6 +3745,8 @@ fn send(fe: &Arc<FE>, process: &Arc<Process>, spread: &Arc<Mutex<Spread>>, asks:
         }
         payload.flag(true);
         ask.want.write(&mut payload);
+        let asked_ranges: Vec<_> = ask.at.iter().map(|at| ranges[*at]).collect();
+        write_batch_ranges(&asked_ranges, &mut payload);
         let request = Req::new(Op::BatchInfo).structure(payload);
         let ask = Arc::new(ask);
         let (mine, onward, waiting) = (Arc::clone(fe), Arc::clone(process), Arc::clone(spread));
@@ -3719,6 +4059,7 @@ mod tests {
             left: 1,
             asked: n,
             want,
+            ranges: vec![want.range; n],
             limit,
             got: vec![None; n],
             failed: None,
@@ -3770,6 +4111,8 @@ mod tests {
                     stream: StreamId::new(1),
                     sn: SnId::new(0),
                     first_record: ORoff::ZERO,
+                    first_logical: OLoff::ZERO,
+                    first_extent: OEoff::ZERO,
                     stream_record_offset: SRoff::ZERO,
                     records: SRoff::new(3),
                     created: TimeSec::new(1_000_000),

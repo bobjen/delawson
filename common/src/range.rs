@@ -16,7 +16,7 @@
 //!   for ever — back-pressure that is really a livelock.
 
 use crate::ids::{ObjectId, RangeId};
-use crate::info::{Expecting, ObjectName};
+use crate::info::{Expecting, InfoRange, ObjectName};
 use crate::offset::{ECoff, ELoff, ERoff, OCoff, OLoff, ORoff};
 use crate::placement::Expansion;
 use crate::wire::Arg;
@@ -543,6 +543,9 @@ pub struct Want {
     /// What object the caller believes the path points at, or nothing if it has no opinion
     /// (§17.36).
     pub expect: Expecting,
+    /// Optional half-open data range to describe. `limit` remains the cap on metadata rows;
+    /// this range selects which records, logical bytes, or extent references those rows cover.
+    pub range: Option<InfoRange>,
 }
 
 impl Want {
@@ -563,7 +566,13 @@ impl Want {
             limit: 0,
             from: Start::Record(ORoff::ZERO),
             expect: Expecting::whatever(),
+            range: None,
         }
+    }
+
+    pub fn in_range(mut self, range: InfoRange) -> Want {
+        self.range = Some(range);
+        self.with(Detail::Extents)
     }
 
     pub fn with(mut self, detail: Detail) -> Want {
@@ -601,6 +610,10 @@ impl Want {
         payload.number_u64(self.expect.0.range.get());
         payload.number_u32(self.expect.0.object.get());
         payload.number_u64(self.expect.0.created.number());
+        payload.flag(self.range.is_some());
+        if let Some(range) = self.range {
+            range.write(payload);
+        }
     }
 
     pub fn read(payload: &mut StructReader<'_>) -> Result<Want> {
@@ -614,6 +627,7 @@ impl Want {
             object: ObjectId::of_number(payload.number_u32()? as u64)?,
             created: crate::time::TimeSec::new(payload.number_u64()?),
         });
+        let range = if payload.flag()? { Some(InfoRange::read(payload)?) } else { None };
         let from = match kind {
             0 => Start::Record(ORoff::new(at)),
             1 => Start::RecordThen(ORoff::new(at), offset),
@@ -621,7 +635,10 @@ impl Want {
             other => return Err(Error::new(format!("no range start of kind {other}"))),
         };
         Self::supported_start(from)?;
-        let mut want = Want { detail, limit, from, expect };
+        let mut want = Want { detail, limit, from, expect, range };
+        if want.range.is_some() {
+            want.detail |= Detail::Extents.bit() | Detail::Extents.implies();
+        }
         for one in Detail::ALL {
             if want.wants(*one) {
                 want.detail |= one.implies();
@@ -948,6 +965,19 @@ mod tests {
         )];
         let (mut reader, _) = structure(&short, Op::ObjectInfo, "want").unwrap();
         assert!(Want::read(&mut reader).is_err());
+    }
+
+    #[test]
+    fn object_info_ranges_round_trip_in_all_three_metrics() {
+        for metric in [
+            crate::info::InfoMetric::Records,
+            crate::info::InfoMetric::Logical,
+            crate::info::InfoMetric::Extents,
+        ] {
+            let want = Want::plain().in_range(InfoRange { metric, start: 123, length: 456 });
+            let back = round_trip_want(&want).expect("an ObjectInfo range");
+            assert_eq!(back, want);
+        }
     }
 
     /// A bit this build does not know is not an error — that is the forward compatibility the

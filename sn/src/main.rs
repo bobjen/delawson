@@ -22,7 +22,11 @@ use common::deletion::{
     Delete, Extra, Extras, Flags, SharedExtras, Target, bad, read_soft_deleted,
 };
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
-use common::info::{ExtentRow, ExtentRun, Listing, ListingStart, StreamDone, StreamName, Totals};
+use common::info::{
+    ExtentInfo, ExtentOffset, ExtentPoint, ExtentRangeMatch, ExtentRangeQuery, ExtentRangeRequest,
+    ExtentRangeSet, ExtentRangeStream, ExtentReference, ExtentRow, ExtentRun, InfoMetric, Listing,
+    ListingStart, StreamDone, StreamExtentRange, StreamName, Totals, UNKNOWN,
+};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::range::Filled;
 use common::reference_tree::{
@@ -37,7 +41,7 @@ use common::{
 };
 use common::{Error, Result};
 use raft::runtime::{Host, Settings as RaftSettings};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::mem::align_of;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -61,6 +65,7 @@ const SERVES: &[Op] = &[
     Op::LocateRecord,
     Op::SealExtent,
     Op::ListExtents,
+    Op::ListExtentRanges,
     Op::AppendIntent,
 ];
 
@@ -3597,6 +3602,23 @@ struct SNState {
     sealed_streams: u64,
 }
 
+/// One metric-specific request after its stream position has been resolved.
+#[derive(Clone)]
+struct ResolvedExtentRange {
+    query: ExtentRangeQuery,
+    first: u64,
+    end: u64,
+}
+
+/// Adjacent or overlapping resolved ranges for one stream. The member list keeps
+/// each caller's original metric and exact endpoints for the response mapping.
+struct ExtentRangeUnion {
+    name: StreamName,
+    first: u64,
+    end: u64,
+    members: Vec<ResolvedExtentRange>,
+}
+
 impl SNState {
     fn extent_instances<'a>(&'a self, extent: &'a Extent) -> Result<ExtentInstances<'a>> {
         let key = (extent.id, extent.created);
@@ -3786,6 +3808,7 @@ struct StreamRefs<'a> {
     pool: &'a ReferenceTreePool,
 }
 
+#[derive(Clone, Copy)]
 enum StreamExtentCursorInner<'a> {
     Inline(ExtentId),
     Tree(ExtentRefsCursor<'a>),
@@ -3794,6 +3817,7 @@ enum StreamExtentCursorInner<'a> {
 /// Position in a stream's sealed extent list. The common tree cursor retains
 /// its branch path; the common one-extent representation stays in these inline
 /// fields and requires no allocation.
+#[derive(Clone, Copy)]
 struct StreamExtentCursor<'a> {
     inner: StreamExtentCursorInner<'a>,
 }
@@ -4048,6 +4072,12 @@ fn push_sealed_reference(
     logical: ELoff,
     compressed: ECoff,
 ) -> Result<()> {
+    // Sealed empty extents carry no data and need not occupy a stream reference.
+    // Keep the extent's own metadata and lifecycle state; only omit it from the
+    // ordered list used to describe the stream's contents.
+    if records.number() == 0 && logical.number() == 0 {
+        return Ok(());
+    }
     let measure = |reference: ExtentId| {
         let (extent_records, extent_logical, extent_compressed) = if reference == id {
             (records.number(), logical.number(), SCoff::from_extent(compressed).number())
@@ -4658,6 +4688,52 @@ fn enqueue_seal_in_ens(
             ))
         })?;
         queue_en_instance_update_in_ens(ens, en, disk, extent.id, extent.created, kind, now, true)?;
+    }
+    Ok(())
+}
+
+/// An empty sealed extent has no parent reference to release it later. Retire
+/// its one live stream reference now and drive removal of every EN instance
+/// through the existing warm-sync deletion queue.
+fn retire_empty_sealed_extent_in_ens(
+    ens: &mut HashMap<EnId, EnInfo>,
+    extent_extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+    extent: &mut Extent,
+    overflow: &[u8],
+    disk_roster: &[(EnId, DiskId)],
+    now: TimeSec,
+    queue_warm_sync_updates: bool,
+) -> Result<()> {
+    if extent.records.number() != 0 || extent.logical.number() != 0 {
+        return Err(Error::new("cannot retire a nonempty sealed extent"));
+    }
+    let key = (extent.id, extent.created);
+    extent_extras.release_soft(
+        key,
+        &mut extent.deletion,
+        now,
+        TimeIntSec64::MIN,
+        TimeIntSec64::new(i32::MAX as i64),
+    )?;
+    extent_extras.release_hard(&key, &mut extent.deletion)?;
+    if !queue_warm_sync_updates {
+        return Ok(());
+    }
+    let targets = extent.instances(overflow)?.map(|(disk, _)| disk).collect::<Vec<_>>();
+    for target in targets {
+        let (en, disk) = *disk_roster
+            .get(target.get() as usize)
+            .ok_or_else(|| Error::new("empty sealed extent references an unknown disk"))?;
+        queue_en_instance_update_in_ens(
+            ens,
+            en,
+            disk,
+            extent.id,
+            extent.created,
+            EnInstanceUpdateKind::Delete { interval: TimeIntSec64::MIN, hard: true, at: now },
+            now,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -6463,7 +6539,19 @@ fn apply_sn_slot_with_changes(
                     held.sealed_stream = true;
                     *sealed_streams += 1;
                 }
-                if queue_new_extent_instance_updates {
+                if filled.records.number() == 0 && filled.logical.number() == 0 {
+                    let overflow =
+                        extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]).to_vec();
+                    retire_empty_sealed_extent_in_ens(
+                        ens,
+                        extent_extras,
+                        data,
+                        &overflow,
+                        disks,
+                        now,
+                        queue_warm_sync_updates,
+                    )?;
+                } else if queue_new_extent_instance_updates {
                     let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
                     enqueue_seal_in_ens(
                         ens,
@@ -6529,7 +6617,10 @@ fn apply_sn_slot_with_changes(
                 return Err(Error::new("seal action names an invalid extent slot"));
             }
             if extent_table[cmd.id.get() as usize].sealed {
-                return Err(Error::new("seal action names an already-sealed extent"));
+                // Concurrent seal requests can both reach Raft after observing the
+                // same open extent. Once another action has sealed it, replaying this
+                // action is already satisfied and must not fail the Raft entry.
+                return Ok(());
             }
             let sealed_records =
                 held.sealed_records.plus(SRoff::from_extent(cmd.came_to.records))?;
@@ -6623,22 +6714,36 @@ fn apply_sn_slot_with_changes(
                 held.open = Some(next_id);
                 *extents += 1;
             }
-            let extent = &extent_table[cmd.id.get() as usize];
-            let overflow = extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
-            let source = extent
-                .instances(overflow)?
-                .next()
-                .map(|(disk, _)| disk)
-                .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(
-                ens,
-                extent,
-                overflow,
-                Some(source),
-                disks,
-                now,
-                queue_warm_sync_updates,
-            )?;
+            let extent = &mut extent_table[cmd.id.get() as usize];
+            if cmd.came_to.records.number() == 0 && cmd.came_to.logical.number() == 0 {
+                let overflow =
+                    extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]).to_vec();
+                retire_empty_sealed_extent_in_ens(
+                    ens,
+                    extent_extras,
+                    extent,
+                    &overflow,
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            } else {
+                let overflow = extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+                let source = extent
+                    .instances(overflow)?
+                    .next()
+                    .map(|(disk, _)| disk)
+                    .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
+                enqueue_seal_in_ens(
+                    ens,
+                    extent,
+                    overflow,
+                    Some(source),
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            }
             Ok(())
         }
         Op::SnSealStream => {
@@ -6691,21 +6796,35 @@ fn apply_sn_slot_with_changes(
             held.sealed_stream = true;
             *sealed += 1;
             *sealed_streams += 1;
-            let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
-            let source = data
-                .instances(overflow)?
-                .next()
-                .map(|(disk, _)| disk)
-                .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(
-                ens,
-                data,
-                overflow,
-                Some(source),
-                disks,
-                now,
-                queue_warm_sync_updates,
-            )?;
+            if cmd.came_to.records.number() == 0 && cmd.came_to.logical.number() == 0 {
+                let overflow =
+                    extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]).to_vec();
+                retire_empty_sealed_extent_in_ens(
+                    ens,
+                    extent_extras,
+                    data,
+                    &overflow,
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            } else {
+                let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
+                let source = data
+                    .instances(overflow)?
+                    .next()
+                    .map(|(disk, _)| disk)
+                    .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
+                enqueue_seal_in_ens(
+                    ens,
+                    data,
+                    overflow,
+                    Some(source),
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            }
             Ok(())
         }
         Op::SnDelete => {
@@ -6993,7 +7112,9 @@ impl Service for SN {
             self.receive_forward_async(Arc::clone(process), request, move |answer| {
                 reply.send(answer)
             });
-        } else if self.is_primary() && matches!(request.op(), Op::LocateRecord | Op::ListExtents) {
+        } else if self.is_primary()
+            && matches!(request.op(), Op::LocateRecord | Op::ListExtents | Op::ListExtentRanges)
+        {
             reply.send(self.answer_local(process, &request));
         } else if SERVES.contains(&request.op()) {
             let sn = Arc::clone(self);
@@ -7066,6 +7187,7 @@ impl SN {
             Op::OpenExtent => self.open_extent(process, request),
             Op::LocateRecord => self.locate(request),
             Op::ListExtents => self.list(request),
+            Op::ListExtentRanges => self.list_extent_ranges(request),
             Op::SealExtent => self.seal(process, request),
             _ => server::unbuilt(process, SERVES, request),
         }
@@ -9820,6 +9942,638 @@ impl SN {
         Resp::group(Status::Ok, Op::ListExtentsResp, args)
     }
 
+    /// Sort each metric's requests independently, resolve one head from each metric,
+    /// then merge the resolved extent ranges in stream order. This keeps the tree
+    /// lookups lazy: the full set is never resolved before the three-way merge.
+    fn list_extent_ranges(&self, request: &Req) -> Resp {
+        let (mut payload, rest) = match structure(
+            &request.args(),
+            Op::ListExtentRanges,
+            "a list-extent-ranges request",
+        ) {
+            Ok(value) => value,
+            Err(error) => return Resp::error(Status::BadRequest, error.to_string()),
+        };
+        let asked = match ExtentRangeRequest::read_payload(&mut payload) {
+            Ok(asked) => asked,
+            Err(error) => return Resp::error(Status::BadRequest, error.to_string()),
+        };
+        let include = match read_soft_deleted(&mut payload, rest) {
+            Ok(value) => value,
+            Err(error) => return bad(error),
+        };
+
+        let state = self.global_lock.read();
+        let mut grouped: BTreeMap<StreamName, [Vec<ExtentRangeQuery>; 3]> = BTreeMap::new();
+        for query in asked.at {
+            let Some(held) = state.stream_map.get(&query.name) else {
+                return Resp::error(Status::NotFound, format!("no {}", query.name));
+            };
+            if !held.deletion.readable(include) {
+                return Resp::error(Status::NotFound, "stream is deleted");
+            }
+            let metric = Self::listing_metric(query.start);
+            let lane = match metric {
+                InfoMetric::Records => 0,
+                InfoMetric::Logical => 1,
+                InfoMetric::Extents => 2,
+            };
+            grouped.entry(query.name).or_insert_with(|| std::array::from_fn(|_| Vec::new()))[lane]
+                .push(query);
+        }
+
+        let mut set = ExtentRangeSet {
+            streams: Vec::new(),
+            ranges: Vec::new(),
+            matches: Vec::new(),
+            extent_infos: Vec::new(),
+            references: Vec::new(),
+        };
+        let mut extent_info_indexes = HashMap::new();
+        // The response uses compact 16-bit indexes, so no table in this answer may
+        // grow to 2^16 entries. The shared extent-reference budget caps the largest
+        // table; table writers reject any other list that reaches the same bound.
+        let mut room = asked.limit.min(u64::from(u16::MAX));
+        for (name, mut lanes) in grouped {
+            for lane in &mut lanes {
+                lane.sort_unstable_by_key(|query| {
+                    (
+                        Self::listing_start_number(query.start),
+                        query.end.map_or(UNKNOWN, Self::listing_start_number),
+                        query.id,
+                    )
+                });
+            }
+            let held = state.stream_map.get(&name).expect("validated stream name");
+            let refs = stream_refs(&state, held);
+            let stream_index = set.streams.len() as u64;
+            let first_range = set.ranges.len() as u64;
+            set.streams.push(ExtentRangeStream {
+                name,
+                sn: held.creator,
+                totals: stream_totals(&state, held),
+                first_range,
+                end_range: first_range,
+            });
+            let mut positions = [0usize; 3];
+            let mut cursors: [Option<StreamExtentCursor<'_>>; 3] = std::array::from_fn(|_| None);
+            let mut output_cursor = None;
+            let mut heads: [Option<ResolvedExtentRange>; 3] = [None, None, None];
+            for lane in 0..3 {
+                match self.next_extent_range_head(
+                    &state,
+                    held,
+                    &refs,
+                    &lanes[lane],
+                    &mut positions[lane],
+                    &mut cursors[lane],
+                ) {
+                    Ok(head) => heads[lane] = head,
+                    Err(error) => return Resp::error(Status::Internal, error.to_string()),
+                }
+            }
+
+            let mut lane = Self::first_extent_range_lane(&heads);
+            let mut local_threshold = if let Some(lane) = lane {
+                match Self::extent_range_lane_threshold(&state, &refs, &heads, lane) {
+                    Ok(threshold) => threshold,
+                    Err(error) => return Resp::error(Status::Internal, error.to_string()),
+                }
+            } else {
+                None
+            };
+
+            let mut union: Option<ExtentRangeUnion> = None;
+            while let Some(current_lane) = lane {
+                let current = current_lane;
+                let range = heads[current].take().expect("selected merge head");
+                let overlaps = union.as_ref().is_some_and(|last| range.first <= last.end);
+                if overlaps {
+                    let last = union.as_mut().expect("overlapping union exists");
+                    last.end = last.end.max(range.end);
+                    last.members.push(range);
+                } else {
+                    if let Some(done) = union.take() {
+                        self.append_extent_range_union(
+                            &state,
+                            held,
+                            &refs,
+                            done,
+                            asked.instances,
+                            stream_index,
+                            &mut extent_info_indexes,
+                            &mut room,
+                            &mut set,
+                            &mut output_cursor,
+                        );
+                        if room == 0 {
+                            break;
+                        }
+                    }
+                    union = Some(ExtentRangeUnion {
+                        name,
+                        first: range.first,
+                        end: range.end,
+                        members: vec![range],
+                    });
+                }
+                match self.next_extent_range_head(
+                    &state,
+                    held,
+                    &refs,
+                    &lanes[current],
+                    &mut positions[current],
+                    &mut cursors[current],
+                ) {
+                    Ok(head) => heads[current] = head,
+                    Err(error) => return Resp::error(Status::Internal, error.to_string()),
+                }
+
+                // Starts within the competing extent cannot sort after that lane's
+                // current head. Drain this local metric lane until its cached boundary
+                // is reached; only then inspect the other lanes again. With no other
+                // heads, the local lane can be consumed to exhaustion.
+                if heads[current].as_ref().is_some_and(|next| {
+                    local_threshold.map_or(true, |threshold| {
+                        Self::listing_start_number(next.query.start) < threshold
+                    })
+                }) {
+                    continue;
+                }
+
+                lane = Self::first_extent_range_lane(&heads);
+                local_threshold = if let Some(lane) = lane {
+                    match Self::extent_range_lane_threshold(&state, &refs, &heads, lane) {
+                        Ok(threshold) => threshold,
+                        Err(error) => return Resp::error(Status::Internal, error.to_string()),
+                    }
+                } else {
+                    None
+                };
+            }
+            if room == 0 {
+                break;
+            }
+            if let Some(done) = union {
+                self.append_extent_range_union(
+                    &state,
+                    held,
+                    &refs,
+                    done,
+                    asked.instances,
+                    stream_index,
+                    &mut extent_info_indexes,
+                    &mut room,
+                    &mut set,
+                    &mut output_cursor,
+                );
+            }
+            if room == 0 {
+                break;
+            }
+        }
+        set.matches.sort_unstable_by_key(|matched| (matched.query, matched.stream_range));
+        match set.args() {
+            Ok(args) => Resp::group(Status::Ok, Op::ListExtentRangesResp, args),
+            Err(error) => Resp::error(Status::BadRequest, error.to_string()),
+        }
+    }
+
+    fn listing_start_number(start: ListingStart) -> u64 {
+        match start {
+            ListingStart::Record(at) => at.number(),
+            ListingStart::Logical(at) => at.number(),
+            ListingStart::Ordinal(at) => at,
+        }
+    }
+
+    fn first_extent_range_lane(heads: &[Option<ResolvedExtentRange>; 3]) -> Option<usize> {
+        (0..3).filter(|lane| heads[*lane].is_some()).min_by_key(|lane| {
+            let range = heads[*lane].as_ref().expect("selected merge head");
+            (range.first, range.end, range.query.id)
+        })
+    }
+
+    /// Local-metric end of the extent that currently blocks this lane. Any next
+    /// range starting before it must begin at or before that competing extent, so
+    /// this lane remains the merge winner without another three-way comparison.
+    /// `None` means no competing head can sort after this lane.
+    fn extent_range_lane_threshold(
+        state: &SNState,
+        refs: &StreamRefs<'_>,
+        heads: &[Option<ResolvedExtentRange>; 3],
+        lane: usize,
+    ) -> Result<Option<u64>> {
+        let Some(head) = heads[lane].as_ref() else { return Ok(None) };
+        let Some(other_first) = heads
+            .iter()
+            .enumerate()
+            .filter(|(other_lane, _)| *other_lane != lane)
+            .filter_map(|(_, range)| range.as_ref().map(|range| range.first))
+            .min()
+        else {
+            return Ok(None);
+        };
+        let metric = Self::listing_metric(head.query.start);
+        if other_first >= refs.len() as u64 {
+            // The other head is the open extent. No later extent can follow it.
+            return Ok(None);
+        }
+        if metric == InfoMetric::Extents {
+            return Ok(Some(other_first + 1));
+        }
+        let after = usize::try_from(other_first)
+            .ok()
+            .and_then(|first| first.checked_add(1))
+            .ok_or_else(|| Error::new("extent-range threshold does not fit in memory"))?;
+        let prefix = refs
+            .prefix(after, |id| {
+                let extent = state
+                    .extent_table
+                    .get(id.get() as usize)
+                    .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
+                Ok((extent.records.number(), extent.logical.number()))
+            })?
+            .ok_or_else(|| Error::new("extent-range threshold is beyond the stream"))?;
+        Ok(Some(match metric {
+            InfoMetric::Records => prefix.0,
+            InfoMetric::Logical => prefix.1,
+            InfoMetric::Extents => unreachable!(),
+        }))
+    }
+
+    /// Resolve the next nonempty range in one already-sorted metric lane.
+    fn next_extent_range_head<'a>(
+        &self,
+        state: &SNState,
+        held: &SnStream,
+        refs: &'a StreamRefs<'_>,
+        lane: &[ExtentRangeQuery],
+        position: &mut usize,
+        cursor: &mut Option<StreamExtentCursor<'a>>,
+    ) -> Result<Option<ResolvedExtentRange>> {
+        while let Some(query) = lane.get(*position).copied() {
+            *position += 1;
+            if query.end.is_some_and(|end| {
+                Self::listing_start_number(end) <= Self::listing_start_number(query.start)
+            }) {
+                continue;
+            }
+            let Some((first, end)) =
+                self.extent_range_ordinals(state, held, refs, query, cursor)?
+            else {
+                continue;
+            };
+            if first < end {
+                return Ok(Some(ResolvedExtentRange { query, first, end }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn append_extent_range_union<'a>(
+        &self,
+        state: &SNState,
+        held: &SnStream,
+        refs: &'a StreamRefs<'_>,
+        union: ExtentRangeUnion,
+        instances: bool,
+        stream_index: u64,
+        extent_info_indexes: &mut HashMap<(u64, ExtentId, common::time::TimeSec), u64>,
+        room: &mut u64,
+        set: &mut ExtentRangeSet,
+        cursor: &mut Option<StreamExtentCursor<'a>>,
+    ) {
+        let wanted = union.end.saturating_sub(union.first);
+        let allowance = wanted.min(*room);
+        if allowance == 0 {
+            return;
+        }
+        let (run, rows) = self.run_of_refs(
+            state,
+            held,
+            refs,
+            union.name.stream,
+            ListingStart::Ordinal(union.first),
+            allowance,
+            instances,
+            cursor,
+        );
+        let first_row = rows.first().expect("a nonempty extent union returns a reference");
+        let range_index = set.ranges.len() as u64;
+        let reference_base = set.references.len() as u64;
+        let returned_end = union.first.saturating_add(rows.len() as u64);
+        let next_ordinal = if returned_end < union.end { returned_end } else { UNKNOWN };
+        let next_record = if next_ordinal == UNKNOWN { SRoff::NONE } else { run.next };
+        for row in &rows {
+            let key = (stream_index, row.id, row.created);
+            let extent_info = if let Some(index) = extent_info_indexes.get(&key).copied() {
+                index
+            } else {
+                let index = set.extent_infos.len() as u64;
+                set.extent_infos.push(ExtentInfo {
+                    id: row.id,
+                    created: row.created,
+                    records: row.records,
+                    logical: row.logical,
+                    length: row.length,
+                    disks: row.disks.clone(),
+                });
+                extent_info_indexes.insert(key, index);
+                index
+            };
+            set.references.push(ExtentReference {
+                extent_info,
+                first_record: row.first_record,
+                first_logical: row.first_logical,
+                ordinal: row.ordinal,
+            });
+        }
+        let range = StreamExtentRange {
+            stream: stream_index,
+            first_ordinal: union.first,
+            first_reference: reference_base,
+            references: rows.len() as u64,
+            first_record: first_row.first_record,
+            first_logical: first_row.first_logical,
+            next_ordinal,
+            next_record,
+        };
+        for member in union.members {
+            if member.first >= returned_end {
+                continue;
+            }
+            let start =
+                Self::extent_range_point(member.query.start, member.first, union.first, &rows);
+            let end = Self::extent_range_end_point(
+                member.query.end,
+                member.end,
+                union.first,
+                returned_end,
+                &rows,
+            );
+            set.matches.push(ExtentRangeMatch {
+                query: member.query.id,
+                stream_range: range_index,
+                metric: Self::listing_metric(member.query.start),
+                start,
+                end,
+            });
+        }
+        *room = room.saturating_sub(rows.len() as u64);
+        set.ranges.push(range);
+        set.streams[stream_index as usize].end_range = set.ranges.len() as u64;
+    }
+
+    /// Convert both ends of one metric interval to an extent-reference interval.
+    fn extent_range_ordinals<'a>(
+        &self,
+        state: &SNState,
+        held: &SnStream,
+        refs: &'a StreamRefs<'_>,
+        query: ExtentRangeQuery,
+        cursor: &mut Option<StreamExtentCursor<'a>>,
+    ) -> Result<Option<(u64, u64)>> {
+        let extents = &state.extent_table;
+        let mut measure = |id: ExtentId| {
+            let extent = extents
+                .get(id.get() as usize)
+                .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
+            Ok((extent.records.number(), extent.logical.number()))
+        };
+        let total_refs = refs.len() as u64 + u64::from(held.open.is_some());
+        let sealed_logical = stream_totals(state, held).logical.number();
+
+        let start_ordinal = match query.start {
+            ListingStart::Ordinal(at) => {
+                let at = at.min(total_refs);
+                if at < refs.len() as u64 {
+                    Self::position_extent_range_cursor(
+                        refs,
+                        cursor,
+                        ListingStart::Ordinal(at),
+                        &mut measure,
+                    )?
+                    .map_or(at, |cursor| cursor.reference_ordinal() as u64)
+                } else {
+                    at
+                }
+            }
+            ListingStart::Record(at) => {
+                let at = at.number();
+                if held.open.is_some() && at >= held.sealed_records.number() {
+                    refs.len() as u64
+                } else if at >= held.sealed_records.number() {
+                    total_refs
+                } else {
+                    Self::position_extent_range_cursor(
+                        refs,
+                        cursor,
+                        ListingStart::Record(SRoff::new(at)),
+                        &mut measure,
+                    )?
+                    .map_or(total_refs, |cursor| cursor.reference_ordinal() as u64)
+                }
+            }
+            ListingStart::Logical(at) => {
+                let at = at.number();
+                if held.open.is_some() && at >= sealed_logical {
+                    refs.len() as u64
+                } else if at >= sealed_logical {
+                    total_refs
+                } else {
+                    Self::position_extent_range_cursor(
+                        refs,
+                        cursor,
+                        ListingStart::Logical(SLoff::new(at)),
+                        &mut measure,
+                    )?
+                    .map_or(total_refs, |cursor| cursor.reference_ordinal() as u64)
+                }
+            }
+        };
+        let end_ordinal = match query.end {
+            None => total_refs,
+            Some(ListingStart::Ordinal(end)) => end.min(total_refs),
+            Some(ListingStart::Record(end)) => {
+                let end = end.number();
+                if end == 0 {
+                    0
+                } else if end > held.sealed_records.number() {
+                    if held.open.is_some() {
+                        total_refs
+                    } else {
+                        let records = held.sealed_records.number();
+                        if records == 0 {
+                            0
+                        } else {
+                            let mut end_cursor = *cursor;
+                            Self::position_extent_range_cursor(
+                                refs,
+                                &mut end_cursor,
+                                ListingStart::Record(SRoff::new(records - 1)),
+                                &mut measure,
+                            )?
+                            .map_or(0, |cursor| cursor.reference_ordinal() as u64 + 1)
+                        }
+                    }
+                } else {
+                    let mut end_cursor = *cursor;
+                    Self::position_extent_range_cursor(
+                        refs,
+                        &mut end_cursor,
+                        ListingStart::Record(SRoff::new(end - 1)),
+                        &mut measure,
+                    )?
+                    .map_or(total_refs, |cursor| cursor.reference_ordinal() as u64 + 1)
+                }
+            }
+            Some(ListingStart::Logical(end)) => {
+                let end = end.number();
+                if end == 0 {
+                    0
+                } else if end > sealed_logical {
+                    if held.open.is_some() {
+                        total_refs
+                    } else if sealed_logical == 0 {
+                        0
+                    } else {
+                        let mut end_cursor = *cursor;
+                        Self::position_extent_range_cursor(
+                            refs,
+                            &mut end_cursor,
+                            ListingStart::Logical(SLoff::new(sealed_logical - 1)),
+                            &mut measure,
+                        )?
+                        .map_or(0, |cursor| cursor.reference_ordinal() as u64 + 1)
+                    }
+                } else {
+                    let mut end_cursor = *cursor;
+                    Self::position_extent_range_cursor(
+                        refs,
+                        &mut end_cursor,
+                        ListingStart::Logical(SLoff::new(end - 1)),
+                        &mut measure,
+                    )?
+                    .map_or(total_refs, |cursor| cursor.reference_ordinal() as u64 + 1)
+                }
+            }
+        };
+        Ok((start_ordinal <= end_ordinal).then_some((start_ordinal, end_ordinal)))
+    }
+
+    fn position_extent_range_cursor<'a>(
+        refs: &'a StreamRefs<'_>,
+        cursor: &mut Option<StreamExtentCursor<'a>>,
+        target: ListingStart,
+        measure: &mut impl FnMut(ExtentId) -> Result<(u64, u64)>,
+    ) -> Result<Option<StreamExtentCursor<'a>>> {
+        if let Some(cursor) = cursor.as_mut() {
+            let found = match target {
+                ListingStart::Record(at) => cursor.reposition_by_record(at.number(), measure)?,
+                ListingStart::Logical(at) => cursor.reposition_by_logical(at.number(), measure)?,
+                ListingStart::Ordinal(at) => cursor
+                    .reposition_by_ordinal(usize::try_from(at).unwrap_or(usize::MAX), measure)?,
+            };
+            return Ok(found.then_some(*cursor));
+        }
+        let found = match target {
+            ListingStart::Record(at) => refs.cursor_at_record(at.number(), measure)?,
+            ListingStart::Logical(at) => refs.cursor_at_logical(at.number(), measure)?,
+            ListingStart::Ordinal(at) => {
+                refs.cursor_at_ordinal(usize::try_from(at).unwrap_or(usize::MAX), measure)?
+            }
+        };
+        *cursor = found;
+        Ok(found)
+    }
+
+    fn listing_metric(start: ListingStart) -> InfoMetric {
+        match start {
+            ListingStart::Record(_) => InfoMetric::Records,
+            ListingStart::Logical(_) => InfoMetric::Logical,
+            ListingStart::Ordinal(_) => InfoMetric::Extents,
+        }
+    }
+
+    fn extent_range_point(
+        start: ListingStart,
+        start_ordinal: u64,
+        union_first: u64,
+        rows: &[ExtentRow],
+    ) -> ExtentPoint {
+        let index = start_ordinal.saturating_sub(union_first);
+        let Some(row) = usize::try_from(index).ok().and_then(|at| rows.get(at)) else {
+            return ExtentPoint {
+                extent: u16::try_from(rows.len()).expect("extent range is capped below 2^16"),
+                ..ExtentPoint::default()
+            };
+        };
+        let offset = match start {
+            ListingStart::Record(at) => ExtentOffset::Record(
+                ERoff::of_number(at.number().saturating_sub(row.first_record.number()))
+                    .expect("extent-local record offset fits ERoff"),
+            ),
+            ListingStart::Logical(at) => ExtentOffset::Logical(
+                ELoff::of_number(at.number().saturating_sub(row.first_logical.number()))
+                    .expect("extent-local logical offset fits ELoff"),
+            ),
+            ListingStart::Ordinal(_) => ExtentOffset::None,
+        };
+        ExtentPoint {
+            extent: u16::try_from(index).expect("extent range is capped below 2^16"),
+            offset,
+        }
+    }
+
+    fn extent_range_end_point(
+        end: Option<ListingStart>,
+        end_ordinal: u64,
+        union_first: u64,
+        returned_end: u64,
+        rows: &[ExtentRow],
+    ) -> ExtentPoint {
+        let metric = end.map_or(InfoMetric::Extents, Self::listing_metric);
+        if metric == InfoMetric::Extents {
+            return ExtentPoint {
+                extent: u16::try_from(end_ordinal.min(returned_end).saturating_sub(union_first))
+                    .expect("extent range boundary is capped below 2^16"),
+                ..ExtentPoint::default()
+            };
+        }
+        if rows.is_empty() || end_ordinal <= union_first {
+            return ExtentPoint::default();
+        }
+        let clipped = end_ordinal > returned_end;
+        let last = if clipped {
+            rows.len() - 1
+        } else {
+            usize::try_from(end_ordinal - union_first - 1).unwrap_or(usize::MAX).min(rows.len() - 1)
+        };
+        let row = &rows[last];
+        let offset = match (end, metric) {
+            (Some(ListingStart::Record(at)), InfoMetric::Records) if !clipped => {
+                ExtentOffset::Record(
+                    ERoff::of_number(at.number().saturating_sub(row.first_record.number()))
+                        .expect("extent-local record offset fits ERoff"),
+                )
+            }
+            (Some(ListingStart::Logical(at)), InfoMetric::Logical) if !clipped => {
+                ExtentOffset::Logical(
+                    ELoff::of_number(at.number().saturating_sub(row.first_logical.number()))
+                        .expect("extent-local logical offset fits ELoff"),
+                )
+            }
+            (_, InfoMetric::Records) => ExtentOffset::Record(row.records),
+            (_, InfoMetric::Logical) => ExtentOffset::Logical(row.logical),
+            (_, InfoMetric::Extents) => ExtentOffset::None,
+        };
+        ExtentPoint {
+            extent: u16::try_from(last).expect("extent range is capped below 2^16"),
+            offset,
+        }
+    }
+
     /// One stream's run, up to `room` rows.
     fn run_of(
         &self,
@@ -9831,6 +10585,21 @@ impl SN {
         instances: bool,
     ) -> (ExtentRun, Vec<ExtentRow>) {
         let refs = stream_refs(state, held);
+        let mut cursor = None;
+        self.run_of_refs(state, held, &refs, stream, from, room, instances, &mut cursor)
+    }
+
+    fn run_of_refs<'a>(
+        &self,
+        state: &SNState,
+        held: &SnStream,
+        refs: &'a StreamRefs<'_>,
+        stream: StreamId,
+        from: ListingStart,
+        room: u64,
+        instances: bool,
+        reusable: &mut Option<StreamExtentCursor<'a>>,
+    ) -> (ExtentRun, Vec<ExtentRow>) {
         let extents = &state.extent_table;
         let mut initial_cursor = None;
         let first = match from {
@@ -9885,6 +10654,7 @@ impl SN {
                     )
                 }
             }
+            ListingStart::Ordinal(from) => usize::try_from(from).unwrap_or(usize::MAX),
         };
         let total = refs.len() as u64 + u64::from(held.open.is_some());
         let sealed_end = first.saturating_add(room as usize).min(refs.len());
@@ -9892,12 +10662,18 @@ impl SN {
             Vec::with_capacity(sealed_end.saturating_sub(first) + usize::from(held.open.is_some()));
         let mut cursor = if first < sealed_end {
             initial_cursor.or_else(|| {
-                refs.cursor_at_ordinal(first, |id| {
+                let mut measure = |id: ExtentId| {
                     let extent = extents
                         .get(id.get() as usize)
                         .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
                     Ok((extent.records.number(), extent.logical.number()))
-                })
+                };
+                Self::position_extent_range_cursor(
+                    refs,
+                    reusable,
+                    ListingStart::Ordinal(first as u64),
+                    &mut measure,
+                )
                 .expect("sealed extent cursor initialization is valid")
             })
         } else {
@@ -9911,6 +10687,8 @@ impl SN {
                 id: sealed.id,
                 created: sealed.created,
                 first_record: SRoff::new(cursor.record_number()),
+                first_logical: SLoff::new(cursor.logical_offset()),
+                ordinal: cursor.reference_ordinal() as u64,
                 records: sealed.records,
                 logical: sealed.logical,
                 length: sealed.compressed,
@@ -9919,6 +10697,7 @@ impl SN {
                 } else {
                     Vec::new()
                 },
+                selected: None,
             });
             if index + 1 < sealed_end {
                 let advanced = cursor
@@ -9931,6 +10710,9 @@ impl SN {
                     .expect("sealed extent cursor advance is valid");
                 assert!(advanced, "next sealed extent exists in the requested range");
             }
+        }
+        if cursor.is_some() {
+            *reusable = cursor;
         }
 
         // Then the one still open, if there is room and everything sealed is described.
@@ -9947,6 +10729,8 @@ impl SN {
                 id: open.id,
                 created: open.created,
                 first_record: held.sealed_records,
+                first_logical: stream_totals(state, held).logical,
+                ordinal: refs.len() as u64,
                 records: ERoff::NONE,
                 logical: ELoff::NONE,
                 length: ECoff::NONE,
@@ -9955,6 +10739,7 @@ impl SN {
                 } else {
                     Vec::new()
                 },
+                selected: None,
             });
         }
 
@@ -10007,6 +10792,11 @@ impl SN {
         }
         if stream.open == Some(id) {
             return None;
+        }
+        if state.extent_table.is_live(id) && state.extent_table[id.get() as usize].sealed {
+            // A repeated seal can arrive after seal-before-append has committed
+            // and before the append publishes the successor extent.
+            return Some(Resp::ok());
         }
         if stream.sealed_stream {
             return Some(sealed_reply(&state, stream, Status::Sealed));
