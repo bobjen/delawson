@@ -1,7 +1,7 @@
 use common::config::{ClusterConfig, ServiceKind};
 use common::ids::ExtentId;
 use common::info::{
-    Described, ExtentRow, ExtentRun, Listing, ListingStart, Shape, StreamName, StreamRow,
+    Described, ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing, Shape, StreamName, StreamRow,
 };
 use common::offset::{ELoff, ERoff, OLoff, ORoff, SLoff, SRoff};
 use common::peer::Peer;
@@ -106,7 +106,7 @@ fn time_random_object_info_lookups_by_logical_and_record() {
         .map(|offset| {
             list_extents_request(
                 described.stream,
-                ListingStart::Logical(SLoff::new(*offset % LOGICAL)),
+                InfoRange { metric: InfoMetric::Logical, start: *offset % LOGICAL, length: 1 },
             )
         })
         .collect();
@@ -115,7 +115,7 @@ fn time_random_object_info_lookups_by_logical_and_record() {
         .map(|record| {
             list_extents_request(
                 described.stream,
-                ListingStart::Record(SRoff::new(*record % RECORDS)),
+                InfoRange { metric: InfoMetric::Records, start: *record % RECORDS, length: 1 },
             )
         })
         .collect();
@@ -210,9 +210,9 @@ fn object_info_request(path: &str, from: Start, extents: bool) -> Req {
     Req::new(Op::ObjectInfo).structure(payload)
 }
 
-fn list_extents_request(stream: StreamName, from: ListingStart) -> Req {
+fn list_extents_request(stream: StreamName, range: InfoRange) -> Req {
     let mut payload = StructWriter::new();
-    Listing { limit: 3, instances: false, at: vec![(stream, from)] }.write_payload(&mut payload);
+    Listing { limit: 3, instances: false, at: vec![(stream, range)] }.write_payload(&mut payload);
     Req::new(Op::ListExtents).structure(payload)
 }
 

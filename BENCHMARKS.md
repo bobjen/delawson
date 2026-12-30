@@ -104,6 +104,24 @@ known Raft leader`; check historical launchers before running. If startup fails,
 allow cleanup to finish before another attempt. Never interpret failed startup
 or nonexistent-object lookups as a performance result.
 
+## Small sealed-object extent-size benchmark
+
+Run `python3 scripts/bench-sealed-small-object-info.py --extent-bytes N` for
+100,000 sealed 9-byte objects, followed by three 5-second ObjectInfo and
+BatchObjectInfo trials. Creation uses 16 clients × depth 16; ObjectInfo uses
+16 × 128, and BatchObjectInfo uses 16 × 16. Detail flags are 23, and
+`per_stream` is 1,048,576. The script owns detached build, startup, population,
+measurement, and cleanup; poll the printed `output.log` and `status` files.
+Pass `--create-clients N` and `--create-depth N` to reduce population
+concurrency if tiny extents expose rollover races; both default to 16. Lookup
+concurrency does not change.
+
+The single `--extent-bytes` value sets cluster `seal_bytes` and DN
+`common_object_small_append_bytes`, so the packing cap stays within one extent.
+DN `common_object_bytes` remains at its configured value: a common object can
+span many extents, and its seal limit does not need to track the extent size.
+Temporary data goes under `/tmp` unless `--output-root` is provided.
+
 ## Interpreting results
 
 Require all 20 million creates to complete and every lookup to be both answered

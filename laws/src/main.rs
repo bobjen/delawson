@@ -1645,6 +1645,7 @@ fn report_info_sample(target: &str, response: &Resp) -> Result<()> {
         rows = Batch::of_args(rows)?.1;
     }
     let (mut objects, mut streams, mut extents, mut instances) = (0u64, 0u64, 0u64, 0u64);
+    let mut distinct_extents = std::collections::HashSet::new();
     if response.status == Status::Ok {
         while !rows.is_empty() {
             let stream_count = if rows.first().is_some_and(|arg| arg.op == Op::ShapeResp) {
@@ -1665,14 +1666,16 @@ fn report_info_sample(target: &str, response: &Resp) -> Result<()> {
                     let (extent, rest) = ExtentRow::of_args(rows)?;
                     rows = rest;
                     extents += 1;
+                    distinct_extents.insert((stream.stream, extent.id));
                     instances += extent.disks.len() as u64;
                 }
             }
         }
     }
+    let distinct_extents = distinct_extents.len();
     println!(
         "{target} sample response: {serialized} serialized bytes (including 4-byte frame); \
-         returned {objects} objects, {streams} streams, {extents} extents, {instances} instances; \
+         returned {objects} objects, {streams} streams, {extents} extent rows ({distinct_extents} distinct (stream, extent) pairs), {instances} instances; \
          sampled after timing"
     );
     Ok(())

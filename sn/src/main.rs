@@ -22,7 +22,9 @@ use common::deletion::{
     Delete, Extra, Extras, Flags, SharedExtras, Target, bad, read_soft_deleted,
 };
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
-use common::info::{ExtentRow, ExtentRun, Listing, ListingStart, StreamDone, StreamName, Totals};
+use common::info::{
+    ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing, StreamDone, StreamName, Totals,
+};
 use common::offset::{ECoff, ELoff, ERoff, SCoff, SLoff, SRoff};
 use common::range::Filled;
 use common::reference_tree::{
@@ -3574,6 +3576,12 @@ struct SNState {
     disk_extent_indexes: DiskExtentIndexes,
     /// EN disk inventory and the last complete disk/extent sync applied by Raft.
     ens: HashMap<EnId, EnInfo>,
+    /// Stable member-local indexes for the EN disks this SN can see. The global
+    /// state lock protects this roster: actions extend it while applying under
+    /// the write lock, and readers use the shared lock.
+    disk_roster: Vec<(EnId, DiskId)>,
+    /// Reverse lookup for placement candidates, derived from `disk_roster`.
+    disk_ids: HashMap<SnEnDiskId, SnDiskId>,
     /// Cumulative disk usage/space, ordered by stable `(EnId, DiskId)` identity.
     disk_usage: Vec<DiskUsage>,
     disk_usage_available_disks: usize,
@@ -3649,6 +3657,8 @@ impl SNState {
             stage_table,
             disk_extent_indexes,
             ens: HashMap::new(),
+            disk_roster: Vec::new(),
+            disk_ids: HashMap::new(),
             disk_usage: Vec::new(),
             disk_usage_available_disks: 0,
             failure_domains: FailureDomainMap::default(),
@@ -3899,6 +3909,7 @@ impl StreamRefs<'_> {
         }
     }
 
+    #[cfg(test)]
     fn get(&self, index: usize) -> Option<ExtentId> {
         if self.inline.is_none() {
             self.tail?.get(self.pool, index)
@@ -4048,6 +4059,8 @@ fn push_sealed_reference(
     logical: ELoff,
     compressed: ECoff,
 ) -> Result<()> {
+    // Keep an empty sealed extent live but unreferenced. GC can reclaim it later;
+    // immediately retiring it can race with append completion and warm sync.
     if records.number() == 0 && logical.number() == 0 {
         return Ok(());
     }
@@ -4661,50 +4674,6 @@ fn enqueue_seal_in_ens(
             ))
         })?;
         queue_en_instance_update_in_ens(ens, en, disk, extent.id, extent.created, kind, now, true)?;
-    }
-    Ok(())
-}
-
-/// An empty sealed extent has no stream reference to release it later. Retire
-/// its live reference now and let the next warm sync remove its EN instances.
-fn retire_empty_sealed_extent_in_ens(
-    ens: &mut HashMap<EnId, EnInfo>,
-    extent_extras: &mut SharedExtras<(ExtentId, TimeSec)>,
-    extent: &mut Extent,
-    overflow: &[u8],
-    disk_roster: &[(EnId, DiskId)],
-    now: TimeSec,
-    queue_warm_sync_updates: bool,
-) -> Result<()> {
-    if extent.records.number() != 0 || extent.logical.number() != 0 {
-        return Err(Error::new("cannot retire a nonempty sealed extent"));
-    }
-    let key = (extent.id, extent.created);
-    extent_extras.release_soft(
-        key,
-        &mut extent.deletion,
-        now,
-        TimeIntSec64::MIN,
-        TimeIntSec64::new(i32::MAX as i64),
-    )?;
-    extent_extras.release_hard(&key, &mut extent.deletion)?;
-    if !queue_warm_sync_updates {
-        return Ok(());
-    }
-    for (target, _) in extent.instances(overflow)? {
-        let (en, disk) = *disk_roster
-            .get(target.get() as usize)
-            .ok_or_else(|| Error::new("empty sealed extent references an unknown disk"))?;
-        queue_en_instance_update_in_ens(
-            ens,
-            en,
-            disk,
-            extent.id,
-            extent.created,
-            EnInstanceUpdateKind::Delete { interval: TimeIntSec64::MIN, hard: true, at: now },
-            now,
-            true,
-        )?;
     }
     Ok(())
 }
@@ -6554,6 +6523,12 @@ fn apply_sn_slot_with_changes(
                 extent_extras,
                 ..
             } = state;
+            // Extents remain in the SN table after their stream reference is
+            // removed. A repeated seal is a no-op even if that stream has moved
+            // on or no longer contains the extent.
+            if extent_table.is_live(cmd.id) && extent_table[cmd.id.get() as usize].sealed {
+                return Ok(());
+            }
             let held = stream_map
                 .get_mut(&cmd.name)
                 .ok_or_else(|| Error::new("seal action names no stream"))?;
@@ -6673,17 +6648,7 @@ fn apply_sn_slot_with_changes(
             let extent = &mut extent_table[cmd.id.get() as usize];
             let key = (extent.id, extent.created);
             let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]).to_vec();
-            if extent.records.number() == 0 && extent.logical.number() == 0 {
-                retire_empty_sealed_extent_in_ens(
-                    ens,
-                    extent_extras,
-                    extent,
-                    &overflow,
-                    disks,
-                    now,
-                    queue_warm_sync_updates,
-                )?;
-            } else {
+            if extent.records.number() != 0 || extent.logical.number() != 0 {
                 let source = extent
                     .instances(&overflow)?
                     .next()
@@ -6714,6 +6679,12 @@ fn apply_sn_slot_with_changes(
                 extent_extras,
                 ..
             } = state;
+            // A concurrent extent rollover can move the stream's open pointer
+            // after this seal was proposed. If the named extent is already sealed,
+            // that action is complete regardless of the stream's current tail.
+            if extent_table.is_live(cmd.id) && extent_table[cmd.id.get() as usize].sealed {
+                return Ok(());
+            }
             let held = stream_map
                 .get_mut(&cmd.name)
                 .ok_or_else(|| Error::new("seal-stream action names no stream"))?;
@@ -6725,9 +6696,6 @@ fn apply_sn_slot_with_changes(
             }
             if !extent_table.is_live(cmd.id) {
                 return Err(Error::new("seal-stream action names an invalid extent slot"));
-            }
-            if extent_table[cmd.id.get() as usize].sealed {
-                return Ok(());
             }
             let sealed_records =
                 held.sealed_records.plus(SRoff::from_extent(cmd.came_to.records))?;
@@ -6752,19 +6720,8 @@ fn apply_sn_slot_with_changes(
             *sealed += 1;
             *sealed_streams += 1;
             let key = (data.id, data.created);
-            let empty = data.records.number() == 0 && data.logical.number() == 0;
             let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]).to_vec();
-            if empty {
-                retire_empty_sealed_extent_in_ens(
-                    ens,
-                    extent_extras,
-                    data,
-                    &overflow,
-                    disks,
-                    now,
-                    queue_warm_sync_updates,
-                )?;
-            } else {
+            if data.records.number() != 0 || data.logical.number() != 0 {
                 let source = data
                     .instances(&overflow)?
                     .next()
@@ -6984,10 +6941,6 @@ struct SN {
     /// this down would have made it one longer. An SN's identity is a property of the
     /// SN, not an argument to its methods.
     mine: SnId,
-    /// All disks across all ENs that this SN can see.
-    disks: Mutex<Vec<(EnId, DiskId)>>,
-    /// Member-local indexes for the stable disk names stored in the usage table.
-    disk_ids: Mutex<HashMap<SnEnDiskId, SnDiskId>>,
     /// Per-EN sync timestamps; these are process-local scheduling state, so a
     /// restarted SN immediately asks its ENs to reconcile again.
     en_sync: Mutex<HashMap<EnId, EnSyncState>>,
@@ -7304,10 +7257,10 @@ impl SN {
         }
         let _serial = self.deleting.lock().expect("SN mutation");
         let max_outstanding = self.config.max_outstanding_stage_creates as usize;
-        let disk_count = self.disks.lock().expect("SN disk roster").len();
 
         let (existing, new_count) = {
             let state = self.global_lock.read();
+            let disk_count = state.disk_roster.len();
             let stage_ids = state.stage_table.live_ids();
             let mut planner = self.stage_planner.lock().expect("SN stage planner");
             let new_in_flight =
@@ -7330,15 +7283,16 @@ impl SN {
                 if stage.ready.load(Ordering::Acquire) || !planner.in_flight.insert(id) {
                     continue;
                 }
-                existing.push((id, stage.disks.to_vec()));
+                let members =
+                    stage.disks.iter().map(|disk| state.disk_roster[disk.get() as usize]).collect();
+                existing.push((id, members));
                 room -= 1;
             }
             let new_count = room.min(target.saturating_sub(stage_ids.len() + new_in_flight));
             (existing, new_count)
         };
 
-        for (id, disks) in existing {
-            let members = disks.into_iter().map(|disk| self.disk_at(disk)).collect();
+        for (id, members) in existing {
             self.request_stage_create(Arc::clone(process), id, members);
         }
 
@@ -7350,7 +7304,10 @@ impl SN {
                     break;
                 }
             };
-            let members: Vec<_> = disks.iter().map(|&disk| self.disk_at(disk)).collect();
+            let members: Vec<_> = {
+                let state = self.global_lock.read();
+                disks.iter().map(|disk| state.disk_roster[disk.get() as usize]).collect()
+            };
             let id = {
                 let state = self.global_lock.read();
                 match state.stage_table.alloc_id() {
@@ -7999,13 +7956,11 @@ impl SN {
 
     fn pick_available_disks(&self, want: usize) -> Result<Vec<SnDiskId>> {
         let state = self.global_lock.read();
-        let disk_ids =
-            self.disk_ids.lock().map_err(|_| Error::new("SN disk index lock poisoned"))?;
         pick_from_disk_usage_with_domains(
             &state.disk_usage,
             state.disk_usage_available_disks,
             &state.failure_domains,
-            &disk_ids,
+            &state.disk_ids,
             want,
             state.initial_placement_level,
             self.config.placement_retries,
@@ -8156,11 +8111,7 @@ impl SN {
         Resp::ok()
     }
 
-    fn disk_at(&self, id: SnDiskId) -> (EnId, DiskId) {
-        self.disks.lock().expect("disks")[id.get() as usize]
-    }
-
-    fn learn_action_disks(&self, action: &raft::Action) -> Result<()> {
+    fn learn_action_disks(&self, state: &mut SNState, action: &raft::Action) -> Result<()> {
         let mut names = Vec::new();
         match action.op {
             Op::SnOpen => {
@@ -8184,38 +8135,36 @@ impl SN {
             _ => return Ok(()),
         }
 
-        let mut roster = self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?;
-        let mut disk_ids =
-            self.disk_ids.lock().map_err(|_| Error::new("SN disk index lock poisoned"))?;
         for name in names {
             let id = SnEnDiskId::new(name.0, name.1);
-            if disk_ids.contains_key(&id) {
+            if state.disk_ids.contains_key(&id) {
                 continue;
             }
-            let at = if let Some(at) = roster.iter().position(|&candidate| candidate == name) {
+            let at = if let Some(at) =
+                state.disk_roster.iter().position(|&candidate| candidate == name)
+            {
                 at
             } else {
-                let at = roster.len();
-                roster.push(name);
+                let at = state.disk_roster.len();
+                state.disk_roster.push(name);
                 at
             };
             let index = u32::try_from(at)
                 .ok()
                 .filter(|index| *index != u32::MAX)
                 .ok_or_else(|| Error::new("SN disk roster exceeds its index limit"))?;
-            disk_ids.insert(id, SnDiskId::new(index));
+            state.disk_ids.insert(id, SnDiskId::new(index));
         }
         Ok(())
     }
 
     fn extent_ref(&self, extent: ExtentData) -> Result<ExtentRef> {
-        let disks = self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?;
-        ExtentRef::from_data(extent, &disks)
+        let state = self.global_lock.read();
+        ExtentRef::from_data(extent, &state.disk_roster)
     }
 
-    fn desired_stage_count(&self, total_stages: usize) -> usize {
+    fn desired_stage_count(&self, total_stages: usize, available_disks: usize) -> usize {
         let average = f64::from_bits(self.stage_average_creations.load(Ordering::Acquire));
-        let available_disks = self.disks.lock().expect("SN disk roster").len();
         target_stage_count(
             average,
             total_stages,
@@ -8265,12 +8214,12 @@ impl SN {
 
     fn reserve_new_staged_extent(&self) -> Result<(ExtentData, PendingSlots)> {
         let now = TimeSec::now();
-        let disk_count = self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?.len();
-        if disk_count == 0 {
-            return Err(Error::new("SN has no EN disks for a staging area"));
-        }
         let (id, stage, disks) = {
             let state = self.global_lock.read();
+            let disk_count = state.disk_roster.len();
+            if disk_count == 0 {
+                return Err(Error::new("SN has no EN disks for a staging area"));
+            }
             let (stage, disks) = self.pick_ready_stage(&state, disk_count)?;
             let id = state
                 .extent_table
@@ -8295,7 +8244,17 @@ impl SN {
     }
 
     fn extent_data_args(&self, extent: &ExtentData, first: SRoff) -> Vec<Arg> {
-        self.extent_fields_args(
+        let state = self.global_lock.read();
+        Self::extent_data_args_with_roster(extent, first, &state.disk_roster)
+    }
+
+    fn extent_data_args_with_roster(
+        extent: &ExtentData,
+        first: SRoff,
+        disk_roster: &[(EnId, DiskId)],
+    ) -> Vec<Arg> {
+        Self::extent_fields_args(
+            disk_roster,
             extent.id,
             extent.stage,
             extent.created,
@@ -8306,7 +8265,7 @@ impl SN {
     }
 
     fn extent_fields_args(
-        &self,
+        disk_roster: &[(EnId, DiskId)],
         id: ExtentId,
         stage: StageId,
         created: TimeSec,
@@ -8314,7 +8273,6 @@ impl SN {
         extent_disks: &[SnDiskId],
         first: SRoff,
     ) -> Vec<Arg> {
-        let disks = self.disks.lock().expect("disks");
         let mut payload = StructWriter::new();
         payload.extent_id(id);
         payload.stage_id(stage);
@@ -8323,7 +8281,7 @@ impl SN {
         payload.eroff(records);
         payload.number_u32(extent_disks.len() as u32);
         for sn_disk in extent_disks {
-            let (en, disk) = disks[sn_disk.get() as usize];
+            let (en, disk) = disk_roster[sn_disk.get() as usize];
             payload.en_id(en);
             payload.disk_id(disk);
         }
@@ -8419,27 +8377,28 @@ impl SN {
             snapshot_interval_secs: 24 * 60 * 60,
             allow_stale_reads: config.knobs.allow_stale_reads,
         };
-        let (state, saved_disks) = match restored {
+        let (mut state, saved_disks) = match restored {
             Some(saved) => (saved.state, Some(saved.disks)),
             None => (SNState::new(config.max_extents)?, None),
         };
-        let common = raft::runtime::Runtime::with_state(runtime, node, options, state);
-        if saved_disks.is_some() {
-            *common.execution.lock().map_err(|_| Error::new("SN execution cursor poisoned"))? =
-                raft::execution::Cursor::new(generation, snapshot_index);
-            common.application_generation.store(generation, Ordering::SeqCst);
-            common.publish_applied(snapshot_index);
-        }
-        let disk_roster = saved_disks.unwrap_or(disks);
-        let mut disk_ids = HashMap::with_capacity(disk_roster.len());
-        for (at, &(en, disk)) in disk_roster.iter().enumerate() {
+        let has_saved_disks = saved_disks.is_some();
+        state.disk_roster = saved_disks.unwrap_or(disks);
+        state.disk_ids = HashMap::with_capacity(state.disk_roster.len());
+        for (at, &(en, disk)) in state.disk_roster.iter().enumerate() {
             let index = u32::try_from(at)
                 .ok()
                 .filter(|index| *index != u32::MAX)
                 .ok_or_else(|| Error::new("SN disk roster exceeds its index limit"))?;
-            if disk_ids.insert(SnEnDiskId::new(en, disk), SnDiskId::new(index)).is_some() {
+            if state.disk_ids.insert(SnEnDiskId::new(en, disk), SnDiskId::new(index)).is_some() {
                 return Err(Error::new("SN disk roster contains a duplicate disk"));
             }
+        }
+        let common = raft::runtime::Runtime::with_state(runtime, node, options, state);
+        if has_saved_disks {
+            *common.execution.lock().map_err(|_| Error::new("SN execution cursor poisoned"))? =
+                raft::execution::Cursor::new(generation, snapshot_index);
+            common.application_generation.store(generation, Ordering::SeqCst);
+            common.publish_applied(snapshot_index);
         }
         let sn = SN {
             common,
@@ -8453,8 +8412,6 @@ impl SN {
             stage_cursor: AtomicUsize::new(0),
             per_stream,
             mine,
-            disks: Mutex::new(disk_roster),
-            disk_ids: Mutex::new(disk_ids),
             en_sync: Mutex::new(HashMap::new()),
             initial_en_disk_sync_logged: AtomicBool::new(false),
             disk_usage_build_in_flight: AtomicBool::new(false),
@@ -9821,7 +9778,11 @@ impl SN {
                 state.extent_snapshot(sealed).expect("listed extent has valid instance metadata");
             return Resp::from_args(
                 Status::Ok,
-                self.extent_data_args(&extent, SRoff::new(cursor.record_number())),
+                Self::extent_data_args_with_roster(
+                    &extent,
+                    SRoff::new(cursor.record_number()),
+                    &state.disk_roster,
+                ),
             )
             .id(0);
         }
@@ -9831,11 +9792,12 @@ impl SN {
             // routed to it and the EN says whether it is there.
             Some(extent) if record >= held.sealed_records => Resp::from_args(
                 Status::Ok,
-                self.extent_data_args(
+                Self::extent_data_args_with_roster(
                     &state
                         .extent_snapshot(*extent)
                         .expect("open extent has valid instance metadata"),
                     held.sealed_records,
+                    &state.disk_roster,
                 ),
             )
             .id(0),
@@ -9876,7 +9838,7 @@ impl SN {
         let mut args = Vec::new();
         let mut room = asked.limit;
         let state = self.global_lock.read();
-        for (name, from) in &asked.at {
+        for (name, range) in &asked.at {
             let map = &state.stream_map;
             let Some(held) = map.get(name) else {
                 return Resp::error(Status::NotFound, format!("no {name}"));
@@ -9884,7 +9846,7 @@ impl SN {
             if !held.deletion.readable(include) {
                 return Resp::error(Status::NotFound, "stream is deleted");
             }
-            let (run, rows) = self.run_of(&state, held, name.stream, *from, room, asked.instances);
+            let (run, rows) = self.run_of(&state, held, name.stream, *range, room, asked.instances);
             room = room.saturating_sub(rows.len() as u64);
             args.extend(run.args());
             for row in rows {
@@ -9900,18 +9862,19 @@ impl SN {
         state: &SNState,
         held: &SnStream,
         stream: StreamId,
-        from: ListingStart,
+        range: InfoRange,
         room: u64,
         instances: bool,
     ) -> (ExtentRun, Vec<ExtentRow>) {
         let refs = stream_refs(state, held);
         let extents = &state.extent_table;
         let mut initial_cursor = None;
-        let first = match from {
-            ListingStart::Record(from) => {
+        let first = match range.metric {
+            InfoMetric::Records => {
+                let from = SRoff::new(range.start);
                 if held.open.is_some() && from >= held.sealed_records {
                     refs.len()
-                } else if from == SRoff::ZERO {
+                } else if range.start == 0 {
                     0
                 } else if from >= held.sealed_records {
                     refs.len().saturating_sub(1)
@@ -9931,8 +9894,9 @@ impl SN {
                     })
                 }
             }
-            ListingStart::Logical(from) => {
-                if from == SLoff::ZERO {
+            InfoMetric::Logical => {
+                let from = SLoff::new(range.start);
+                if range.start == 0 {
                     0
                 } else {
                     let cursor = refs
@@ -9959,8 +9923,8 @@ impl SN {
                     )
                 }
             }
-            ListingStart::Ordinal(from) => {
-                let index = usize::try_from(from).unwrap_or(usize::MAX).min(refs.len());
+            InfoMetric::Extents => {
+                let index = usize::try_from(range.start).unwrap_or(usize::MAX).min(refs.len());
                 if index < refs.len() {
                     initial_cursor = refs
                         .cursor_at_ordinal(index, |id| {
@@ -9974,11 +9938,9 @@ impl SN {
                 index
             }
         };
-        let total = refs.len() as u64 + u64::from(held.open.is_some());
-        let sealed_end = first.saturating_add(room as usize).min(refs.len());
-        let mut rows =
-            Vec::with_capacity(sealed_end.saturating_sub(first) + usize::from(held.open.is_some()));
-        let mut cursor = if first < sealed_end {
+        let mut rows = Vec::new();
+        let mut next = SRoff::NONE;
+        let mut cursor = if first < refs.len() {
             initial_cursor.or_else(|| {
                 refs.cursor_at_ordinal(first, |id| {
                     let extent = extents
@@ -9991,28 +9953,59 @@ impl SN {
         } else {
             None
         };
-        for index in first..sealed_end {
+        for index in first..refs.len() {
             let cursor = cursor.as_mut().expect("sealed extent cursor is in range");
             let sealed = cursor.current_extent(extents).expect("listed extent is live");
-            rows.push(ExtentRow {
-                sn: held.creator,
-                id: sealed.id,
-                created: sealed.created,
-                first_record: SRoff::new(cursor.record_number()),
-                first_logical: SLoff::new(cursor.logical_offset()),
-                ordinal: u32::try_from(cursor.reference_ordinal())
-                    .expect("per-stream extent ordinal fits in u32"),
-                records: sealed.records,
-                logical: sealed.logical,
-                length: sealed.compressed,
-                disks: if instances {
-                    sealed.disks.iter().map(|sn_disk| self.disk_at(*sn_disk)).collect()
-                } else {
-                    Vec::new()
-                },
-                selected: None,
-            });
-            if index + 1 < sealed_end {
+            let first_record = SRoff::new(cursor.record_number());
+            let first_logical = SLoff::new(cursor.logical_offset());
+            let ordinal = cursor.reference_ordinal();
+            let ordinal_number =
+                u64::from(u32::try_from(ordinal).expect("per-stream extent ordinal fits in u32"));
+            if range_selects_extent(
+                range,
+                ordinal_number,
+                first_record,
+                first_logical,
+                sealed.records,
+                sealed.logical,
+            ) {
+                if rows.len() as u64 == room {
+                    next = first_record;
+                    break;
+                }
+                rows.push(ExtentRow {
+                    sn: held.creator,
+                    id: sealed.id,
+                    created: sealed.created,
+                    first_record,
+                    first_logical,
+                    ordinal: u32::try_from(ordinal).expect("per-stream extent ordinal fits in u32"),
+                    records: sealed.records,
+                    logical: sealed.logical,
+                    length: sealed.compressed,
+                    disks: if instances {
+                        sealed
+                            .disks
+                            .iter()
+                            .map(|sn_disk| state.disk_roster[sn_disk.get() as usize])
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    selected: None,
+                });
+            }
+            if extent_range_finished(
+                range,
+                ordinal_number,
+                first_record,
+                first_logical,
+                sealed.records,
+                sealed.logical,
+            ) {
+                break;
+            }
+            if index + 1 < refs.len() {
                 let advanced = cursor
                     .next(|id| {
                         let extent = extents.get(id.get() as usize).ok_or_else(|| {
@@ -10025,51 +10018,52 @@ impl SN {
             }
         }
 
-        // Then the one still open, if there is room and everything sealed is described.
-        // ⚠️ Its counts are UNKNOWN rather than zero: how far it reaches is not knowable
-        // here, and a sealed extent holding nothing would be a real zero (§8.1.6.3).
-        let sealed_seen = first + rows.len();
-        if (rows.len() as u64) < room
-            && sealed_seen == refs.len()
-            && let Some(open) = &held.open
-        {
+        // Include the open extent only when the requested range reaches it. The end of
+        // an open extent is unknown, so a range beginning beyond its current base may
+        // still be satisfied as it grows.
+        let totals = stream_totals(state, held);
+        if let Some(open) = &held.open {
             let open = &extents[open.get() as usize];
-            rows.push(ExtentRow {
-                sn: held.creator,
-                id: open.id,
-                created: open.created,
-                first_record: held.sealed_records,
-                first_logical: stream_totals(state, held).logical,
-                ordinal: u32::try_from(refs.len()).expect("per-stream extent ordinal fits in u32"),
-                records: ERoff::NONE,
-                logical: ELoff::NONE,
-                length: ECoff::NONE,
-                disks: if instances {
-                    open.disks.iter().map(|sn_disk| self.disk_at(*sn_disk)).collect()
+            let first_record = held.sealed_records;
+            let first_logical = totals.logical;
+            if range_selects_extent(
+                range,
+                refs.len() as u64,
+                first_record,
+                first_logical,
+                ERoff::NONE,
+                ELoff::NONE,
+            ) {
+                if rows.len() as u64 == room {
+                    if next.is_none() {
+                        next = first_record;
+                    }
                 } else {
-                    Vec::new()
-                },
-                selected: None,
-            });
+                    rows.push(ExtentRow {
+                        sn: held.creator,
+                        id: open.id,
+                        created: open.created,
+                        first_record,
+                        first_logical,
+                        ordinal: u32::try_from(refs.len())
+                            .expect("per-stream extent ordinal fits in u32"),
+                        records: ERoff::NONE,
+                        logical: ELoff::NONE,
+                        length: ECoff::NONE,
+                        disks: if instances {
+                            open.disks
+                                .iter()
+                                .map(|sn_disk| state.disk_roster[sn_disk.get() as usize])
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
+                        selected: None,
+                    });
+                }
+            }
         }
 
-        // Where to carry on: the first record of the next extent not described.
-        let after = first + rows.len();
-        let next = match refs.get(after) {
-            Some(_) => refs
-                .prefix(after, |id| {
-                    let extent = extents
-                        .get(id.get() as usize)
-                        .ok_or_else(|| Error::new("stream reference names an unknown extent"))?;
-                    Ok((extent.records.number(), extent.logical.number()))
-                })
-                .expect("sealed extent prefix is valid")
-                .map_or(SRoff::NONE, |(records, _)| SRoff::new(records)),
-            None if after < total as usize => {
-                held.open.as_ref().map_or(SRoff::NONE, |_| held.sealed_records)
-            }
-            None => SRoff::NONE,
-        };
         // What the stream has come to, which only the SN can say: it owns the extent list.
         //
         // ⚠️ **Over the sealed extents, and the open one contributes nothing.** How far the
@@ -10078,7 +10072,6 @@ impl SN {
         // growing stream's totals are *behind*, which is exactly the staleness the DN's
         // cache is allowed (§17.25.1). A sealed stream's logical size is exact;
         // compressed size may change when its stored representation is rewritten.
-        let totals = stream_totals(state, held);
         (
             ExtentRun {
                 stream,
@@ -10094,6 +10087,11 @@ impl SN {
     /// one, which is one round trip rather than two because whoever saw the seal wants both.
     fn seal_reply(&self, name: StreamName, id: ExtentId) -> Option<Resp> {
         let state = self.global_lock.read();
+        // Check the SN-wide table first: sealed extents remain live after their
+        // reference is removed from this stream, and sealing one again is a no-op.
+        if state.extent_table.is_live(id) && state.extent_table[id.get() as usize].sealed {
+            return Some(Resp::ok());
+        }
         let Some(stream) = state.stream_map.get(&name) else {
             return Some(Resp::error(Status::NotFound, format!("no {name}")));
         };
@@ -10259,7 +10257,10 @@ impl SN {
                 }
                 return Resp::ok();
             }
-            return self.begin_extent_seal_gate(name, id);
+            return match self.begin_extent_seal_gate(name, id) {
+                Ok(_) => Resp::ok(),
+                Err(answer) => answer,
+            };
         }
         let came_to = match (payload.eroff(), payload.eloff(), payload.ecoff()) {
             (Ok(records), Ok(logical), Ok(compressed)) => Filled { records, logical, compressed },
@@ -10278,9 +10279,15 @@ impl SN {
         if let Some(answer) = self.seal_reply(name, id) {
             return answer;
         }
-        let gate = self.begin_extent_seal_gate(name, id);
-        if gate.status != Status::Ok {
-            return gate;
+        match self.begin_extent_seal_gate(name, id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return self
+                    .seal_reply(name, id)
+                    .filter(|answer| answer.status != Status::BadRequest)
+                    .unwrap_or_else(Resp::ok);
+            }
+            Err(answer) => return answer,
         }
         let (first, is_full) = {
             let state = self.global_lock.read();
@@ -10359,9 +10366,10 @@ impl SN {
         };
         Resp::from_args(
             Status::Ok,
-            self.extent_data_args(
+            Self::extent_data_args_with_roster(
                 &state.extent_snapshot(open).expect("open extent has valid instance metadata"),
                 first,
+                &state.disk_roster,
             ),
         )
         .id(0)
@@ -10492,31 +10500,44 @@ impl SN {
         finish(action, name)
     }
 
-    fn begin_extent_seal_gate(&self, name: StreamName, id: ExtentId) -> Resp {
+    /// Returns whether the caller may proceed with the seal. An extent that has
+    /// already stopped being open is a successful no-op; a pre-existing gate remains
+    /// usable by the request that supplies the completed seal metadata.
+    fn begin_extent_seal_gate(
+        &self,
+        name: StreamName,
+        id: ExtentId,
+    ) -> std::result::Result<bool, Resp> {
         let mut state = self.global_lock.write();
         let Some(stream) = state.stream_map.get(&name) else {
-            return Resp::error(Status::NotFound, format!("no {name}"));
+            return Err(Resp::error(Status::NotFound, format!("no {name}")));
         };
         if !stream.deletion.readable(false) {
-            return bad("stream is deleted");
+            return Err(bad("stream is deleted"));
         }
-        if stream.sealed_stream || stream.seal_in_progress() {
-            return Resp::error(Status::BadRequest, "stream is already sealing or sealed");
+        if stream.sealed_stream {
+            return Ok(false);
+        }
+        if stream.seal_in_progress() {
+            return Err(Resp::error(Status::BadRequest, "stream is already sealing"));
         }
         if stream.open != Some(id) {
-            return Resp::error(Status::BadRequest, "seal-extent named a stale extent");
+            return Ok(false);
         }
         let Some(extent) = state.extent_table.get(id.get() as usize) else {
-            return Resp::error(Status::Internal, "open extent is absent from the extent table");
+            return Err(Resp::error(
+                Status::Internal,
+                "open extent is absent from the extent table",
+            ));
         };
         if extent.id != id || extent.sealed {
-            return Resp::error(Status::BadRequest, "seal-extent named a non-open extent");
+            return Ok(false);
         }
         if extent.seal_in_progress() {
             return if state.extent_seal_gates.contains_key(&id) {
-                Resp::ok()
+                Ok(true)
             } else {
-                Resp::error(Status::Internal, "extent seal gate has no waiters")
+                Err(Resp::error(Status::Internal, "extent seal gate has no waiters"))
             };
         }
         let SNState { extent_table, extent_seal_gates, .. } = &mut *state;
@@ -10524,7 +10545,7 @@ impl SN {
             .localflags
             .fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
         extent_seal_gates.insert(id, PendingOpen::default());
-        Resp::ok()
+        Ok(true)
     }
 
     fn finish_extent_seal_gate(&self, id: ExtentId, answer: Resp) {
@@ -10725,7 +10746,8 @@ impl SN {
                 first,
             });
         }
-        let disks = pick_disks(self.disks.lock().expect("disks").len(), instances)?;
+        let disk_count = self.global_lock.read().disk_roster.len();
+        let disks = pick_disks(disk_count, instances)?;
         let extent = ExtentData {
             deletion: Flags::live(),
             sealed: false,
@@ -10751,6 +10773,58 @@ impl SN {
     }
 }
 
+fn range_selects_extent(
+    range: InfoRange,
+    ordinal: u64,
+    first_record: SRoff,
+    first_logical: SLoff,
+    records: ERoff,
+    logical: ELoff,
+) -> bool {
+    if range.length == 0 {
+        return false;
+    }
+    let (start, length) = match range.metric {
+        InfoMetric::Records => {
+            (first_record.number(), records.is_some().then_some(records.number()))
+        }
+        InfoMetric::Logical => {
+            (first_logical.number(), logical.is_some().then_some(u64::from(logical.get())))
+        }
+        InfoMetric::Extents => (ordinal, Some(1)),
+    };
+    match length {
+        Some(0) => false,
+        Some(length) => {
+            u128::from(start) < range.end()
+                && u128::from(start) + u128::from(length) > u128::from(range.start)
+        }
+        None => range.end() > u128::from(start),
+    }
+}
+
+fn extent_range_finished(
+    range: InfoRange,
+    ordinal: u64,
+    first_record: SRoff,
+    first_logical: SLoff,
+    records: ERoff,
+    logical: ELoff,
+) -> bool {
+    let (start, length) = match range.metric {
+        InfoMetric::Records => (
+            u128::from(first_record.number()),
+            records.is_some().then(|| u128::from(records.number())),
+        ),
+        InfoMetric::Logical => (
+            u128::from(first_logical.number()),
+            logical.is_some().then(|| u128::from(logical.get())),
+        ),
+        InfoMetric::Extents => (u128::from(ordinal), Some(1)),
+    };
+    start >= range.end() || length.is_some_and(|length| start + length >= range.end())
+}
+
 impl Host for SN {
     type Application = SNState;
     type Done = OpenDone;
@@ -10762,7 +10836,7 @@ impl Host for SN {
         action: &raft::Action,
         done: &mut Vec<Self::Done>,
     ) -> Result<()> {
-        self.learn_action_disks(action)?;
+        self.learn_action_disks(state, action)?;
         let local_ids = if matches!(action.op, Op::SnOpen | Op::SnSeal) {
             self.pending_extents
                 .lock()
@@ -10790,21 +10864,13 @@ impl Host for SN {
                     }
                     _ => unreachable!(),
                 };
-                self.disks
-                    .lock()
-                    .map_err(|_| Error::new("SN disk lock poisoned"))?
-                    .iter()
-                    .filter(|(disk_en, _)| *disk_en == en)
-                    .copied()
-                    .collect()
+                state.disk_roster.iter().filter(|(disk_en, _)| *disk_en == en).copied().collect()
             }
             Op::SnEnInstanceSync
             | Op::SnCreateStage
             | Op::SnOpen
             | Op::SnSeal
-            | Op::SnSealStream => {
-                self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?.clone()
-            }
+            | Op::SnSealStream => state.disk_roster.clone(),
             _ => Vec::new(),
         };
         let mut local_used = false;
@@ -10848,7 +10914,7 @@ impl Host for SN {
         }
         if let Some(stage) = stage_changes.created {
             let total = state.stage_table.live_count();
-            let desired = self.desired_stage_count(total);
+            let desired = self.desired_stage_count(total, state.disk_roster.len());
             common::logi!(
                 "SN staging area created",
                 "stage {}, total {}, desired {}",
@@ -10859,7 +10925,7 @@ impl Host for SN {
         }
         if !stage_changes.deleted.is_empty() {
             let total = state.stage_table.live_count();
-            let desired = self.desired_stage_count(total);
+            let desired = self.desired_stage_count(total, state.disk_roster.len());
             common::logi!(
                 "SN staging areas deleted",
                 "stages {:?}, total {}, desired {}",
@@ -10931,7 +10997,7 @@ impl Host for SN {
         now: u64,
     ) -> Result<Option<raft::journal::CheckpointWriter<'a>>> {
         let status = raft::checkpoint::RaftStatus::capture(state, snapshot)?;
-        let disks = self.disks.lock().map_err(|_| Error::new("SN disk lock poisoned"))?.clone();
+        let disks = application.disk_roster.clone();
         let sequence = mark.sequence();
         let workers = self.config.raft.checkpoint_workers;
         Ok(Some(Box::new(move |file| {
@@ -11348,7 +11414,7 @@ mod tests {
             &state,
             &stream,
             StreamId::FIRST,
-            ListingStart::Record(SRoff::ZERO),
+            InfoRange { metric: InfoMetric::Records, start: 0, length: u64::MAX },
             10,
             false,
         );
@@ -11366,6 +11432,55 @@ mod tests {
                 (row.records, row.logical, row.length),
                 (ERoff::new(7), ELoff::MAX, ECoff::new(123))
             );
+        }
+    }
+
+    #[test]
+    fn object_info_range_lists_only_the_extents_it_intersects() {
+        let sn = SN::new(testing::sn_config(), 10, SnId::FIRST, Vec::new()).unwrap();
+        let mut stream = SnStream::new(TimeSec::new(100), SnId::FIRST);
+        let ids = {
+            let mut state = sn.global_lock.write();
+            let mut ids = Vec::new();
+            for (records, logical, compressed) in
+                [(4, 10, 8), (4, 20, 15), (4, 30, 24), (4, 40, 32)]
+            {
+                ids.push(
+                    state
+                        .extent_table
+                        .insert(Extent::from_data(ExtentData {
+                            deletion: Flags::live(),
+                            sealed: true,
+                            id: ExtentId::FIRST,
+                            stage: StageId::NONE,
+                            records: ERoff::new(records),
+                            created: TimeSec::new(100),
+                            disks: Vec::new(),
+                            instance_flags: Vec::new(),
+                            logical: ELoff::new(logical),
+                            compressed: ECoff::new(compressed),
+                        }))
+                        .unwrap(),
+                );
+            }
+            set_stream_extent_ids(&mut state, &mut stream, ids.clone());
+            ids
+        };
+        stream.sealed_records = SRoff::new(16);
+        stream.sealed_stream = true;
+
+        let cases = [
+            (InfoRange { metric: InfoMetric::Records, start: 5, length: 3 }, vec![ids[1]]),
+            (InfoRange { metric: InfoMetric::Records, start: 3, length: 6 }, ids[0..3].to_vec()),
+            (InfoRange { metric: InfoMetric::Logical, start: 11, length: 19 }, vec![ids[1]]),
+            (InfoRange { metric: InfoMetric::Logical, start: 25, length: 10 }, ids[1..3].to_vec()),
+            (InfoRange { metric: InfoMetric::Extents, start: 1, length: 1 }, vec![ids[1]]),
+        ];
+        for (range, expected) in cases {
+            let state = sn.global_lock.read();
+            let (run, rows) = sn.run_of(&state, &stream, StreamId::FIRST, range, 10, false);
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected, "{range:?}");
+            assert_eq!(run.given.number() as usize, expected.len(), "{range:?}");
         }
     }
 
@@ -11402,26 +11517,37 @@ mod tests {
         }
         stream.open = Some(ids[3]);
         stream.sealed_records = SRoff::new(14);
-        let mut from = ListingStart::Record(SRoff::ZERO);
+        let mut from = 0;
         for (id, first, next) in [
             (ids[1], SRoff::ZERO, SRoff::new(7)),
             (ids[2], SRoff::new(7), SRoff::new(14)),
             (ids[3], SRoff::new(14), SRoff::NONE),
         ] {
             let state = sn.global_lock.read();
-            let (run, rows) = sn.run_of(&state, &stream, StreamId::FIRST, from, 1, false);
+            let (run, rows) = sn.run_of(
+                &state,
+                &stream,
+                StreamId::FIRST,
+                InfoRange {
+                    metric: InfoMetric::Records,
+                    start: from,
+                    length: u64::MAX.saturating_sub(from),
+                },
+                1,
+                false,
+            );
             assert_eq!(run.totals.extents, ExtentId::new(3));
             assert_eq!(rows.len(), 1);
             assert_eq!((rows[0].id, rows[0].first_record), (id, first));
             assert_eq!(run.next, next);
-            from = ListingStart::Record(run.next);
+            from = run.next.number();
         }
         let state = sn.global_lock.read();
         let (run, rows) = sn.run_of(
             &state,
             &stream,
             StreamId::FIRST,
-            ListingStart::Record(SRoff::new(7)),
+            InfoRange { metric: InfoMetric::Records, start: 7, length: u64::MAX - 7 },
             0,
             false,
         );
@@ -13064,7 +13190,7 @@ mod tests {
 
     fn create_test_stage_with_id(sn: &SN, id: StageId) {
         let disks: Vec<_> =
-            sn.disks.lock().unwrap().iter().take(STAGE_INSTANCES).copied().collect();
+            sn.global_lock.read().disk_roster.iter().take(STAGE_INSTANCES).copied().collect();
         assert_eq!(disks.len(), STAGE_INSTANCES);
         let action = sn_action(Op::SnCreateStage, &StageCreateCmd { id, disks }).unwrap();
         sn.commit_action(action).unwrap();
@@ -13081,8 +13207,8 @@ mod tests {
         )
         .unwrap();
         create_test_stage_with_id(&sn, StageId::new(1));
-        let disk_count = sn.disks.lock().unwrap().len();
         let state = sn.global_lock.read();
+        let disk_count = state.disk_roster.len();
         let picked = sn.pick_ready_stage(&state, disk_count).unwrap();
         assert_eq!(picked.0, StageId::new(1));
     }
@@ -13233,7 +13359,7 @@ mod tests {
         for raw in 0..STAGES {
             create_test_stage_with_id(&sn, StageId::new(raw as u32));
         }
-        let disk_count = sn.disks.lock().unwrap().len();
+        let disk_count = sn.global_lock.read().disk_roster.len();
 
         // Warm the bitmap pool to this size before comparing its steady-state
         // allocation cost with the complete reservation path.
@@ -13670,7 +13796,7 @@ mod tests {
         )
         .unwrap();
         let state = recovered.global_lock.read();
-        assert_eq!(recovered.disks.lock().unwrap().as_slice(), disks.as_slice());
+        assert_eq!(state.disk_roster.as_slice(), disks.as_slice());
         assert_eq!(state.streams, 2);
         assert_eq!(state.extents, 2);
         assert_eq!(state.sealed, 1);
@@ -13741,7 +13867,7 @@ mod tests {
         );
         let expected_sealed = extent_ref_ids(&expected, stream);
         let history = sn.on_raft(|_, node| Ok(node.state().capture().application)).unwrap();
-        let disks = sn.disks.lock().unwrap().clone();
+        let disks = expected.disk_roster.clone();
         drop(expected);
 
         let mut replay = SNState::new(sn.config.max_extents).unwrap();

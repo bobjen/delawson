@@ -1298,48 +1298,12 @@ pub struct Listing {
     pub limit: u64,
     /// Whether extent rows should include their `(EnId, DiskId)` instance lists.
     pub instances: bool,
-    /// `(name, stream-local start position to describe from)`, in order.
+    /// `(name, exact stream-local range to describe)`, in order.
     ///
     /// ⚠️ **A whole name per stream, not an id against one shared range.** A batch may
     /// name streams of different ranges — and once ranges split and move (#75) it routinely
     /// will — so the range travels with each entry rather than once at the front.
-    pub at: Vec<(StreamName, ListingStart)>,
-}
-
-/// A start position for listing one stream's extents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListingStart {
-    Record(SRoff),
-    Logical(SLoff),
-    Ordinal(u64),
-}
-
-impl ListingStart {
-    fn write(self, payload: &mut StructWriter) {
-        match self {
-            ListingStart::Record(record) => {
-                payload.number_u8(0);
-                payload.sroff(record);
-            }
-            ListingStart::Logical(offset) => {
-                payload.number_u8(1);
-                payload.sloff(offset);
-            }
-            ListingStart::Ordinal(ordinal) => {
-                payload.number_u8(2);
-                payload.number_u64(ordinal);
-            }
-        }
-    }
-
-    fn read(payload: &mut StructReader<'_>) -> Result<Self> {
-        match payload.number_u8()? {
-            0 => Ok(ListingStart::Record(payload.sroff()?)),
-            1 => Ok(ListingStart::Logical(payload.sloff()?)),
-            2 => Ok(ListingStart::Ordinal(payload.number_u64()?)),
-            other => Err(Error::new(format!("unknown stream-listing start kind {other}"))),
-        }
-    }
+    pub at: Vec<(StreamName, InfoRange)>,
 }
 
 impl Listing {
@@ -1367,7 +1331,7 @@ impl Listing {
                     stream: StreamId::new(payload.number_u32()?),
                     created: TimeSec::new(payload.number_u64()?),
                 },
-                ListingStart::read(payload)?,
+                InfoRange::read(payload)?,
             ));
         }
         Ok(Listing { limit, instances, at })
@@ -1448,7 +1412,7 @@ mod tests {
                         stream: StreamId::new(17),
                         created: TimeSec::new(1_000_000),
                     },
-                    ListingStart::Record(SRoff::new(123)),
+                    InfoRange { metric: InfoMetric::Records, start: 123, length: 7 },
                 ),
                 (
                     StreamName {
@@ -1456,7 +1420,7 @@ mod tests {
                         stream: StreamId::new(18),
                         created: TimeSec::new(1_000_001),
                     },
-                    ListingStart::Logical(SLoff::new(1 << 55)),
+                    InfoRange { metric: InfoMetric::Logical, start: 1 << 55, length: 4096 },
                 ),
             ],
         };
