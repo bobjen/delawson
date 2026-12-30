@@ -1,5 +1,5 @@
 //! DN application checkpoint codec.
-use super::{DNState, Object, ObjectStreams, Stream, measure_object_stream};
+use super::{DNState, Object, ObjectStreamListTable, ObjectStreams, Stream, measure_object_stream};
 use common::deletion::{Extra, Extras, Flags, ReferenceCounts, SharedExtras};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, SnId, StreamId};
@@ -92,8 +92,7 @@ raft::wire_struct!(StreamRow, DnCkStream, {
 
 struct ObjectRow {
     name: String,
-    /// Persisted deletion and sidecar bits from `common::deletion::Flags`;
-    /// `ObjectStreams::persisted_flags` adds the sidecar bit when needed.
+    /// Persisted deletion bits from `common::deletion::Flags`.
     flags: u8,
     purge_only: bool,
     id: u64,
@@ -240,16 +239,16 @@ fn section_range(file: &mut (impl Write + Seek), start: u64) -> Result<Range> {
     Ok(Range { start, len: file.stream_position()? - start })
 }
 
-fn object_row(name: &str, object: &Object) -> ObjectRow {
+fn object_row(name: &str, object: &Object, lists: &ObjectStreamListTable) -> ObjectRow {
     let (framing, width) = object.framing.wire();
     ObjectRow {
         name: name.to_owned(),
-        flags: object.streams.persisted_flags(object.deletion).bits(),
+        flags: object.deletion.bits(),
         purge_only: object.purge_only,
         id: object.id.number(),
         framing,
         width: u64::from(width),
-        stream_count: object.streams.len() as u64,
+        stream_count: object.streams.len(lists) as u64,
         keyed: object.keyed,
         created: object.created.number(),
         sealed: object.sealed,
@@ -376,13 +375,17 @@ fn write_object_chunks(
                     if result.is_err() {
                         return;
                     }
-                    result = write_piece(&mut bytes, &object_row(name, object));
-                    for chunk in 0..object.streams.len().div_ceil(REF_CHUNK) {
+                    result = write_piece(
+                        &mut bytes,
+                        &object_row(name, object, &state.object_stream_lists),
+                    );
+                    let stream_count = object.streams.len(&state.object_stream_lists);
+                    for chunk in 0..stream_count.div_ceil(REF_CHUNK) {
                         if result.is_err() {
                             break;
                         }
                         let first = chunk * REF_CHUNK;
-                        let end = (first + REF_CHUNK).min(object.streams.len());
+                        let end = (first + REF_CHUNK).min(stream_count);
                         let row = RefRow {
                             object: object.id.number(),
                             created: object.created.number(),
@@ -390,6 +393,7 @@ fn write_object_chunks(
                             streams: object
                                 .stream_ids_from(
                                     &state.stream_table,
+                                    &state.object_stream_lists,
                                     &state.reference_tree_pool,
                                     first,
                                 )
@@ -848,6 +852,7 @@ fn read_object(
     file: &mut impl Read,
     left: &mut u64,
     streams: &[Stream],
+    lists: &ObjectStreamListTable,
     pool: &common::reference_tree::DnReferenceTreePool,
 ) -> Result<(Box<str>, Object)> {
     let row: ObjectRow = read_piece(file, left)?;
@@ -897,17 +902,10 @@ fn read_object(
         }
     }
     let name = row.name.into_boxed_str();
-    let mut deletion = Flags::from_bits(row.flags)?;
-    let streams = ObjectStreams::from_ids(pool, references, |id| {
+    let deletion = Flags::from_bits(row.flags)?;
+    let streams = ObjectStreams::from_ids(lists, pool, references, |id| {
         measure_object_stream(id, streams, framing)
     })?;
-    // The shared EXTRA bit also marks the multi-stream sidecar. Keep it out of
-    // deletion accounting for a live object; retained-deletion extras are restored
-    // separately from the checkpoint's object-extra section.
-    if matches!(streams, ObjectStreams::Many(_)) && !deletion.soft_deleted() && !deletion.deleted()
-    {
-        deletion.clear_extra();
-    }
     let object = Object {
         retired_next: std::sync::atomic::AtomicU32::new(u32::MAX),
         deletion,
@@ -980,6 +978,7 @@ fn read_objects(
     let restored = AtomicU64::new(0);
     let table = &state.object_table;
     let stream_table = &state.stream_table;
+    let object_stream_lists = &state.object_stream_lists;
     raft::checkpoint::read_chunks(&*file, chunks, workers, "DN objects", |chunk, bytes| {
         let chunk_end = chunk
             .first
@@ -1024,8 +1023,13 @@ fn read_objects(
                 )
                 .map_err(|_| Error::new("DN checkpoint bucket allocation failed"))?;
             for _ in 0..bucket_count {
-                let (name, object) =
-                    read_object(&mut input, &mut left, stream_table, &state.reference_tree_pool)?;
+                let (name, object) = read_object(
+                    &mut input,
+                    &mut left,
+                    stream_table,
+                    object_stream_lists,
+                    &state.reference_tree_pool,
+                )?;
                 keys.push(((object.id, object.created), object.deletion.extra()));
                 values.push((name, object));
             }
@@ -1116,6 +1120,7 @@ fn read_stream_extras(
         }
         if let Err(error) = object.try_for_each_stream(
             &state.stream_table,
+            &state.object_stream_lists,
             &state.reference_tree_pool,
             |id, stream| {
                 let count = counts.entry((id, stream.created)).or_default();

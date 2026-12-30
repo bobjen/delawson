@@ -141,6 +141,7 @@ id!(SnDiskId, "an SN disk index");
 // stable than a DN and is not itself stable, because a split renames it (§17.38.1).
 id!(RangeId, u64, "a range");
 id!(ObjectId, "an object");
+id!(ObjectStreamListId, "an object stream-list sidecar");
 id!(StreamId, "a stream");
 id!(StreamExtraId, "a stream extra");
 id!(ExtentId, "an extent");

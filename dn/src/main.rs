@@ -22,7 +22,7 @@ use common::deletion::{
     with_read_soft_deleted,
 };
 use common::framing::Framing;
-use common::ids::{DnId, ExtentId, ObjectId, RangeId, SnId, StreamId};
+use common::ids::{DnId, ExtentId, ObjectId, ObjectStreamListId, RangeId, SnId, StreamId};
 use common::info::{
     AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing,
     ObjectName, PackedSlice, Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
@@ -48,7 +48,9 @@ use parking_lot::{
 use raft::codec::Wire;
 use raft::runtime::{Host, Settings as RaftSettings};
 use std::collections::{HashMap, VecDeque};
+use std::mem::align_of;
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -118,6 +120,7 @@ const BATCH_ANSWERS: u64 = Detail::Streams.bit() | Detail::Counts.bit();
 fn describe_at(
     object: &Object,
     table: &[Stream],
+    lists: &ObjectStreamListTable,
     pool: &ReferenceTreePool,
     range: RangeId,
     dn: DnId,
@@ -126,11 +129,11 @@ fn describe_at(
     limit: u64,
 ) -> Option<Answering> {
     match record {
-        Some(_) => object.args(table, pool, range, dn, record).map(Answering::Plain),
-        None => match detailed(object, table, pool, range, dn, want, limit) {
+        Some(_) => object.args(table, lists, pool, range, dn, record).map(Answering::Plain),
+        None => match detailed(object, table, lists, pool, range, dn, want, limit) {
             Some(levelled) => Some(Answering::Levelled(levelled)),
             // No detail asked for, so the row that predates the field, byte for byte.
-            None => object.args(table, pool, range, dn, None).map(Answering::Plain),
+            None => object.args(table, lists, pool, range, dn, None).map(Answering::Plain),
         },
     }
 }
@@ -149,19 +152,21 @@ enum Answering {
 fn detailed(
     object: &Object,
     table: &[Stream],
+    lists: &ObjectStreamListTable,
     pool: &ReferenceTreePool,
     range: RangeId,
     dn: DnId,
     want: &Want,
     limit: u64,
 ) -> Option<Levelled> {
-    let args = object.args(table, pool, range, dn, None)?;
+    let args = object.args(table, lists, pool, range, dn, None)?;
     if want.detail == 0 {
         return None;
     }
 
-    let total = StreamId::of_number(object.streams.len() as u64).expect("object stream count fits");
-    let prior_len = object.streams.prior_len();
+    let total =
+        StreamId::of_number(object.streams.len(lists) as u64).expect("object stream count fits");
+    let prior_len = object.streams.prior_len(lists);
     let range = want.range;
     let from = if range.is_full() {
         want.from
@@ -179,7 +184,9 @@ fn detailed(
             } else {
                 let mut base = 0u64;
                 let mut selected = None;
-                for (index, (_, stream)) in object.streams_from_at(table, pool, 0).enumerate() {
+                for (index, (_, stream)) in
+                    object.streams_from_at(table, lists, pool, 0).enumerate()
+                {
                     if stream.extents.is_none() {
                         selected = Some(index);
                         break;
@@ -196,7 +203,7 @@ fn detailed(
         }
         (_, Start::Record(_)) if object.packed.is_some() => 0,
         (_, Start::Record(from)) => {
-            let cursor = object.cursor_at_record(table, pool, from.number()).ok()?;
+            let cursor = object.cursor_at_record(table, lists, pool, from.number()).ok()?;
             cursor.map_or(prior_len, |cursor| cursor.reference_ordinal())
         }
         (_, Start::Logical(offset)) => {
@@ -205,7 +212,7 @@ fn detailed(
                 // that slice, while SN indexes the containing extent by stream record.
                 0
             } else {
-                let cursor = object.cursor_at_logical(table, pool, offset.number()).ok()?;
+                let cursor = object.cursor_at_logical(table, lists, pool, offset.number()).ok()?;
                 cursor.map_or(prior_len, |cursor| cursor.reference_ordinal())
             }
         }
@@ -227,7 +234,7 @@ fn detailed(
                 let last =
                     range.end().saturating_sub(1).min(u128::from(ORoff::MAX.number())) as u64;
                 object
-                    .cursor_at_record(table, pool, last)
+                    .cursor_at_record(table, lists, pool, last)
                     .ok()?
                     .map(|cursor| cursor.reference_ordinal())
             }
@@ -235,14 +242,16 @@ fn detailed(
                 let last =
                     range.end().saturating_sub(1).min(u128::from(OLoff::MAX.number())) as u64;
                 object
-                    .cursor_at_logical(table, pool, last)
+                    .cursor_at_logical(table, lists, pool, last)
                     .ok()?
                     .map(|cursor| cursor.reference_ordinal())
             }
             range if range.length != 0 && range.metric == InfoMetric::Extents => {
                 let mut base = 0u64;
                 let mut last = None;
-                for (index, (_, stream)) in object.streams_from_at(table, pool, 0).enumerate() {
+                for (index, (_, stream)) in
+                    object.streams_from_at(table, lists, pool, 0).enumerate()
+                {
                     let count = if stream.extents.is_none() { 1 } else { stream.extents.number() };
                     if range.end() > u128::from(base) {
                         last = Some(index);
@@ -267,7 +276,7 @@ fn detailed(
     let mut rows = Vec::new();
     let counts_only = want.wants(Detail::Counts) && !want.wants(Detail::Streams);
     if want.wants(Detail::Streams) {
-        let streams = object.streams_from_at(table, pool, first);
+        let streams = object.streams_from_at(table, lists, pool, first);
         let stream_room = if range_empty {
             0
         } else {
@@ -278,7 +287,7 @@ fn detailed(
         let streams = streams.take(stream_room);
         let mut position = object
             .streams
-            .cursor_at_ordinal(pool, first, |id| {
+            .cursor_at_ordinal(lists, pool, first, |id| {
                 let (records, logical, _) = measure_object_stream(id, table, object.framing)?;
                 Ok((records, logical))
             })
@@ -286,7 +295,7 @@ fn detailed(
         let mut first_extent = if object.packed.is_some() {
             OEoff::ZERO
         } else {
-            object.streams_from_at(table, pool, 0).take(first).fold(
+            object.streams_from_at(table, lists, pool, 0).take(first).fold(
                 OEoff::ZERO,
                 |total, (_, stream)| {
                     if total.is_none() || stream.extents.is_none() {
@@ -351,13 +360,13 @@ fn detailed(
     let next = if range_empty || range_end_stream.is_some_and(|last| after > last) {
         ORoff::NONE
     } else {
-        object.streams_from_at(table, pool, after).next().map_or(ORoff::NONE, |(at, _)| at)
+        object.streams_from_at(table, lists, pool, after).next().map_or(ORoff::NONE, |(at, _)| at)
     };
     let shape = Shape {
         streams: if want.wants(Detail::Counts) { total } else { StreamId::NONE },
         given: StreamId::of_number(rows.len() as u64).expect("stream row count fits"),
         extents: if want.wants(Detail::Counts) {
-            object.cached_extents(table, pool)
+            object.cached_extents(table, lists, pool)
         } else {
             OEoff::NONE
         },
@@ -374,13 +383,17 @@ fn detailed(
             ORoff::NONE
         },
         records: if want.wants(Detail::Counts) {
-            object.cached_records(table, pool)
+            object.cached_records(table, lists, pool)
         } else {
             ORoff::NONE
         },
-        logical: if want.wants(Detail::Counts) { object.logical(table, pool) } else { OLoff::NONE },
+        logical: if want.wants(Detail::Counts) {
+            object.logical(table, lists, pool)
+        } else {
+            OLoff::NONE
+        },
         compressed: if want.wants(Detail::Counts) {
-            object.compressed(table, pool)
+            object.compressed(table, lists, pool)
         } else {
             OCoff::NONE
         },
@@ -443,185 +456,311 @@ impl Levelled {
     }
 }
 
-/// Once there is more than one stream, both references live in this sidecar:
-/// the prior sealed references are indexed and the current tail stays inline in it.
+/// The sealed stream prefix. The current tail stays inline in Object at every size.
 struct ObjectStreamList {
-    tail: StreamId,
     previous: StreamRefs,
 }
 
-/// Most objects have zero or one stream, so keep those forms in the Object itself.
-/// `Many` is the `EXTRA` representation and owns the complete list in a sidecar.
-enum ObjectStreams {
-    Empty,
-    One(StreamId),
-    Many(Box<ObjectStreamList>),
+impl ObjectStreamList {
+    fn new() -> Self {
+        Self { previous: StreamRefs::new() }
+    }
+}
+
+#[repr(C)]
+struct ObjectStreamListSlot {
+    list: ObjectStreamList,
+}
+
+unsafe impl pool::PoolItem for ObjectStreamListSlot {
+    unsafe fn init(slot: *mut Self) {
+        // SAFETY: the pool supplies aligned, fresh storage for one object sidecar.
+        unsafe { slot.write(Self { list: ObjectStreamList::new() }) };
+    }
+}
+
+const MAX_OBJECT_STREAM_LISTS: u32 = ObjectId::NONE.get();
+type ObjectStreamListPool =
+    pool::Pool<ObjectStreamListSlot, { align_of::<ObjectStreamListSlot>() }>;
+
+/// Process-local object stream-list sidecars in a virtual bitmap pool.
+/// The tail stream remains inline in Object; this stores only its sealed prefix.
+struct ObjectStreamListTable {
+    slots: ObjectStreamListPool,
+    base: NonNull<ObjectStreamListSlot>,
+    len: AtomicUsize,
+}
+
+// SAFETY: the mapping is stable; the DN global lock protects sidecar contents.
+unsafe impl Send for ObjectStreamListTable {}
+unsafe impl Sync for ObjectStreamListTable {}
+
+impl ObjectStreamListTable {
+    fn new() -> common::Result<Self> {
+        let slots = ObjectStreamListPool::new(MAX_OBJECT_STREAM_LISTS, 0).map_err(|error| {
+            common::Error::new(format!("reserve DN object stream-list pool: {error}"))
+        })?;
+        let base = slots.base_ptr();
+        let len = AtomicUsize::new(slots.issued_blocks() as usize);
+        Ok(Self { slots, base, len })
+    }
+
+    fn ptr(&self, id: ObjectStreamListId) -> Option<*mut ObjectStreamListSlot> {
+        let index = id.get();
+        if id.is_none() || index as usize >= self.len.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: the virtual mapping covers every published index and never moves.
+        Some(unsafe { self.base.as_ptr().add(index as usize) })
+    }
+
+    fn get(&self, id: ObjectStreamListId) -> Option<&ObjectStreamList> {
+        let ptr = self.ptr(id)?;
+        if self.slots.is_free(id.get()).ok()? {
+            return None;
+        }
+        // SAFETY: the object stream-list ID keeps this allocated slot live.
+        Some(unsafe { &(*ptr).list })
+    }
+
+    fn get_mut(&mut self, id: ObjectStreamListId) -> Option<&mut ObjectStreamList> {
+        let ptr = self.ptr(id)?;
+        if self.slots.is_free(id.get()).ok()? {
+            return None;
+        }
+        // SAFETY: this exclusive table borrow and the owning object ID keep the slot live.
+        Some(unsafe { &mut (*ptr).list })
+    }
+
+    fn allocate(
+        &self,
+        list: ObjectStreamList,
+    ) -> std::result::Result<ObjectStreamListId, (common::Error, ObjectStreamList)> {
+        let block = match self.slots.alloc_with_len(&self.len) {
+            Ok(block) => block,
+            Err(error) => {
+                return Err((
+                    common::Error::new(format!("allocate DN object stream-list sidecar: {error}")),
+                    list,
+                ));
+            }
+        };
+        let id = ObjectStreamListId::new(block.index());
+        // SAFETY: this allocation uniquely owns the sidecar slot.
+        unsafe { (*self.base.as_ptr().add(id.get() as usize)).list = list };
+        std::mem::forget(block);
+        Ok(id)
+    }
+
+    fn release(&mut self, id: ObjectStreamListId, pool: &ReferenceTreePool) {
+        let Some(list) = self.get_mut(id) else { return };
+        list.previous.clear(pool);
+        *list = ObjectStreamList::new();
+        // SAFETY: the owning Object detached this ID before release.
+        unsafe { self.slots.release_allocated(id.get()) }
+            .expect("release detached DN object stream-list sidecar");
+    }
+
+    fn clear(&mut self, pool: &ReferenceTreePool) {
+        let len = self.len.load(Ordering::Acquire);
+        for index in 0..len {
+            let index = index as u32;
+            if !self.slots.is_free(index).expect("issued object stream-list slot") {
+                let id = ObjectStreamListId::new(index);
+                self.release(id, pool);
+            }
+        }
+    }
+}
+
+impl Drop for ObjectStreamListTable {
+    fn drop(&mut self) {
+        for index in 0..self.len.load(Ordering::Acquire) {
+            // Every issued slot is initialized, including released slots.
+            unsafe { std::ptr::drop_in_place(self.base.as_ptr().add(index)) };
+        }
+    }
+}
+
+/// A compact tail reference plus an optional sidecar ID for preceding streams.
+/// Empty and single-stream objects need no heap allocation or pool lookup.
+#[repr(C)]
+struct ObjectStreams {
+    tail: StreamId,
+    previous: ObjectStreamListId,
 }
 
 impl ObjectStreams {
     fn new() -> Self {
-        Self::Empty
+        Self { tail: StreamId::NONE, previous: ObjectStreamListId::NONE }
     }
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One(_) => 1,
-            Self::Many(list) => list.previous.len() + 1,
-        }
+    fn with_tail(tail: StreamId) -> Self {
+        Self { tail, previous: ObjectStreamListId::NONE }
+    }
+
+    fn prior<'a>(&self, lists: &'a ObjectStreamListTable) -> Option<&'a ObjectStreamList> {
+        (!self.previous.is_none())
+            .then(|| lists.get(self.previous).expect("object stream-list sidecar exists"))
+    }
+
+    fn len(&self, lists: &ObjectStreamListTable) -> usize {
+        self.prior(lists).map_or(0, |list| list.previous.len()) + usize::from(!self.tail.is_none())
     }
 
     fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        self.tail.is_none()
     }
 
-    fn prior_len(&self) -> usize {
-        match self {
-            Self::Many(list) => list.previous.len(),
-            _ => 0,
-        }
+    fn prior_len(&self, lists: &ObjectStreamListTable) -> usize {
+        self.prior(lists).map_or(0, |list| list.previous.len())
     }
 
     fn prior_compressed(
         &self,
+        lists: &ObjectStreamListTable,
         pool: &ReferenceTreePool,
         mut measure: impl FnMut(StreamId) -> common::Result<u64>,
     ) -> common::Result<u64> {
-        match self {
-            Self::Many(list) => list.previous.compressed(pool, &mut measure),
-            _ => Ok(0),
+        match self.prior(lists) {
+            Some(list) => list.previous.compressed(pool, &mut measure),
+            None => Ok(0),
         }
     }
 
-    fn cursor_at_last<'a>(&'a self, pool: &'a ReferenceTreePool) -> Option<ObjectStreamCursor<'a>> {
-        match self {
-            Self::Empty => None,
-            Self::One(id) => Some(ObjectStreamCursor {
-                streams: self,
-                pool,
-                inner: ObjectStreamCursorInner::Inline(*id),
-                ordinal: 0,
-                records: 0,
-                logical: 0,
-            }),
-            Self::Many(list) => Some(ObjectStreamCursor {
-                streams: self,
-                pool,
-                inner: ObjectStreamCursorInner::Inline(list.tail),
-                ordinal: list.previous.len(),
-                records: list.previous.records(),
-                logical: list.previous.logical(),
-            }),
+    fn cursor_at_last<'a>(
+        &'a self,
+        lists: &'a ObjectStreamListTable,
+        pool: &'a ReferenceTreePool,
+    ) -> Option<ObjectStreamCursor<'a>> {
+        if self.tail.is_none() {
+            return None;
         }
+        let previous = self.prior(lists).map(|list| &list.previous);
+        Some(ObjectStreamCursor {
+            streams: self,
+            lists,
+            pool,
+            inner: ObjectStreamCursorInner::Inline(self.tail),
+            ordinal: previous.map_or(0, StreamRefs::len),
+            records: previous.map_or(0, StreamRefs::records),
+            logical: previous.map_or(0, StreamRefs::logical),
+        })
     }
 
     fn cursor_at_ordinal<'a>(
         &'a self,
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         ordinal: usize,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
     ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
-        match self {
-            Self::Empty => Ok(None),
-            Self::One(id) => Ok((ordinal == 0).then_some(ObjectStreamCursor {
-                streams: self,
-                pool,
-                inner: ObjectStreamCursorInner::Inline(*id),
-                ordinal: 0,
-                records: 0,
-                logical: 0,
-            })),
-            Self::Many(list) if ordinal == list.previous.len() => Ok(self.cursor_at_last(pool)),
-            Self::Many(list) => Ok(list
-                .previous
-                .cursor_at_ordinal(pool, ordinal, &mut measure)?
-                .map(|cursor| ObjectStreamCursor::from_previous(self, pool, cursor))),
+        if self.tail.is_none() {
+            return Ok(None);
         }
+        let prior_len = self.prior_len(lists);
+        if ordinal == prior_len {
+            return Ok(self.cursor_at_last(lists, pool));
+        }
+        let Some(previous) = self.prior(lists) else { return Ok(None) };
+        Ok(previous
+            .previous
+            .cursor_at_ordinal(pool, ordinal, &mut measure)?
+            .map(|cursor| ObjectStreamCursor::from_previous(self, lists, pool, cursor)))
     }
 
     /// Locate within the sealed prefix, then fall through to the inline tail.
-    /// The caller checks the tail's known length when it needs a bounded lookup.
     fn cursor_at_record<'a>(
         &'a self,
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         record: u64,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
     ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
-        if let Self::Many(list) = self {
-            if let Some(cursor) = list.previous.cursor_at_record(pool, record, &mut measure)? {
-                return Ok(Some(ObjectStreamCursor::from_previous(self, pool, cursor)));
-            }
+        if let Some(previous) = self.prior(lists)
+            && let Some(cursor) = previous.previous.cursor_at_record(pool, record, &mut measure)?
+        {
+            return Ok(Some(ObjectStreamCursor::from_previous(self, lists, pool, cursor)));
         }
-        Ok(self.cursor_at_last(pool))
+        Ok(self.cursor_at_last(lists, pool))
     }
 
-    /// Locate within the sealed prefix, then fall through to the inline tail.
     fn cursor_at_logical<'a>(
         &'a self,
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         logical: u64,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
     ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
-        if let Self::Many(list) = self {
-            if let Some(cursor) = list.previous.cursor_at_logical(pool, logical, &mut measure)? {
-                return Ok(Some(ObjectStreamCursor::from_previous(self, pool, cursor)));
-            }
+        if let Some(previous) = self.prior(lists)
+            && let Some(cursor) =
+                previous.previous.cursor_at_logical(pool, logical, &mut measure)?
+        {
+            return Ok(Some(ObjectStreamCursor::from_previous(self, lists, pool, cursor)));
         }
-        Ok(self.cursor_at_last(pool))
+        Ok(self.cursor_at_last(lists, pool))
     }
 
     fn from_ids(
+        lists: &ObjectStreamListTable,
         pool: &ReferenceTreePool,
         mut ids: Vec<StreamId>,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64, u64)>,
     ) -> common::Result<Self> {
         match ids.len() {
-            0 => Ok(Self::Empty),
-            1 => Ok(Self::One(ids[0])),
+            0 => Ok(Self::new()),
+            1 => Ok(Self::with_tail(ids[0])),
             _ => {
                 let tail = ids.pop().expect("multi-stream object has a tail");
                 let previous = StreamRefs::from_ids(pool, ids, &mut measure)?;
-                Ok(Self::Many(Box::new(ObjectStreamList { tail, previous })))
+                match lists.allocate(ObjectStreamList { previous }) {
+                    Ok(previous) => Ok(Self { tail, previous }),
+                    Err((error, mut list)) => {
+                        list.previous.clear(pool);
+                        Err(error)
+                    }
+                }
             }
         }
     }
 
     fn push(
         &mut self,
+        lists: &mut ObjectStreamListTable,
         pool: &ReferenceTreePool,
         id: StreamId,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64, u64)>,
     ) -> common::Result<()> {
-        match self {
-            Self::Empty => *self = Self::One(id),
-            Self::One(previous_id) => {
-                let (records, logical, compressed) = measure(*previous_id)?;
-                let mut previous = StreamRefs::new();
-                previous.push(pool, *previous_id, records, logical, compressed, &mut measure)?;
-                *self = Self::Many(Box::new(ObjectStreamList { tail: id, previous }));
-            }
-            Self::Many(list) => {
-                let (records, logical, compressed) = measure(list.tail)?;
-                list.previous.push(pool, list.tail, records, logical, compressed, &mut measure)?;
-                list.tail = id;
-            }
+        if self.tail.is_none() {
+            self.tail = id;
+            return Ok(());
         }
+        let (records, logical, compressed) = measure(self.tail)?;
+        if self.previous.is_none() {
+            let mut previous = StreamRefs::new();
+            previous.push(pool, self.tail, records, logical, compressed, &mut measure)?;
+            let list = ObjectStreamList { previous };
+            self.previous = match lists.allocate(list) {
+                Ok(id) => id,
+                Err((error, mut list)) => {
+                    list.previous.clear(pool);
+                    return Err(error);
+                }
+            };
+        } else {
+            let list = lists.get_mut(self.previous).expect("object stream-list sidecar exists");
+            list.previous.push(pool, self.tail, records, logical, compressed, &mut measure)?;
+        }
+        self.tail = id;
         Ok(())
     }
 
-    fn clear(&mut self, pool: &ReferenceTreePool) {
-        if let Self::Many(list) = self {
-            list.previous.clear(pool);
+    fn clear(&mut self, lists: &mut ObjectStreamListTable, pool: &ReferenceTreePool) {
+        if !self.previous.is_none() {
+            let previous = std::mem::replace(&mut self.previous, ObjectStreamListId::NONE);
+            lists.release(previous, pool);
         }
-        *self = Self::new();
-    }
-
-    fn persisted_flags(&self, deletion: Flags) -> Flags {
-        let mut flags = deletion;
-        if matches!(self, Self::Many(_)) {
-            flags.set_extra();
-        }
-        flags
+        self.tail = StreamId::NONE;
     }
 }
 
@@ -637,6 +776,7 @@ enum ObjectStreamCursorInner<'a> {
 #[allow(dead_code)] // Full cursor API; current callers use offset lookup and forward iteration.
 struct ObjectStreamCursor<'a> {
     streams: &'a ObjectStreams,
+    lists: &'a ObjectStreamListTable,
     pool: &'a ReferenceTreePool,
     inner: ObjectStreamCursorInner<'a>,
     ordinal: usize,
@@ -648,11 +788,13 @@ struct ObjectStreamCursor<'a> {
 impl<'a> ObjectStreamCursor<'a> {
     fn from_previous(
         streams: &'a ObjectStreams,
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         cursor: StreamRefsCursor<'a>,
     ) -> Self {
         Self {
             streams,
+            lists,
             pool,
             ordinal: cursor.reference_ordinal(),
             records: cursor.record_number(),
@@ -699,14 +841,19 @@ impl<'a> ObjectStreamCursor<'a> {
                 return Ok(true);
             }
         }
-        if let ObjectStreams::Many(list) = self.streams {
-            if matches!(self.inner, ObjectStreamCursorInner::Previous(_)) {
-                self.ordinal = list.previous.len();
-                self.records = list.previous.records();
-                self.logical = list.previous.logical();
-                self.inner = ObjectStreamCursorInner::Inline(list.tail);
-                return Ok(true);
-            }
+        if !self.streams.previous.is_none()
+            && matches!(self.inner, ObjectStreamCursorInner::Previous(_))
+        {
+            let previous = &self
+                .streams
+                .prior(self.lists)
+                .expect("object stream-list sidecar exists")
+                .previous;
+            self.ordinal = previous.len();
+            self.records = previous.records();
+            self.logical = previous.logical();
+            self.inner = ObjectStreamCursorInner::Inline(self.streams.tail);
+            return Ok(true);
         }
         Ok(false)
     }
@@ -724,9 +871,9 @@ impl<'a> ObjectStreamCursor<'a> {
             }
             return Ok(false);
         }
-        let ObjectStreams::Many(list) = self.streams else { return Ok(false) };
-        let Some(ordinal) = list.previous.len().checked_sub(1) else { return Ok(false) };
-        let Some(cursor) = list.previous.cursor_at_ordinal(self.pool, ordinal, measure)? else {
+        let Some(previous) = self.streams.prior(self.lists) else { return Ok(false) };
+        let Some(ordinal) = previous.previous.len().checked_sub(1) else { return Ok(false) };
+        let Some(cursor) = previous.previous.cursor_at_ordinal(self.pool, ordinal, measure)? else {
             return Ok(false);
         };
         self.set_previous(cursor);
@@ -738,15 +885,21 @@ impl<'a> ObjectStreamCursor<'a> {
         ordinal: usize,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
     ) -> common::Result<bool> {
-        if ordinal >= self.streams.len() {
+        if ordinal >= self.streams.len(self.lists) {
             return Ok(false);
         }
-        if let ObjectStreams::Many(list) = self.streams {
-            if ordinal == list.previous.len() {
+        if !self.streams.previous.is_none() {
+            let prior_len = self.streams.prior_len(self.lists);
+            if ordinal == prior_len {
                 self.ordinal = ordinal;
-                self.records = list.previous.records();
-                self.logical = list.previous.logical();
-                self.inner = ObjectStreamCursorInner::Inline(list.tail);
+                let previous = &self
+                    .streams
+                    .prior(self.lists)
+                    .expect("object stream-list sidecar exists")
+                    .previous;
+                self.records = previous.records();
+                self.logical = previous.logical();
+                self.inner = ObjectStreamCursorInner::Inline(self.streams.tail);
                 return Ok(true);
             }
             if let ObjectStreamCursorInner::Previous(cursor) = &mut self.inner {
@@ -758,7 +911,9 @@ impl<'a> ObjectStreamCursor<'a> {
                 }
             }
         }
-        let Some(cursor) = self.streams.cursor_at_ordinal(self.pool, ordinal, measure)? else {
+        let Some(cursor) =
+            self.streams.cursor_at_ordinal(self.lists, self.pool, ordinal, measure)?
+        else {
             return Ok(false);
         };
         *self = cursor;
@@ -777,7 +932,9 @@ impl<'a> ObjectStreamCursor<'a> {
                 return Ok(true);
             }
         }
-        let Some(cursor) = self.streams.cursor_at_record(self.pool, record, &mut measure)? else {
+        let Some(cursor) =
+            self.streams.cursor_at_record(self.lists, self.pool, record, &mut measure)?
+        else {
             return Ok(false);
         };
         *self = cursor;
@@ -796,7 +953,9 @@ impl<'a> ObjectStreamCursor<'a> {
                 return Ok(true);
             }
         }
-        let Some(cursor) = self.streams.cursor_at_logical(self.pool, logical, &mut measure)? else {
+        let Some(cursor) =
+            self.streams.cursor_at_logical(self.lists, self.pool, logical, &mut measure)?
+        else {
             return Ok(false);
         };
         *self = cursor;
@@ -840,12 +999,9 @@ struct Object {
     /// Intrusive link used only while this ObjectId waits for delayed reuse.
     retired_next: AtomicU32,
     id: ObjectId,
-    /// The streams this object is made of, in order. SN commits the first stream
-    /// before the DN action publishes the object that refers to it. Empty objects
-    /// have none until their first nonempty append.
-    ///
-    /// A stream fills, so an object grows more of them; the last is the one appends
-    /// go to and the record ranges say which holds what.
+    /// The current tail stream, inline, plus a sidecar ID for prior sealed streams.
+    /// SN commits the first stream before DN publishes its reference. Empty objects
+    /// have no stream until their first nonempty append.
     streams: ObjectStreams,
     /// A sealed object stored as a slice inside a shared, still-open stream.
     packed: Option<PackedSlice>,
@@ -867,7 +1023,7 @@ struct Object {
     keyed: bool,
 }
 
-const _: () = assert!(std::mem::size_of::<Object>() == 96);
+const _: () = assert!(std::mem::size_of::<Object>() == 88);
 
 /// One extension's waiters and completion result, independent of the DN state lock.
 struct ObjectEvent {
@@ -1737,11 +1893,15 @@ impl ObjectTable {
         self.reuse_after_second.store(TimeSec::now().number().saturating_add(1), Ordering::SeqCst);
     }
 
-    fn clear_stream_references(&mut self, pool: &ReferenceTreePool) {
+    fn clear_stream_references(
+        &mut self,
+        lists: &mut ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+    ) {
         for index in 0..self.ids.issued_blocks() as usize {
             // Every issued slot is initialized; inactive slots contain Object::blank().
             let object = unsafe { &mut *self.ids.base_ptr().as_ptr().add(index) };
-            object.streams.clear(pool);
+            object.streams.clear(lists, pool);
         }
     }
 
@@ -1836,12 +1996,13 @@ impl Object {
 
     fn add_stream(
         &mut self,
+        lists: &mut ObjectStreamListTable,
         pool: &ReferenceTreePool,
         table: &[Stream],
         id: StreamId,
     ) -> common::Result<()> {
         let framing = self.framing;
-        self.streams.push(pool, id, |id| measure_object_stream(id, table, framing))?;
+        self.streams.push(lists, pool, id, |id| measure_object_stream(id, table, framing))?;
         Ok(())
     }
 
@@ -1866,9 +2027,10 @@ impl Object {
     fn stream_ids<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
     ) -> impl Iterator<Item = StreamId> + 'a {
-        self.stream_ids_from(table, pool, 0)
+        self.stream_ids_from(table, lists, pool, 0)
     }
 
     /// Visit every referenced stream while preserving checkpoint-load errors for
@@ -1876,10 +2038,11 @@ impl Object {
     fn try_for_each_stream(
         &self,
         table: &[Stream],
+        lists: &ObjectStreamListTable,
         pool: &ReferenceTreePool,
         mut visit: impl FnMut(StreamId, &Stream) -> common::Result<()>,
     ) -> common::Result<()> {
-        let mut cursor = self.streams.cursor_at_ordinal(pool, 0, |id| {
+        let mut cursor = self.streams.cursor_at_ordinal(lists, pool, 0, |id| {
             let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
             Ok((records, logical))
         })?;
@@ -1889,7 +2052,7 @@ impl Object {
                 .get(id.get() as usize)
                 .filter(|stream| stream.id == id)
                 .ok_or_else(|| common::Error::new("object references an unknown stream"))?;
-            let prior_len = self.streams.prior_len();
+            let prior_len = self.streams.prior_len(lists);
             if prior_len != 0 && current.reference_ordinal() == prior_len - 1 {
                 // Advancing past the last sealed reference does not measure it,
                 // so validate that boundary explicitly. Only the inline tail
@@ -1910,29 +2073,32 @@ impl Object {
     fn stream_ids_from<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         first: usize,
     ) -> impl Iterator<Item = StreamId> + 'a {
-        self.streams_from_at(table, pool, first).map(|(_, stream)| stream.id)
+        self.streams_from_at(table, lists, pool, first).map(|(_, stream)| stream.id)
     }
 
     fn streams_from<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
     ) -> impl Iterator<Item = (ORoff, &'a Stream)> + 'a {
-        self.streams_from_at(table, pool, 0)
+        self.streams_from_at(table, lists, pool, 0)
     }
 
     fn streams_from_at<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         first: usize,
     ) -> ObjectStreamIter<'a> {
         let cursor = self
             .streams
-            .cursor_at_ordinal(pool, first, |id| {
+            .cursor_at_ordinal(lists, pool, first, |id| {
                 let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
                 Ok((records, logical))
             })
@@ -1943,10 +2109,11 @@ impl Object {
     fn cursor_at_record<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         record: u64,
     ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
-        self.streams.cursor_at_record(pool, record, |id| {
+        self.streams.cursor_at_record(lists, pool, record, |id| {
             let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
             Ok((records, logical))
         })
@@ -1955,10 +2122,11 @@ impl Object {
     fn cursor_at_logical<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &'a ReferenceTreePool,
         logical: u64,
     ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
-        self.streams.cursor_at_logical(pool, logical, |id| {
+        self.streams.cursor_at_logical(lists, pool, logical, |id| {
             let (records, logical, _) = measure_object_stream(id, table, self.framing)?;
             Ok((records, logical))
         })
@@ -1967,10 +2135,11 @@ impl Object {
     fn contains_stream(
         &self,
         table: &[Stream],
+        lists: &ObjectStreamListTable,
         pool: &ReferenceTreePool,
         wanted: StreamId,
     ) -> bool {
-        self.stream_ids(table, pool).any(|id| id == wanted)
+        self.stream_ids(table, lists, pool).any(|id| id == wanted)
     }
 
     /// What this object is, at one of its streams: the last for an append, or the one
@@ -1978,6 +2147,7 @@ impl Object {
     fn args(
         &self,
         table: &[Stream],
+        lists: &ObjectStreamListTable,
         pool: &ReferenceTreePool,
         range: RangeId,
         dn: DnId,
@@ -2004,8 +2174,8 @@ impl Object {
         // ⚠️ The position comes back *with* the stream, because the stream does not carry
         // it (§17.33.1) — the same shape as `sn::Placed`, and for the same reason.
         let (first, held) = match record {
-            None => self.last(table, pool)?,
-            Some(record) => self.holding(table, pool, record)?,
+            None => self.last(table, lists, pool)?,
+            Some(record) => self.holding(table, lists, pool, record)?,
         };
         Some(
             Described {
@@ -2032,11 +2202,16 @@ impl Object {
     ///
     /// ⚠️ **`ORoff::NONE` while the last stream is open**, because how far that one reaches is
     /// not the DN's to say (§6.3).
-    fn records(&self, table: &[Stream], pool: &ReferenceTreePool) -> ORoff {
+    fn records(
+        &self,
+        table: &[Stream],
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+    ) -> ORoff {
         if let Some(packed) = self.packed {
             return ORoff::from_stream(SRoff::from_extent(packed.records));
         }
-        let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
+        let Some(cursor) = self.streams.cursor_at_last(lists, pool) else { return ORoff::ZERO };
         let id = cursor.current();
         let last = &table[id.get() as usize];
         if last.records.is_none() {
@@ -2048,8 +2223,13 @@ impl Object {
             .unwrap_or(ORoff::MAX)
     }
 
-    fn cached_records(&self, table: &[Stream], pool: &ReferenceTreePool) -> ORoff {
-        let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
+    fn cached_records(
+        &self,
+        table: &[Stream],
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+    ) -> ORoff {
+        let Some(cursor) = self.streams.cursor_at_last(lists, pool) else { return ORoff::ZERO };
         let mut total = ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX);
         let records = table[cursor.current().get() as usize].records;
         if records.is_some() && total != ORoff::MAX {
@@ -2058,11 +2238,16 @@ impl Object {
         total
     }
 
-    fn cached_extents(&self, table: &[Stream], pool: &ReferenceTreePool) -> OEoff {
+    fn cached_extents(
+        &self,
+        table: &[Stream],
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+    ) -> OEoff {
         if self.packed.is_some() {
             return OEoff::new(1);
         }
-        self.stream_ids(table, pool).map(|id| &table[id.get() as usize]).fold(
+        self.stream_ids(table, lists, pool).map(|id| &table[id.get() as usize]).fold(
             OEoff::ZERO,
             |total, stream| {
                 if stream.extents.is_none() {
@@ -2074,13 +2259,18 @@ impl Object {
         )
     }
 
-    fn logical(&self, table: &[Stream], pool: &ReferenceTreePool) -> OLoff {
+    fn logical(
+        &self,
+        table: &[Stream],
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+    ) -> OLoff {
         if let Some(packed) = self.packed {
             return OLoff::from_extent(packed.logical_length);
         }
         // Sum in the visible space, before any canonical total can overflow.
         // An unrepresentable byte count does not restrict the object's records.
-        let Some(cursor) = self.streams.cursor_at_last(pool) else { return OLoff::ZERO };
+        let Some(cursor) = self.streams.cursor_at_last(lists, pool) else { return OLoff::ZERO };
         let prior = cursor.logical_offset();
         let mut total = if prior >= u64::MAX - 1 { OLoff::MAX } else { OLoff::new(prior) };
         let stream = &table[cursor.current().get() as usize];
@@ -2094,13 +2284,18 @@ impl Object {
         total
     }
 
-    fn compressed(&self, table: &[Stream], pool: &ReferenceTreePool) -> OCoff {
+    fn compressed(
+        &self,
+        table: &[Stream],
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+    ) -> OCoff {
         if let Some(packed) = self.packed {
             return OCoff::from_extent(packed.compressed_length);
         }
         let prior = self
             .streams
-            .prior_compressed(pool, |id| {
+            .prior_compressed(lists, pool, |id| {
                 table.get(id.get() as usize).map_or_else(
                     || Err(common::Error::new("object references an unknown stream")),
                     |stream| Ok(stream.compressed.number()),
@@ -2108,7 +2303,7 @@ impl Object {
             })
             .unwrap_or(u64::MAX);
         let mut total = if prior >= u64::MAX - 1 { OCoff::MAX } else { OCoff::new(prior) };
-        if let Some(cursor) = self.streams.cursor_at_last(pool) {
+        if let Some(cursor) = self.streams.cursor_at_last(lists, pool) {
             let compressed = table[cursor.current().get() as usize].compressed;
             if !compressed.is_none() && total != OCoff::MAX {
                 total = total.plus(OCoff::from_stream(compressed)).unwrap_or(OCoff::MAX);
@@ -2121,9 +2316,10 @@ impl Object {
     fn last<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &ReferenceTreePool,
     ) -> Option<(ORoff, &'a Stream)> {
-        let cursor = self.streams.cursor_at_last(pool)?;
+        let cursor = self.streams.cursor_at_last(lists, pool)?;
         let id = cursor.current();
         let stream = table.get(id.get() as usize).filter(|stream| stream.id == id)?;
         Some((ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX), stream))
@@ -2134,16 +2330,17 @@ impl Object {
     fn holding<'a>(
         &'a self,
         table: &'a [Stream],
+        lists: &'a ObjectStreamListTable,
         pool: &ReferenceTreePool,
         record: ORoff,
     ) -> Option<(ORoff, &'a Stream)> {
         if let Some(packed) = self.packed {
             if record < ORoff::from_stream(SRoff::from_extent(packed.records)) {
-                return self.last(table, pool);
+                return self.last(table, lists, pool);
             }
             return None;
         }
-        let cursor = self.cursor_at_record(table, pool, record.number()).ok()??;
+        let cursor = self.cursor_at_record(table, lists, pool, record.number()).ok()??;
         let id = cursor.current();
         let held = table.get(id.get() as usize).filter(|stream| stream.id == id)?;
         let at = ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX);
@@ -2542,6 +2739,7 @@ impl From<Reply> for Respond {
 struct DNState {
     object_table: ObjectTable,
     stream_table: StreamTable,
+    object_stream_lists: ObjectStreamListTable,
     /// Shared nodes for the prior sealed stream references of multi-stream objects.
     reference_tree_pool: ReferenceTreePool,
 }
@@ -2552,6 +2750,7 @@ impl DNState {
             object_table: ObjectTable::new()?,
             stream_table: StreamTable::new()
                 .map_err(|error| common::Error::new(format!("create DN stream pool: {error}")))?,
+            object_stream_lists: ObjectStreamListTable::new()?,
             reference_tree_pool: ReferenceTreePool::new(MAX_OBJECT_REFERENCE_NODES).map_err(
                 |error| common::Error::new(format!("create DN object reference trees: {error}")),
             )?,
@@ -2563,6 +2762,7 @@ impl DNState {
             object_table: ObjectTable::with_buckets(buckets)?,
             stream_table: StreamTable::new()
                 .map_err(|error| common::Error::new(format!("create DN stream pool: {error}")))?,
+            object_stream_lists: ObjectStreamListTable::new()?,
             reference_tree_pool: ReferenceTreePool::new(MAX_OBJECT_REFERENCE_NODES).map_err(
                 |error| common::Error::new(format!("create DN object reference trees: {error}")),
             )?,
@@ -2592,7 +2792,9 @@ impl DNState {
 
 impl raft::execution::Application for DNState {
     fn reset(&mut self) {
-        self.object_table.clear_stream_references(&self.reference_tree_pool);
+        self.object_table
+            .clear_stream_references(&mut self.object_stream_lists, &self.reference_tree_pool);
+        self.object_stream_lists.clear(&self.reference_tree_pool);
         self.object_table.reset();
         self.stream_table.reset();
         self.stream_table.begin_recovery_window();
@@ -2828,8 +3030,11 @@ impl DN {
                 if !object.deletion.readable(false) || object.packed.is_none() {
                     return;
                 }
-                let Some((_, tail)) = object.last(&state.stream_table, &state.reference_tree_pool)
-                else {
+                let Some((_, tail)) = object.last(
+                    &state.stream_table,
+                    &state.object_stream_lists,
+                    &state.reference_tree_pool,
+                ) else {
                     return;
                 };
                 let id = tail.id;
@@ -2971,7 +3176,13 @@ impl DN {
         let maximum = process.cluster.max_soft_delete_retention_secs;
         let (ids, deletion) = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
+            let DNState {
+                object_table,
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                ..
+            } = &mut *state;
             let Some(object) = object_table.get_mut(path.as_str()) else {
                 return if self.retired_objects.lock().unwrap().contains(path) {
                     Ok(())
@@ -3002,8 +3213,8 @@ impl DN {
             let interval = extras.remaining(&key, now).map_err(bad)?;
             drop(extras);
             let mut stream_extras = self.stream_extras.lock().expect("stream extras");
-            let mut ids = Vec::with_capacity(object.streams.len());
-            ids.extend(object.stream_ids(stream_table, reference_tree_pool));
+            let mut ids = Vec::with_capacity(object.streams.len(object_stream_lists));
+            ids.extend(object.stream_ids(stream_table, object_stream_lists, reference_tree_pool));
             for id in &ids {
                 let stream = &mut stream_table[id.get() as usize];
                 let key = (stream.id, stream.created);
@@ -3082,7 +3293,8 @@ impl DN {
         }
         if deletion.hard {
             let mut state = self.state_write();
-            let DNState { object_table, reference_tree_pool, .. } = &mut *state;
+            let DNState { object_table, object_stream_lists, reference_tree_pool, .. } =
+                &mut *state;
             let object = object_table.get_mut(path.as_str()).expect("deleting object");
             let key = (object.id, object.created);
             assert!(self.object_extras.lock().unwrap().reclaim(
@@ -3090,7 +3302,7 @@ impl DN {
                 &mut object.deletion,
                 TimeSec::now()
             ));
-            object.streams.clear(reference_tree_pool);
+            object.streams.clear(object_stream_lists, reference_tree_pool);
             let removed = object_table.remove(path.as_str()).expect("reclaimed object");
             drop(removed);
             self.retired_objects.lock().unwrap().insert(path.clone());
@@ -3200,8 +3412,11 @@ impl DN {
             if !object.deletion.readable(false) {
                 return reply.send(bad("object is deleted"));
             }
-            let Some((_, last)) = object.last(&state.stream_table, &state.reference_tree_pool)
-            else {
+            let Some((_, last)) = object.last(
+                &state.stream_table,
+                &state.object_stream_lists,
+                &state.reference_tree_pool,
+            ) else {
                 return reply.send(Resp::error(Status::BadRequest, "object has no stream"));
             };
             if last.id != stream {
@@ -3249,13 +3464,23 @@ impl DN {
                 reply.send(bad("object is deleted"));
                 return;
             }
-            if object.last(&state.stream_table, &state.reference_tree_pool).is_none() {
+            if object
+                .last(&state.stream_table, &state.object_stream_lists, &state.reference_tree_pool)
+                .is_none()
+            {
                 reply.send(Resp::error(Status::BadRequest, "object has no stream"));
                 return;
             }
             if object.seal_in_progress() {
                 let answer = object
-                    .args(&state.stream_table, &state.reference_tree_pool, self.mine, self.dn, None)
+                    .args(
+                        &state.stream_table,
+                        &state.object_stream_lists,
+                        &state.reference_tree_pool,
+                        self.mine,
+                        self.dn,
+                        None,
+                    )
                     .map_or_else(
                         || Resp::error(Status::Internal, "object has no tail description"),
                         |args| Resp::from_args(Status::Ok, args).id(0),
@@ -3281,10 +3506,16 @@ impl DN {
 
         let result = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
-            let tail_exists = object_table
-                .get(name.as_str())
-                .is_some_and(|object| object.last(stream_table, reference_tree_pool).is_some());
+            let DNState {
+                object_table,
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                ..
+            } = &mut *state;
+            let tail_exists = object_table.get(name.as_str()).is_some_and(|object| {
+                object.last(stream_table, object_stream_lists, reference_tree_pool).is_some()
+            });
             if !tail_exists {
                 reply.send(Resp::error(Status::BadRequest, "object has no valid tail stream"));
                 return;
@@ -3300,7 +3531,14 @@ impl DN {
             if object.seal_in_progress() {
                 return reply.send(
                     object
-                        .args(stream_table, reference_tree_pool, self.mine, self.dn, None)
+                        .args(
+                            stream_table,
+                            object_stream_lists,
+                            reference_tree_pool,
+                            self.mine,
+                            self.dn,
+                            None,
+                        )
                         .map_or_else(
                             || Resp::error(Status::Internal, "object has no tail description"),
                             |args| Resp::from_args(Status::Ok, args).id(0),
@@ -3317,7 +3555,14 @@ impl DN {
                 );
                 Some(
                     object
-                        .args(stream_table, reference_tree_pool, self.mine, self.dn, None)
+                        .args(
+                            stream_table,
+                            object_stream_lists,
+                            reference_tree_pool,
+                            self.mine,
+                            self.dn,
+                            None,
+                        )
                         .map_or_else(
                             || Resp::error(Status::Internal, "object has no tail description"),
                             |args| Resp::from_args(Status::Ok, args).id(0),
@@ -3456,9 +3701,10 @@ impl DN {
                 return reply.send(bad("object is deleted"));
             }
             let table = &state.stream_table;
+            let lists = &state.object_stream_lists;
             let tree_pool = &state.reference_tree_pool;
             if object
-                .stream_ids(table, tree_pool)
+                .stream_ids(table, lists, tree_pool)
                 .any(|id| table[id.get() as usize].records.is_none())
             {
                 return reply.send(Resp::error(
@@ -3486,8 +3732,9 @@ impl DN {
             } else {
                 keyed = Some(object.keyed);
             }
-            if source_number < single_streams.len() && object.streams.len() == 1 {
-                let id = object.last(table, tree_pool).expect("single stream reference").1.id;
+            if source_number < single_streams.len() && object.streams.len(lists) == 1 {
+                let id =
+                    object.last(table, lists, tree_pool).expect("single stream reference").1.id;
                 let stream = &table[id.get() as usize];
                 let mut snapshot = stream.snapshot();
                 if let Some((_, _, totals)) = known.iter().find(|(path, name, _)| {
@@ -3502,7 +3749,7 @@ impl DN {
                 }
                 single_streams[source_number] = Some(snapshot);
             }
-            for id in object.stream_ids(table, tree_pool) {
+            for id in object.stream_ids(table, lists, tree_pool) {
                 let stream = &table[id.get() as usize];
                 let already_refreshed = known.iter().any(|(path, name, _)| {
                     path == source
@@ -3525,18 +3772,18 @@ impl DN {
                     ));
                 }
             }
-            let stream_count = copied.len().checked_add(object.streams.len());
+            let stream_count = copied.len().checked_add(object.streams.len(lists));
             if stream_count.map_or(true, |count| count as u64 > u32::MAX as u64) {
                 return reply.send(Resp::error(
                     Status::BadRequest,
                     "concat would exceed the stream-reference limit",
                 ));
             }
-            records = match records.plus(object.records(table, tree_pool)) {
+            records = match records.plus(object.records(table, lists, tree_pool)) {
                 Ok(records) => records,
                 Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
             };
-            copied.extend(object.stream_ids(table, tree_pool));
+            copied.extend(object.stream_ids(table, lists, tree_pool));
             drop(state);
         }
         if !refresh.is_empty() {
@@ -3736,12 +3983,19 @@ impl DN {
                 state.object_table.cancel_pending(object_id.get());
                 return reply.send(Resp::error(Status::BadRequest, error.to_string()));
             }
-            let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
+            let DNState {
+                object_table,
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                ..
+            } = &mut *state;
             let object_framing = framing.expect("at least two sources");
-            let streams = ObjectStreams::from_ids(reference_tree_pool, copied, |id| {
-                measure_object_stream(id, stream_table, object_framing)
-            })
-            .expect("concat sources were checked as sealed DN streams");
+            let streams =
+                ObjectStreams::from_ids(object_stream_lists, reference_tree_pool, copied, |id| {
+                    measure_object_stream(id, stream_table, object_framing)
+                })
+                .expect("concat sources were checked as sealed DN streams");
             let deletion = Flags::default();
             let object = Object {
                 retired_next: AtomicU32::new(u32::MAX),
@@ -3761,7 +4015,14 @@ impl DN {
                 .expect("reserved object slot and hash capacity");
             let object = object_table.get(destination.as_str()).expect("inserted concat object");
             let answer = object
-                .args(stream_table, reference_tree_pool, self.mine, self.dn, None)
+                .args(
+                    stream_table,
+                    object_stream_lists,
+                    reference_tree_pool,
+                    self.mine,
+                    self.dn,
+                    None,
+                )
                 .map_or_else(
                     || Resp::error(Status::Internal, format!("{destination} has no description")),
                     |args| Resp::from_args(Status::Ok, args).id(0),
@@ -3831,7 +4092,13 @@ impl DN {
     ) {
         let (event, answer) = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
+            let DNState {
+                object_table,
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                ..
+            } = &mut *state;
             let Some(created) = object_table.get(name).map(|object| object.created) else {
                 stream_table.cancel_pending(stream.get());
                 return;
@@ -3852,17 +4119,23 @@ impl DN {
                 .expect("prechecked DN stream slot");
             let object = object_table.get_mut(name).expect("object checked above");
             object
-                .add_stream(reference_tree_pool, stream_table, stream)
+                .add_stream(object_stream_lists, reference_tree_pool, stream_table, stream)
                 .expect("concat stream predecessor is sealed");
             let event = self
                 .pending_events
                 .finish(object.pending_key(), &object.localflags, APPEND_IN_PROGRESS)
                 .expect("pending concat event");
-            let answer =
-                match object.args(stream_table, reference_tree_pool, self.mine, self.dn, None) {
-                    Some(args) => Resp::from_args(Status::Ok, args).id(0),
-                    None => Resp::error(Status::Internal, format!("{name} has no stream")),
-                };
+            let answer = match object.args(
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                self.mine,
+                self.dn,
+                None,
+            ) {
+                Some(args) => Resp::from_args(Status::Ok, args).id(0),
+                None => Resp::error(Status::Internal, format!("{name} has no stream")),
+            };
             self.objects.fetch_add(1, Ordering::Relaxed);
             (event, answer)
         };
@@ -3882,10 +4155,16 @@ impl DN {
                         &object.localflags,
                         APPEND_IN_PROGRESS,
                     );
-                    let mut ids = Vec::with_capacity(object.streams.len());
-                    ids.extend(object.stream_ids(&state.stream_table, &state.reference_tree_pool));
+                    let mut ids =
+                        Vec::with_capacity(object.streams.len(&state.object_stream_lists));
+                    ids.extend(object.stream_ids(
+                        &state.stream_table,
+                        &state.object_stream_lists,
+                        &state.reference_tree_pool,
+                    ));
                     self.release_streams_in(&mut state, &ids);
-                    object.streams.clear(&state.reference_tree_pool);
+                    let DNState { object_stream_lists, reference_tree_pool, .. } = &mut *state;
+                    object.streams.clear(object_stream_lists, reference_tree_pool);
                     event
                 }
                 None => None,
@@ -4077,6 +4356,7 @@ impl DN {
                             object
                                 .args(
                                     &state.stream_table,
+                                    &state.object_stream_lists,
                                     &state.reference_tree_pool,
                                     self.mine,
                                     self.dn,
@@ -4087,7 +4367,11 @@ impl DN {
                         )
                     } else {
                         let (first_record, stream) = object
-                            .streams_from(&state.stream_table, &state.reference_tree_pool)
+                            .streams_from(
+                                &state.stream_table,
+                                &state.object_stream_lists,
+                                &state.reference_tree_pool,
+                            )
                             .last()
                             .expect("nonempty streams");
                         Target::Existing(Described {
@@ -5382,7 +5666,11 @@ impl DN {
             if object.deletion.soft_deleted() || object.deletion.deleted() {
                 continue;
             }
-            for id in object.stream_ids(&state.stream_table, &state.reference_tree_pool) {
+            for id in object.stream_ids(
+                &state.stream_table,
+                &state.object_stream_lists,
+                &state.reference_tree_pool,
+            ) {
                 let stream = state
                     .stream_table
                     .get(id.get() as usize)
@@ -5440,7 +5728,13 @@ impl DN {
         let mut pending_event = None;
         let next = {
             let mut state = self.state_write();
-            let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
+            let DNState {
+                object_table,
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                ..
+            } = &mut *state;
             match object_table.get_mut(name.as_str()) {
                 None => Next::Say(Resp::error(Status::NotFound, format!("no object {name}"))),
                 Some(object) if !object.deletion.readable(false) => {
@@ -5448,7 +5742,7 @@ impl DN {
                 }
                 Some(object) => {
                     let ours = object
-                        .last(stream_table, reference_tree_pool)
+                        .last(stream_table, object_stream_lists, reference_tree_pool)
                         .is_some_and(|(_, last)| last.id == sealed);
                     if object.append_blocked() {
                         pending_event = Some(
@@ -5458,7 +5752,8 @@ impl DN {
                         );
                         Next::Wait
                     } else if ours
-                        && object.streams.len() >= self.config.max_streams_per_object as usize
+                        && object.streams.len(object_stream_lists)
+                            >= self.config.max_streams_per_object as usize
                     {
                         Next::Say(Resp::error(
                             Status::BadRequest,
@@ -5469,8 +5764,10 @@ impl DN {
                         ))
                     } else if ours {
                         let last = &stream_table[sealed.get() as usize];
-                        let at =
-                            object.last(stream_table, reference_tree_pool).expect("tail stream").0;
+                        let at = object
+                            .last(stream_table, object_stream_lists, reference_tree_pool)
+                            .expect("tail stream")
+                            .0;
                         let first_record = at.plus(ORoff::from_stream(done.records));
                         if !first_record
                             .as_ref()
@@ -5493,6 +5790,7 @@ impl DN {
                         // now is the answer.
                         match object.args(
                             stream_table,
+                            object_stream_lists,
                             reference_tree_pool,
                             self.mine,
                             self.dn,
@@ -5811,7 +6109,9 @@ impl DN {
         expected: ObjectName,
     ) -> (Option<Arc<ObjectEvent>>, Resp) {
         let mut state = self.state_write();
-        let DNState { object_table, stream_table, reference_tree_pool, .. } = &mut *state;
+        let DNState {
+            object_table, stream_table, object_stream_lists, reference_tree_pool, ..
+        } = &mut *state;
         if let Some(object) = object_table
             .get_mut(name)
             .filter(|held| held.id == expected.object && held.created == expected.created)
@@ -5821,11 +6121,17 @@ impl DN {
                 &object.localflags,
                 APPEND_IN_PROGRESS,
             );
-            let answer =
-                match object.args(stream_table, reference_tree_pool, self.mine, self.dn, None) {
-                    Some(args) => Resp::from_args(Status::Ok, args).id(0),
-                    None => Resp::error(Status::Internal, format!("{name} has no stream")),
-                };
+            let answer = match object.args(
+                stream_table,
+                object_stream_lists,
+                reference_tree_pool,
+                self.mine,
+                self.dn,
+                None,
+            ) {
+                Some(args) => Resp::from_args(Status::Ok, args).id(0),
+                None => Resp::error(Status::Internal, format!("{name} has no stream")),
+            };
             (event, answer)
         } else {
             (None, Resp::error(Status::Internal, format!("{name} has no stream")))
@@ -5907,6 +6213,7 @@ impl DN {
         // dropped, and can replay if completion wins the handoff.
         let describe = |object: &Object,
                         streams: &StreamTable,
+                        lists: &ObjectStreamListTable,
                         pool: &ReferenceTreePool|
          -> Option<Result<Answering, Resp>> {
             // ⚠️ **The check goes here and nowhere else**, because the DN owns the path
@@ -5942,7 +6249,9 @@ impl DN {
                     "logical-offset extent lookup currently requires zero-overhead framing",
                 )));
             }
-            match describe_at(object, streams, pool, self.mine, self.dn, record, &want, limit) {
+            match describe_at(
+                object, streams, lists, pool, self.mine, self.dn, record, &want, limit,
+            ) {
                 Some(answering) => Some(Ok(answering)),
                 None if object.append_blocked() => None,
                 None => Some(Err(Resp::error(Status::NotFound, format!("no object {name}")))),
@@ -5952,7 +6261,12 @@ impl DN {
             let state = self.state_read();
             match state.object_table.get(name) {
                 Some(object) => {
-                    match describe(object, &state.stream_table, &state.reference_tree_pool) {
+                    match describe(
+                        object,
+                        &state.stream_table,
+                        &state.object_stream_lists,
+                        &state.reference_tree_pool,
+                    ) {
                         None => {
                             let event = if object.append_blocked() {
                                 Some(
@@ -6303,7 +6617,14 @@ impl DN {
         }
         if want.detail == 0 {
             return object
-                .args(&state.stream_table, &state.reference_tree_pool, self.mine, self.dn, None)
+                .args(
+                    &state.stream_table,
+                    &state.object_stream_lists,
+                    &state.reference_tree_pool,
+                    self.mine,
+                    self.dn,
+                    None,
+                )
                 .map(|args| Piece { entries: 1, whole: true, args });
         }
         // Room is what the limit has left, and an object costs at least its own entry, so a name
@@ -6311,6 +6632,7 @@ impl DN {
         let levelled = detailed(
             object,
             &state.stream_table,
+            &state.object_stream_lists,
             &state.reference_tree_pool,
             self.mine,
             self.dn,
@@ -6336,6 +6658,7 @@ impl DN {
         let state = self.state_read();
         state.object_table.get(name)?.args(
             &state.stream_table,
+            &state.object_stream_lists,
             &state.reference_tree_pool,
             self.mine,
             self.dn,
@@ -6373,14 +6696,16 @@ impl DN {
     /// Apply only to the object and stream named when the action was submitted.
     /// Stale requests are no-ops; their callers check the result after application.
     fn apply_seal_state(&self, state: &mut DNState, cmd: &DnSealCmd) -> common::Result<()> {
-        let DNState { object_table, stream_table, reference_tree_pool, .. } = state;
+        let DNState {
+            object_table, stream_table, object_stream_lists, reference_tree_pool, ..
+        } = state;
         stream_table.reclaim();
         let Some(object) = object_table.get_mut(cmd.name.as_str()) else { return Ok(()) };
         if object.id != cmd.object
             || object.created != cmd.object_created
             || !object.deletion.readable(false)
             || object
-                .last(stream_table, reference_tree_pool)
+                .last(stream_table, object_stream_lists, reference_tree_pool)
                 .is_none_or(|(_, last)| last.id != cmd.stream)
         {
             return Ok(());
@@ -6393,7 +6718,9 @@ impl DN {
             return Ok(());
         }
         if let Some(next) = cmd.next {
-            if object.streams.len() >= self.config.max_streams_per_object as usize {
+            if object.streams.len(object_stream_lists)
+                >= self.config.max_streams_per_object as usize
+            {
                 return Err(common::Error::new(
                     "DN rollover exceeds the configured stream-reference limit",
                 ));
@@ -6403,7 +6730,7 @@ impl DN {
                 return Err(common::Error::new("DN rollover stream slot is unavailable"));
             }
             let first = object
-                .last(stream_table, reference_tree_pool)
+                .last(stream_table, object_stream_lists, reference_tree_pool)
                 .map(|(at, _)| at)
                 .unwrap_or(ORoff::ZERO);
             let Ok(end) = first.plus(ORoff::from_stream(cmd.done.records)) else {
@@ -6416,7 +6743,12 @@ impl DN {
             stream_table
                 .install(Stream::new(next.stream, next.sn, next.created))
                 .map_err(|error| common::Error::new(error.to_string()))?;
-            object.add_stream(reference_tree_pool, stream_table, next.stream)?;
+            object.add_stream(
+                object_stream_lists,
+                reference_tree_pool,
+                stream_table,
+                next.stream,
+            )?;
             self.streams.fetch_add(1, Ordering::Relaxed);
         } else {
             stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
@@ -6510,7 +6842,12 @@ impl DN {
         if object.id != cmd.object
             || object.created != cmd.object_created
             || !object.deletion.readable(false)
-            || !object.contains_stream(&state.stream_table, &state.reference_tree_pool, cmd.stream)
+            || !object.contains_stream(
+                &state.stream_table,
+                &state.object_stream_lists,
+                &state.reference_tree_pool,
+                cmd.stream,
+            )
         {
             return bad("object changed while sealing");
         }
@@ -6526,23 +6863,30 @@ impl DN {
         }
         if let Some(next) = cmd.next {
             let installed = state.stream_table.get(next.stream.get() as usize);
-            if !object.contains_stream(&state.stream_table, &state.reference_tree_pool, next.stream)
-                || !installed.is_some_and(|stream| {
-                    stream.id == next.stream
-                        && stream.created == next.created
-                        && stream.sn == next.sn
-                })
-            {
+            if !object.contains_stream(
+                &state.stream_table,
+                &state.object_stream_lists,
+                &state.reference_tree_pool,
+                next.stream,
+            ) || !installed.is_some_and(|stream| {
+                stream.id == next.stream && stream.created == next.created && stream.sn == next.sn
+            }) {
                 return bad("rollover did not declare the next stream");
             }
         } else if object
-            .last(&state.stream_table, &state.reference_tree_pool)
+            .last(&state.stream_table, &state.object_stream_lists, &state.reference_tree_pool)
             .is_none_or(|(_, last)| last.id != cmd.stream)
         {
             return bad("seal-object named a non-tail stream");
         }
-        match object.args(&state.stream_table, &state.reference_tree_pool, self.mine, self.dn, None)
-        {
+        match object.args(
+            &state.stream_table,
+            &state.object_stream_lists,
+            &state.reference_tree_pool,
+            self.mine,
+            self.dn,
+            None,
+        ) {
             Some(args) => Resp::from_args(Status::Ok, args).id(0),
             None => Resp::error(Status::Internal, "sealed object has no description"),
         }
@@ -6560,7 +6904,9 @@ impl DN {
         state: &mut DNState,
         cmd: DnCreateCmd,
     ) -> common::Result<Option<CreateReject>> {
-        let DNState { object_table, stream_table, reference_tree_pool, .. } = state;
+        let DNState {
+            object_table, stream_table, object_stream_lists, reference_tree_pool, ..
+        } = state;
         #[derive(Clone, Copy)]
         enum Choice {
             New,
@@ -6626,9 +6972,13 @@ impl DN {
                             && if row.stream.is_none() {
                                 object.streams.is_empty()
                             } else {
-                                object.streams.len() == 1
+                                object.streams.len(object_stream_lists) == 1
                                     && object
-                                        .last(stream_table, reference_tree_pool)
+                                        .last(
+                                            stream_table,
+                                            object_stream_lists,
+                                            reference_tree_pool,
+                                        )
                                         .is_some_and(|(_, last)| last.id == row.stream)
                             }
                             && object.sealed == cmd.flags.seal()
@@ -6742,7 +7092,9 @@ impl DN {
         if !packed_retains.is_empty() {
             self.retain_streams_in(state, &packed_retains)?;
         }
-        let DNState { object_table, stream_table, reference_tree_pool, .. } = state;
+        let DNState {
+            object_table, stream_table, object_stream_lists, reference_tree_pool, ..
+        } = state;
 
         let mut added = 0u64;
         let mut added_streams = 0u64;
@@ -6791,12 +7143,12 @@ impl DN {
             if matches!(choice, Choice::Attach) {
                 let object = object_table.get_mut(row.name.as_str()).expect("attached object");
                 object
-                    .add_stream(reference_tree_pool, table, row.stream)
+                    .add_stream(object_stream_lists, reference_tree_pool, table, row.stream)
                     .expect("attached stream predecessor is sealed");
                 object.sealed = cmd.flags.seal();
                 continue;
             }
-            object_table
+            let replaced = object_table
                 .insert_value(
                     &row.name,
                     Object {
@@ -6808,7 +7160,7 @@ impl DN {
                         streams: if row.stream.is_none() {
                             ObjectStreams::new()
                         } else {
-                            ObjectStreams::One(row.stream)
+                            ObjectStreams::with_tail(row.stream)
                         },
                         sealed: cmd.flags.seal(),
                         packed: row.packed,
@@ -6820,6 +7172,11 @@ impl DN {
                 .map_err(|error| {
                     common::Error::new(format!("insert DN object {}: {error}", row.name))
                 })?;
+            if let Some(mut old) = replaced {
+                // Reusing a name retires the old object ID. Its sidecar and tree
+                // nodes are process-local too, so detach them before dropping it.
+                old.streams.clear(object_stream_lists, reference_tree_pool);
+            }
             self.retired_objects.lock().expect("retired objects").remove(row.name.as_str());
             added += 1;
         }
@@ -7926,17 +8283,30 @@ mod tests {
         object.streams =
             test_object_streams(vec![StreamId::new(0), StreamId::new(1)], &table, Framing::Bytes);
         // Payload length fits even though length-prefixed framing would overflow.
-        assert_eq!(object.logical(&table, test_tree_pool()).number(), u64::MAX - 7);
+        assert_eq!(
+            object.logical(&table, test_object_stream_list_table(), test_tree_pool()).number(),
+            u64::MAX - 7
+        );
         let table: Vec<_> = table
             .into_iter()
             .map(|s| Stream { logical: SLoff::new((1u64 << 63) + 10), ..s })
             .collect();
         object.streams =
             test_object_streams(vec![StreamId::new(0), StreamId::new(1)], &table, Framing::Bytes);
-        assert_eq!(object.logical(&table, test_tree_pool()), OLoff::MAX);
-        assert_eq!(object.records(&table, test_tree_pool()), ORoff::new(2));
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(1)).unwrap().1.id,
+            object.logical(&table, test_object_stream_list_table(), test_tree_pool()),
+            OLoff::MAX
+        );
+        assert_eq!(
+            object.records(&table, test_object_stream_list_table(), test_tree_pool()),
+            ORoff::new(2)
+        );
+        assert_eq!(
+            object
+                .holding(&table, test_object_stream_list_table(), test_tree_pool(), ORoff::new(1))
+                .unwrap()
+                .1
+                .id,
             StreamId::new(1)
         );
     }
@@ -8101,11 +8471,17 @@ mod tests {
         }
         let table = dn.streams();
         let mut first = grown();
-        first.streams = ObjectStreams::One(id);
+        first.streams = ObjectStreams::with_tail(id);
         let mut second = grown();
         second.streams = test_object_streams(vec![id, id], &table, second.framing);
-        assert_eq!(first.logical(&table, test_tree_pool()), OLoff::new(112));
-        assert_eq!(second.logical(&table, test_tree_pool()), OLoff::new(224));
+        assert_eq!(
+            first.logical(&table, test_object_stream_list_table(), test_tree_pool()),
+            OLoff::new(112)
+        );
+        assert_eq!(
+            second.logical(&table, test_object_stream_list_table(), test_tree_pool()),
+            OLoff::new(224)
+        );
         drop(table);
         // A failed concat gives back every repeated reference it acquired.
         install_object(&dn, "/failed", second);
@@ -8177,9 +8553,12 @@ mod tests {
             sealed: false,
             packed: None,
         };
-        let extents: OEoff = object.cached_extents(&table, test_tree_pool());
-        let logical: OLoff = object.logical(&table, test_tree_pool());
-        let compressed: OCoff = object.compressed(&table, test_tree_pool());
+        let extents: OEoff =
+            object.cached_extents(&table, test_object_stream_list_table(), test_tree_pool());
+        let logical: OLoff =
+            object.logical(&table, test_object_stream_list_table(), test_tree_pool());
+        let compressed: OCoff =
+            object.compressed(&table, test_object_stream_list_table(), test_tree_pool());
         assert_eq!(extents, OEoff::new(2 * ExtentId::MAX.number()));
         assert_eq!(logical, OLoff::new(2 * ((1 << 32) + 18)));
         assert_eq!(compressed, OCoff::new(2 * ((1 << 32) + 3)));
@@ -8289,7 +8668,11 @@ mod tests {
                 .object_table
                 .get("/x")
                 .unwrap()
-                .stream_ids(&state.stream_table, &state.reference_tree_pool)
+                .stream_ids(
+                    &state.stream_table,
+                    &state.object_stream_lists,
+                    &state.reference_tree_pool,
+                )
                 .collect();
             assert_eq!(ids, vec![StreamId::new(7)]);
             assert!(state.stream_table[7].records.is_none());
@@ -8298,7 +8681,11 @@ mod tests {
                 .object_table
                 .get("/x")
                 .unwrap()
-                .stream_ids(&state.stream_table, &state.reference_tree_pool)
+                .stream_ids(
+                    &state.stream_table,
+                    &state.object_stream_lists,
+                    &state.reference_tree_pool,
+                )
                 .collect();
             assert_eq!(ids, vec![StreamId::new(7), StreamId::new(8)]);
             assert_eq!(
@@ -8307,7 +8694,10 @@ mod tests {
             );
             assert!(state.stream_table[8].records.is_none());
             dn.apply_seal_state(&mut state, &read).unwrap();
-            assert_eq!(state.object_table.get("/x").unwrap().streams.len(), 2);
+            assert_eq!(
+                state.object_table.get("/x").unwrap().streams.len(&state.object_stream_lists),
+                2
+            );
         }
         assert_eq!(dn.seal_answer(&cmd).status, Status::Ok);
     }
@@ -8324,7 +8714,7 @@ mod tests {
                 purge_only: false,
                 id: ObjectId::new(2),
                 framing: Framing::Lf,
-                streams: ObjectStreams::One(stream),
+                streams: ObjectStreams::with_tail(stream),
                 sealed: false,
                 packed: None,
                 localflags: AtomicU8::new(0),
@@ -8461,12 +8851,19 @@ mod tests {
         POOL.get_or_init(|| ReferenceTreePool::new(128).expect("test reference tree pool"))
     }
 
+    fn test_object_stream_list_table() -> &'static ObjectStreamListTable {
+        static LISTS: std::sync::OnceLock<ObjectStreamListTable> = std::sync::OnceLock::new();
+        LISTS.get_or_init(|| {
+            ObjectStreamListTable::new().expect("test object stream-list sidecar table")
+        })
+    }
+
     fn test_object_streams(
         ids: Vec<StreamId>,
         table: &[Stream],
         framing: Framing,
     ) -> ObjectStreams {
-        ObjectStreams::from_ids(test_tree_pool(), ids, |id| {
+        ObjectStreams::from_ids(test_object_stream_list_table(), test_tree_pool(), ids, |id| {
             measure_object_stream(id, table, framing)
         })
         .expect("test object stream references")
@@ -8480,7 +8877,16 @@ mod tests {
         want: &Want,
         limit: u64,
     ) -> Option<Levelled> {
-        super::detailed(object, table, test_tree_pool(), range, dn, want, limit)
+        super::detailed(
+            object,
+            table,
+            test_object_stream_list_table(),
+            test_tree_pool(),
+            range,
+            dn,
+            want,
+            limit,
+        )
     }
 
     fn test_describe_at(
@@ -8492,7 +8898,17 @@ mod tests {
         want: &Want,
         limit: u64,
     ) -> Option<Answering> {
-        super::describe_at(object, table, test_tree_pool(), range, dn, record, want, limit)
+        super::describe_at(
+            object,
+            table,
+            test_object_stream_list_table(),
+            test_tree_pool(),
+            range,
+            dn,
+            record,
+            want,
+            limit,
+        )
     }
     use common::range::Start;
     use common::testing;
@@ -8607,7 +9023,7 @@ mod tests {
 
         // Once the stream is named it describes normally.
         let stream = install(&dn, held(7, 0, None));
-        dn.objects_mut().get_mut("/half").unwrap().streams = ObjectStreams::One(stream);
+        dn.objects_mut().get_mut("/half").unwrap().streams = ObjectStreams::with_tail(stream);
         let args = dn.look("/half").expect("an object");
         // ⚠️ Read through the shape rather than by index: the stream is a whole name now
         // (#109), so its id is no longer argument one, and an index would have gone on
@@ -8674,6 +9090,7 @@ mod tests {
     fn an_objects_streams_carry_on_from_one_another() {
         let table =
             vec![held(0, 0, Some(0)), held(1, 0, Some(10)), held(2, 0, Some(5)), held(3, 0, None)];
+        let mut lists = ObjectStreamListTable::new().expect("test object stream-list table");
         let mut object = Object {
             retired_next: AtomicU32::new(u32::MAX),
             deletion: Flags::default(),
@@ -8688,38 +9105,38 @@ mod tests {
             created: TimeSec::new(1_000_000),
         };
         // Two sealed streams and one still open.
-        object.add_stream(test_tree_pool(), &table, StreamId::new(1)).unwrap();
-        object.add_stream(test_tree_pool(), &table, StreamId::new(2)).unwrap();
-        object.add_stream(test_tree_pool(), &table, StreamId::new(3)).unwrap();
+        object.add_stream(&mut lists, test_tree_pool(), &table, StreamId::new(1)).unwrap();
+        object.add_stream(&mut lists, test_tree_pool(), &table, StreamId::new(2)).unwrap();
+        object.add_stream(&mut lists, test_tree_pool(), &table, StreamId::new(3)).unwrap();
 
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(0)).unwrap().1.id,
+            object.holding(&table, &lists, test_tree_pool(), ORoff::new(0)).unwrap().1.id,
             StreamId::new(1)
         );
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(9)).unwrap().1.id,
+            object.holding(&table, &lists, test_tree_pool(), ORoff::new(9)).unwrap().1.id,
             StreamId::new(1)
         );
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(10)).unwrap().1.id,
+            object.holding(&table, &lists, test_tree_pool(), ORoff::new(10)).unwrap().1.id,
             StreamId::new(2)
         );
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(14)).unwrap().1.id,
+            object.holding(&table, &lists, test_tree_pool(), ORoff::new(14)).unwrap().1.id,
             StreamId::new(2)
         );
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(15)).unwrap().1.id,
+            object.holding(&table, &lists, test_tree_pool(), ORoff::new(15)).unwrap().1.id,
             StreamId::new(3)
         );
         // Past everything sealed goes to the open stream, whose reach is not known
         // here — the SN and EN say whether the record is really there.
         assert_eq!(
-            object.holding(&table, test_tree_pool(), ORoff::new(1000)).unwrap().1.id,
+            object.holding(&table, &lists, test_tree_pool(), ORoff::new(1000),).unwrap().1.id,
             StreamId::new(3)
         );
         // And an append always goes to the last.
-        assert_eq!(object.last(&table, test_tree_pool()).unwrap().1.id, StreamId::new(3));
+        assert_eq!(object.last(&table, &lists, test_tree_pool()).unwrap().1.id, StreamId::new(3));
         assert!(!object.append_blocked());
     }
 
@@ -9239,7 +9656,7 @@ mod tests {
                     purge_only: false,
                     id: ObjectId::new(n as u32 + 1),
                     framing: Framing::Lf,
-                    streams: ObjectStreams::One(stream),
+                    streams: ObjectStreams::with_tail(stream),
                     sealed: false,
                     packed: None,
                     localflags: AtomicU8::new(0),
