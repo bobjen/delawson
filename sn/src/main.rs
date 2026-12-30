@@ -4048,6 +4048,9 @@ fn push_sealed_reference(
     logical: ELoff,
     compressed: ECoff,
 ) -> Result<()> {
+    if records.number() == 0 && logical.number() == 0 {
+        return Ok(());
+    }
     let measure = |reference: ExtentId| {
         let (extent_records, extent_logical, extent_compressed) = if reference == id {
             (records.number(), logical.number(), SCoff::from_extent(compressed).number())
@@ -6493,18 +6496,6 @@ fn apply_sn_slot_with_changes(
         }
         Op::SnSeal => {
             let cmd: SealCmd = raft::codec::decode(&action.fields)?;
-            let next = cmd
-                .next
-                .map(|extent| {
-                    let stage_id = extent.stage;
-                    if stage_id.is_none() {
-                        return Err(Error::new(
-                            "seal action creates an extent with no staging area",
-                        ));
-                    }
-                    extent.into_data(disks).map(|data| (data, stage_id))
-                })
-                .transpose()?;
             let SNState {
                 stream_map,
                 stream_extras,
@@ -6529,8 +6520,20 @@ fn apply_sn_slot_with_changes(
                 return Err(Error::new("seal action names an invalid extent slot"));
             }
             if extent_table[cmd.id.get() as usize].sealed {
-                return Err(Error::new("seal action names an already-sealed extent"));
+                return Ok(());
             }
+            let next = cmd
+                .next
+                .map(|extent| {
+                    let stage_id = extent.stage;
+                    if stage_id.is_none() {
+                        return Err(Error::new(
+                            "seal action creates an extent with no staging area",
+                        ));
+                    }
+                    extent.into_data(disks).map(|data| (data, stage_id))
+                })
+                .transpose()?;
             let sealed_records =
                 held.sealed_records.plus(SRoff::from_extent(cmd.came_to.records))?;
             let is_full = held.sealed_len(stream_extras) as u64 + 1 >= cmd.per_stream;
@@ -6667,7 +6670,7 @@ fn apply_sn_slot_with_changes(
                 return Err(Error::new("seal-stream action names an invalid extent slot"));
             }
             if extent_table[cmd.id.get() as usize].sealed {
-                return Err(Error::new("seal-stream action names an already-sealed extent"));
+                return Ok(());
             }
             let sealed_records =
                 held.sealed_records.plus(SRoff::from_extent(cmd.came_to.records))?;
@@ -10012,6 +10015,11 @@ impl SN {
             return Some(sealed_reply(&state, stream, Status::Sealed));
         }
         let Some(open) = stream.open else {
+            let mut already_sealed = false;
+            stream_refs(&state, stream).for_each(|sealed| already_sealed |= sealed == id);
+            if already_sealed {
+                return Some(Resp::error(Status::Sealed, "extent is already sealed"));
+            }
             return Some(Resp::error(Status::BadRequest, "stream has no open extent"));
         };
         let extent = state
