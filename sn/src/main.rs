@@ -4665,6 +4665,50 @@ fn enqueue_seal_in_ens(
     Ok(())
 }
 
+/// An empty sealed extent has no stream reference to release it later. Retire
+/// its live reference now and let the next warm sync remove its EN instances.
+fn retire_empty_sealed_extent_in_ens(
+    ens: &mut HashMap<EnId, EnInfo>,
+    extent_extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+    extent: &mut Extent,
+    overflow: &[u8],
+    disk_roster: &[(EnId, DiskId)],
+    now: TimeSec,
+    queue_warm_sync_updates: bool,
+) -> Result<()> {
+    if extent.records.number() != 0 || extent.logical.number() != 0 {
+        return Err(Error::new("cannot retire a nonempty sealed extent"));
+    }
+    let key = (extent.id, extent.created);
+    extent_extras.release_soft(
+        key,
+        &mut extent.deletion,
+        now,
+        TimeIntSec64::MIN,
+        TimeIntSec64::new(i32::MAX as i64),
+    )?;
+    extent_extras.release_hard(&key, &mut extent.deletion)?;
+    if !queue_warm_sync_updates {
+        return Ok(());
+    }
+    for (target, _) in extent.instances(overflow)? {
+        let (en, disk) = *disk_roster
+            .get(target.get() as usize)
+            .ok_or_else(|| Error::new("empty sealed extent references an unknown disk"))?;
+        queue_en_instance_update_in_ens(
+            ens,
+            en,
+            disk,
+            extent.id,
+            extent.created,
+            EnInstanceUpdateKind::Delete { interval: TimeIntSec64::MIN, hard: true, at: now },
+            now,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 fn enqueue_presence_in_ens(
     ens: &mut HashMap<EnId, EnInfo>,
     extent: &Extent,
@@ -6626,22 +6670,35 @@ fn apply_sn_slot_with_changes(
                 held.open = Some(next_id);
                 *extents += 1;
             }
-            let extent = &extent_table[cmd.id.get() as usize];
-            let overflow = extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
-            let source = extent
-                .instances(overflow)?
-                .next()
-                .map(|(disk, _)| disk)
-                .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(
-                ens,
-                extent,
-                overflow,
-                Some(source),
-                disks,
-                now,
-                queue_warm_sync_updates,
-            )?;
+            let extent = &mut extent_table[cmd.id.get() as usize];
+            let key = (extent.id, extent.created);
+            let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]).to_vec();
+            if extent.records.number() == 0 && extent.logical.number() == 0 {
+                retire_empty_sealed_extent_in_ens(
+                    ens,
+                    extent_extras,
+                    extent,
+                    &overflow,
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            } else {
+                let source = extent
+                    .instances(&overflow)?
+                    .next()
+                    .map(|(disk, _)| disk)
+                    .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
+                enqueue_seal_in_ens(
+                    ens,
+                    extent,
+                    &overflow,
+                    Some(source),
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            }
             Ok(())
         }
         Op::SnSealStream => {
@@ -6694,21 +6751,35 @@ fn apply_sn_slot_with_changes(
             held.sealed_stream = true;
             *sealed += 1;
             *sealed_streams += 1;
-            let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
-            let source = data
-                .instances(overflow)?
-                .next()
-                .map(|(disk, _)| disk)
-                .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
-            enqueue_seal_in_ens(
-                ens,
-                data,
-                overflow,
-                Some(source),
-                disks,
-                now,
-                queue_warm_sync_updates,
-            )?;
+            let key = (data.id, data.created);
+            let empty = data.records.number() == 0 && data.logical.number() == 0;
+            let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]).to_vec();
+            if empty {
+                retire_empty_sealed_extent_in_ens(
+                    ens,
+                    extent_extras,
+                    data,
+                    &overflow,
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            } else {
+                let source = data
+                    .instances(&overflow)?
+                    .next()
+                    .map(|(disk, _)| disk)
+                    .ok_or_else(|| Error::new("sealed extent has no primary instance"))?;
+                enqueue_seal_in_ens(
+                    ens,
+                    data,
+                    &overflow,
+                    Some(source),
+                    disks,
+                    now,
+                    queue_warm_sync_updates,
+                )?;
+            }
             Ok(())
         }
         Op::SnDelete => {
