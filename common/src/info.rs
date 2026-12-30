@@ -220,6 +220,122 @@ impl Described {
 /// legitimately have — §8.1.6.3's rule, and #90 is what putting it at zero costs.
 pub const UNKNOWN: u64 = u64::MAX;
 
+/// The coordinate space used to select an ObjectInfo range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InfoMetric {
+    Records,
+    Logical,
+    Extents,
+}
+
+/// A half-open range, `[start, start + length)`, in object records, logical bytes,
+/// or extent-reference ordinals. `u128` is used for end arithmetic so a valid range
+/// near the end of the u64 space cannot wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InfoRange {
+    pub metric: InfoMetric,
+    pub start: u64,
+    pub length: u64,
+}
+
+impl Default for InfoRange {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl InfoRange {
+    /// The default range of an ObjectInfo query: all possible object records.
+    pub const fn full() -> Self {
+        Self { metric: InfoMetric::Records, start: 0, length: u64::MAX }
+    }
+
+    pub const fn is_full(self) -> bool {
+        matches!(self.metric, InfoMetric::Records) && self.start == 0 && self.length == u64::MAX
+    }
+
+    pub fn write(self, payload: &mut StructWriter) {
+        payload.number_u8(match self.metric {
+            InfoMetric::Records => 0,
+            InfoMetric::Logical => 1,
+            InfoMetric::Extents => 2,
+        });
+        payload.number_u64(self.start);
+        payload.number_u64(self.length);
+    }
+
+    pub fn read(payload: &mut StructReader<'_>) -> Result<Self> {
+        let metric = match payload.number_u8()? {
+            0 => InfoMetric::Records,
+            1 => InfoMetric::Logical,
+            2 => InfoMetric::Extents,
+            other => return Err(Error::new(format!("no object-info metric of kind {other}"))),
+        };
+        Ok(Self { metric, start: payload.number_u64()?, length: payload.number_u64()? })
+    }
+
+    pub fn end(self) -> u128 {
+        u128::from(self.start) + u128::from(self.length)
+    }
+
+    pub fn clip(
+        self,
+        ordinal: u64,
+        records: (u64, u64),
+        logical: (u64, u64),
+    ) -> Option<(u128, u128)> {
+        if self.length == 0 {
+            return None;
+        }
+        let (base, length) = match self.metric {
+            InfoMetric::Records => records,
+            InfoMetric::Logical => logical,
+            InfoMetric::Extents => (ordinal, 1),
+        };
+        if length == 0 {
+            return None;
+        }
+        let base = u128::from(base);
+        let start = base.max(u128::from(self.start));
+        let end = (base + u128::from(length)).min(self.end());
+        (start < end).then_some((start, end))
+    }
+
+    pub fn intersects(self, ordinal: u64, records: (u64, u64), logical: (u64, u64)) -> bool {
+        self.clip(ordinal, records, logical).is_some()
+    }
+}
+
+/// Append the range for each name in a BatchInfo request.
+pub fn write_batch_ranges(ranges: &[InfoRange], payload: &mut StructWriter) {
+    payload.number_u64(ranges.len() as u64);
+    for range in ranges {
+        range.write(payload);
+    }
+}
+
+/// Read per-name ranges. No suffix means that the shared range applies to all
+/// names; otherwise the encoded count must match the name count.
+pub fn read_batch_ranges(
+    payload: &mut StructReader<'_>,
+    count: usize,
+    fallback: InfoRange,
+) -> Result<Vec<InfoRange>> {
+    if payload.remaining() == 0 {
+        return Ok(vec![fallback; count]);
+    }
+    let encoded = usize::try_from(payload.number_u64()?)
+        .map_err(|_| Error::new("batch range count does not fit in memory"))?;
+    if encoded != count {
+        return Err(Error::new(format!("batch has {count} names but {encoded} per-name ranges")));
+    }
+    let mut ranges = payload.checked_vec(encoded)?;
+    for _ in 0..encoded {
+        ranges.push(InfoRange::read(payload)?);
+    }
+    Ok(ranges)
+}
+
 /// What an answer covered and what it did not tell you (§9.1.3.2).
 ///
 /// **Complete in counts even when partial in detail**, which is what lets a caller
@@ -638,6 +754,10 @@ pub struct StreamRow {
     pub sn: SnId,
     /// The object-local number of this stream's first record.
     pub first_record: ORoff,
+    /// The object's logical byte offset where this stream begins.
+    pub first_logical: OLoff,
+    /// The object's extent-reference ordinal where this stream begins.
+    pub first_extent: OEoff,
     /// The stream-local record corresponding to `first_record`. Usually zero;
     /// packed objects start at a record offset inside their shared stream.
     pub stream_record_offset: SRoff,
@@ -656,6 +776,24 @@ pub struct StreamRow {
 }
 
 impl StreamRow {
+    pub fn object_logical_start(&self, extent: &ExtentRow, packed: Option<PackedSlice>) -> OLoff {
+        if packed.is_some() {
+            OLoff::ZERO
+        } else {
+            self.first_logical.plus(OLoff::from_stream(extent.first_logical)).unwrap_or(OLoff::MAX)
+        }
+    }
+
+    pub fn object_extent_ordinal(&self, extent: &ExtentRow, packed: Option<PackedSlice>) -> u64 {
+        if packed.is_some() {
+            0
+        } else if self.first_extent.is_none() {
+            UNKNOWN
+        } else {
+            self.first_extent.number().saturating_add(extent.ordinal)
+        }
+    }
+
     pub fn args(&self) -> Vec<Arg> {
         vec![self.arg()]
     }
@@ -665,6 +803,8 @@ impl StreamRow {
         payload.stream_id(self.stream);
         payload.sn_id(self.sn);
         payload.oroff(self.first_record);
+        payload.oloff(self.first_logical);
+        payload.oeoff(self.first_extent);
         payload.sroff(self.stream_record_offset);
         payload.sroff(self.records);
         payload.time_sec(self.created);
@@ -681,6 +821,8 @@ impl StreamRow {
             stream: payload.stream_id()?,
             sn: payload.sn_id()?,
             first_record: payload.oroff()?,
+            first_logical: payload.oloff()?,
+            first_extent: payload.oeoff()?,
             stream_record_offset: payload.sroff()?,
             records: payload.sroff()?,
             created: payload.time_sec()?,
@@ -726,6 +868,10 @@ pub struct ExtentRow {
     /// Its first record within the stream, at every tier. Add the parent
     /// StreamRow.first_record only when an object-relative position is needed.
     pub first_record: SRoff,
+    /// Its first logical byte within the stream.
+    pub first_logical: SLoff,
+    /// Its zero-based extent-reference ordinal within the stream.
+    pub ordinal: u64,
     /// Records in it, or `UNKNOWN` while it is the one being appended to — which is
     /// also what says it is not sealed.
     pub records: ERoff,
@@ -741,11 +887,107 @@ pub struct ExtentRow {
     pub length: ECoff,
     /// The disks holding its instances, primary first, each as `(EnId, DiskId)`.
     pub disks: Vec<(EnId, DiskId)>,
+    /// The exact portion selected by a bounded ObjectInfo request.
+    pub selected: Option<InfoRange>,
 }
 
 impl ExtentRow {
     pub fn sealed(&self) -> bool {
         self.records != ERoff::NONE
+    }
+
+    /// Return the requested portion in this extent's local record/logical coordinates.
+    /// For packed objects, the extent-local range begins at the saved slice offset.
+    pub fn selected_by(
+        &self,
+        stream: &StreamRow,
+        packed: Option<PackedSlice>,
+        range: InfoRange,
+    ) -> Option<InfoRange> {
+        let ordinal = stream.object_extent_ordinal(self, packed);
+        match range.metric {
+            InfoMetric::Logical => {
+                let base = stream.object_logical_start(self, packed).number();
+                let length = match packed {
+                    Some(slice) => slice.logical_length.number(),
+                    None if self.logical.is_some() => u64::from(self.logical.get()),
+                    None => {
+                        let selected_start = range.start.max(base);
+                        if range.length == 0 || range.end() <= u128::from(selected_start) {
+                            return None;
+                        }
+                        let packed_offset =
+                            packed.map_or(0, |slice| u64::from(slice.extent_logical_offset.get()));
+                        return Some(InfoRange {
+                            metric: InfoMetric::Logical,
+                            start: packed_offset
+                                .saturating_add(selected_start.saturating_sub(base)),
+                            length: (range.end() - u128::from(selected_start))
+                                .min(u128::from(u64::MAX))
+                                as u64,
+                        });
+                    }
+                };
+                let (start, end) = range.clip(ordinal, (0, 0), (base, length))?;
+                let packed_offset =
+                    packed.map_or(0, |slice| u64::from(slice.extent_logical_offset.get()));
+                Some(InfoRange {
+                    metric: InfoMetric::Logical,
+                    start: packed_offset.saturating_add((start - u128::from(base)) as u64),
+                    length: (end - start) as u64,
+                })
+            }
+            InfoMetric::Records => {
+                let base = if packed.is_some() {
+                    0
+                } else {
+                    stream.first_record.number().saturating_add(
+                        self.first_record
+                            .number()
+                            .saturating_sub(stream.stream_record_offset.number()),
+                    )
+                };
+                let length = match packed {
+                    Some(slice) => slice.records.number(),
+                    None if self.records.is_some() => u64::from(self.records.get()),
+                    None => {
+                        let selected_start = range.start.max(base);
+                        if range.length == 0 || range.end() <= u128::from(selected_start) {
+                            return None;
+                        }
+                        let extent_record_base = packed.map_or(0, |slice| {
+                            slice
+                                .stream_record_offset
+                                .number()
+                                .saturating_sub(self.first_record.number())
+                        });
+                        return Some(InfoRange {
+                            metric: InfoMetric::Records,
+                            start: extent_record_base
+                                .saturating_add(selected_start.saturating_sub(base)),
+                            length: (range.end() - u128::from(selected_start))
+                                .min(u128::from(u64::MAX))
+                                as u64,
+                        });
+                    }
+                };
+                let (start, end) = range.clip(ordinal, (base, length), (0, 0))?;
+                let extent_record_base = packed.map_or(0, |slice| {
+                    slice.stream_record_offset.number().saturating_sub(self.first_record.number())
+                });
+                Some(InfoRange {
+                    metric: InfoMetric::Records,
+                    start: extent_record_base.saturating_add((start - u128::from(base)) as u64),
+                    length: (end - start) as u64,
+                })
+            }
+            InfoMetric::Extents => {
+                if ordinal == UNKNOWN || !range.intersects(ordinal, (0, 0), (0, 0)) {
+                    return None;
+                }
+                Some(InfoRange { metric: InfoMetric::Extents, start: ordinal, length: 1 })
+            }
+        }
     }
 
     pub fn args(&self) -> Vec<Arg> {
@@ -754,6 +996,8 @@ impl ExtentRow {
         payload.extent_id(self.id);
         payload.time_sec(self.created);
         payload.sroff(self.first_record);
+        payload.sloff(self.first_logical);
+        payload.number_u64(self.ordinal);
         payload.eroff(self.records);
         payload.eloff(self.logical);
         payload.ecoff(self.length);
@@ -761,6 +1005,10 @@ impl ExtentRow {
         for (en, disk) in &self.disks {
             payload.en_id(*en);
             payload.disk_id(*disk);
+        }
+        payload.flag(self.selected.is_some());
+        if let Some(selected) = self.selected {
+            selected.write(&mut payload);
         }
         vec![payload.finish(Op::ExtentRowResp)]
     }
@@ -771,6 +1019,8 @@ impl ExtentRow {
         let id = payload.extent_id()?;
         let created = payload.time_sec()?;
         let first_record = payload.sroff()?;
+        let first_logical = payload.sloff()?;
+        let ordinal = payload.number_u64()?;
         let records = payload.eroff()?;
         let logical = payload.eloff()?;
         let length = payload.ecoff()?;
@@ -779,8 +1029,24 @@ impl ExtentRow {
         for _ in 0..count {
             disks.push((payload.en_id()?, payload.disk_id()?));
         }
+        let selected = if payload.flag()? { Some(InfoRange::read(&mut payload)?) } else { None };
         payload.done()?;
-        Ok((ExtentRow { sn, id, created, first_record, records, logical, length, disks }, rest))
+        Ok((
+            ExtentRow {
+                sn,
+                id,
+                created,
+                first_record,
+                first_logical,
+                ordinal,
+                records,
+                logical,
+                length,
+                disks,
+                selected,
+            },
+            rest,
+        ))
     }
 
     pub fn some_of_args(args: &[Arg], given: u64) -> Result<(Vec<ExtentRow>, &[Arg])> {
@@ -952,6 +1218,7 @@ pub struct Listing {
 pub enum ListingStart {
     Record(SRoff),
     Logical(SLoff),
+    Ordinal(u64),
 }
 
 impl ListingStart {
@@ -965,6 +1232,10 @@ impl ListingStart {
                 payload.number_u8(1);
                 payload.sloff(offset);
             }
+            ListingStart::Ordinal(ordinal) => {
+                payload.number_u8(2);
+                payload.number_u64(ordinal);
+            }
         }
     }
 
@@ -972,6 +1243,7 @@ impl ListingStart {
         match payload.number_u8()? {
             0 => Ok(ListingStart::Record(payload.sroff()?)),
             1 => Ok(ListingStart::Logical(payload.sloff()?)),
+            2 => Ok(ListingStart::Ordinal(payload.number_u64()?)),
             other => Err(Error::new(format!("unknown stream-listing start kind {other}"))),
         }
     }
@@ -1244,6 +1516,8 @@ mod tests {
             stream,
             sn: SnId::new(0),
             first_record: ORoff::new(first_record),
+            first_logical: OLoff::ZERO,
+            first_extent: OEoff::ZERO,
             stream_record_offset: SRoff::ZERO,
             records: SRoff::new(records),
             created: TimeSec::new(1_000_000),
@@ -1327,6 +1601,8 @@ mod tests {
             id: ExtentId::of_number(id).expect("an extent"),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(first_record),
+            first_logical: SLoff::new(first_record.saturating_mul(100)),
+            ordinal: id.saturating_sub(1),
             records: ERoff::new(records as u32),
             logical: if records == UNKNOWN {
                 ELoff::NONE
@@ -1340,6 +1616,7 @@ mod tests {
                 (EnId::new(0), DiskId::new(0)),
                 (EnId::new(2), DiskId::new(0)),
             ],
+            selected: None,
         }
     }
 

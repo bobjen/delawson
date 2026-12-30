@@ -33,7 +33,8 @@ use common::framing::Framing;
 use common::ids::StageId;
 use common::ids::{DiskId, DnId, EnId, ExtentId, SnId, StreamId};
 use common::info::{
-    AppendFlags, Batch, Described, Expecting, Shape, StreamDone, StreamName, UNKNOWN, Wanted,
+    AppendFlags, Batch, Described, Expecting, InfoRange, Shape, StreamDone, StreamName, UNKNOWN,
+    Wanted, read_batch_ranges, write_batch_ranges,
 };
 use common::logw;
 #[cfg(test)]
@@ -2864,6 +2865,8 @@ struct Spread {
     left: usize,
     asked: usize,
     want: Want,
+    /// Per-name ranges, kept in caller order while names are routed to DNs.
+    ranges: Vec<InfoRange>,
     limit: u64,
     got: Vec<Option<Slot>>,
     /// Set when a DN refused, so the whole batch fails rather than silently dropping the
@@ -3084,7 +3087,7 @@ impl FE {
     /// **Round two spends the slack**, if the first DN left any, on the summaries nearest
     /// the front — sized from the exact stream counts the summaries reported.
     fn batch(self: &Arc<Self>, process: &Arc<Process>, request: &Req, mut reply: Reply) {
-        let (names, want) = {
+        let (names, want, ranges) = {
             let (mut payload, rest) =
                 match structure(&request.args(), Op::BatchInfo, "a batch-object-info request") {
                     Ok(value) => value,
@@ -3122,6 +3125,10 @@ impl FE {
             } else {
                 Want::plain()
             };
+            let ranges = match read_batch_ranges(&mut payload, count, want.range) {
+                Ok(ranges) => ranges,
+                Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
+            };
             if let Err(e) = payload.done() {
                 return reply.send(Resp::error(Status::BadRequest, e.to_string()));
             }
@@ -3131,7 +3138,7 @@ impl FE {
                     "a batch-object-info request has trailing arguments",
                 ));
             }
-            (names, want)
+            (names, want, ranges)
         };
         let dns: Vec<String> =
             process.all_of(ServiceKind::Dn).iter().map(|dn| dn.to_string()).collect();
@@ -3158,6 +3165,7 @@ impl FE {
             left: asks.len(),
             asked: names.len(),
             want,
+            ranges,
             limit,
             got: vec![None; keep],
             failed: None,
@@ -3386,6 +3394,7 @@ fn plan(dns: &[String], owners: &[usize], want: Want, limit: u64) -> Vec<Ask> {
                     limit: at.len() as u64,
                     from: want.from,
                     expect: want.expect,
+                    range: InfoRange::full(),
                 }
             };
             Ask { dn: dns[*dn].clone(), at: at.clone(), want }
@@ -3400,6 +3409,10 @@ fn send(fe: &Arc<FE>, process: &Arc<Process>, spread: &Arc<Mutex<Spread>>, asks:
         held.names.clone()
     };
     for ask in asks {
+        let ranges: Vec<InfoRange> = {
+            let held = spread.lock().expect("spread");
+            ask.at.iter().map(|at| held.ranges[*at]).collect()
+        };
         let mut payload = StructWriter::new();
         payload.number_u64(ask.at.len() as u64);
         for at in &ask.at {
@@ -3407,6 +3420,9 @@ fn send(fe: &Arc<FE>, process: &Arc<Process>, spread: &Arc<Mutex<Spread>>, asks:
         }
         payload.flag(true);
         ask.want.write(&mut payload);
+        if ask.want.wants(Detail::Extents) {
+            write_batch_ranges(&ranges, &mut payload);
+        }
         let request = Req::new(Op::BatchInfo).structure(payload);
         let ask = Arc::new(ask);
         let (mine, onward, waiting) = (Arc::clone(fe), Arc::clone(process), Arc::clone(spread));
@@ -3770,6 +3786,8 @@ mod tests {
                     stream: StreamId::new(1),
                     sn: SnId::new(0),
                     first_record: ORoff::ZERO,
+                    first_logical: common::offset::OLoff::ZERO,
+                    first_extent: common::offset::OEoff::ZERO,
                     stream_record_offset: SRoff::ZERO,
                     records: SRoff::new(3),
                     created: TimeSec::new(1_000_000),

@@ -16,7 +16,7 @@
 //!   for ever — back-pressure that is really a livelock.
 
 use crate::ids::{ObjectId, RangeId};
-use crate::info::{Expecting, ObjectName};
+use crate::info::{Expecting, InfoRange, ObjectName};
 use crate::offset::{ECoff, ELoff, ERoff, OCoff, OLoff, ORoff};
 use crate::placement::Expansion;
 use crate::wire::Arg;
@@ -543,6 +543,8 @@ pub struct Want {
     /// What object the caller believes the path points at, or nothing if it has no opinion
     /// (§17.36).
     pub expect: Expecting,
+    /// The range within the object. A caller that gives no range gets `[0, MAX)`.
+    pub range: InfoRange,
 }
 
 impl Want {
@@ -563,7 +565,13 @@ impl Want {
             limit: 0,
             from: Start::Record(ORoff::ZERO),
             expect: Expecting::whatever(),
+            range: InfoRange::full(),
         }
+    }
+
+    pub fn in_range(mut self, range: InfoRange) -> Want {
+        self.range = range;
+        self.with(Detail::Extents)
     }
 
     pub fn with(mut self, detail: Detail) -> Want {
@@ -601,6 +609,7 @@ impl Want {
         payload.number_u64(self.expect.0.range.get());
         payload.number_u32(self.expect.0.object.get());
         payload.number_u64(self.expect.0.created.number());
+        self.range.write(payload);
     }
 
     pub fn read(payload: &mut StructReader<'_>) -> Result<Want> {
@@ -614,6 +623,7 @@ impl Want {
             object: ObjectId::of_number(payload.number_u32()? as u64)?,
             created: crate::time::TimeSec::new(payload.number_u64()?),
         });
+        let range = InfoRange::read(payload)?;
         let from = match kind {
             0 => Start::Record(ORoff::new(at)),
             1 => Start::RecordThen(ORoff::new(at), offset),
@@ -621,7 +631,7 @@ impl Want {
             other => return Err(Error::new(format!("no range start of kind {other}"))),
         };
         Self::supported_start(from)?;
-        let mut want = Want { detail, limit, from, expect };
+        let mut want = Want { detail, limit, from, expect, range };
         for one in Detail::ALL {
             if want.wants(*one) {
                 want.detail |= one.implies();

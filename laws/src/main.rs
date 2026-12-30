@@ -18,7 +18,8 @@ use common::config::{ClusterConfig, Messaging, ServiceKind};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, StreamId};
 use common::info::{
-    AppendFlags, Batch, Described, Expecting, ExtentRow, ObjectName, Shape, StreamRow, UNKNOWN,
+    AppendFlags, Batch, Described, Expecting, ExtentRow, InfoMetric, InfoRange, ObjectName, Shape,
+    StreamRow, UNKNOWN, write_batch_ranges,
 };
 #[cfg(test)]
 use common::offset::ELoff;
@@ -105,6 +106,44 @@ fn asking(want: &[Want1], limit: u64, from: u64) -> Want {
         asked = asked.with(one.detail());
     }
     asked
+}
+
+fn parse_info_range(value: &str) -> Result<InfoRange> {
+    if value == "-" {
+        return Ok(InfoRange::full());
+    }
+    let parts = value.split(':').collect::<Vec<_>>();
+    let [metric, start, length] = parts.as_slice() else {
+        return Err(Error::new(format!("--range takes METRIC:START:LENGTH or -, not {value}")));
+    };
+    let metric = match *metric {
+        "records" => InfoMetric::Records,
+        "logical" => InfoMetric::Logical,
+        "extents" => InfoMetric::Extents,
+        other => return Err(Error::new(format!("unknown ObjectInfo range metric {other:?}"))),
+    };
+    let parse = |name: &str, value: &str| {
+        value.parse::<u64>().map_err(|_| Error::new(format!("invalid {name} {value:?}")))
+    };
+    Ok(InfoRange {
+        metric,
+        start: parse("range start", start)?,
+        length: parse("range length", length)?,
+    })
+}
+
+fn parse_batch_info_ranges(paths: &[String], values: &[String]) -> Result<Vec<InfoRange>> {
+    if values.is_empty() {
+        return Ok(vec![InfoRange::full(); paths.len()]);
+    }
+    if paths.len() != values.len() {
+        return Err(Error::new(format!(
+            "BatchObjectInfo has {} paths but {} --range values",
+            paths.len(),
+            values.len()
+        )));
+    }
+    values.iter().map(|value| parse_info_range(value)).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -342,6 +381,10 @@ enum Cmd {
         /// Describe from this record onward, for an object too large to describe at once.
         #[arg(long, default_value_t = 0)]
         from: u64,
+        /// Select records, logical bytes, or extent ordinals as METRIC:START:LENGTH.
+        /// Omit for the full object; use - to explicitly request the full range with extents.
+        #[arg(long)]
+        range: Option<String>,
     },
     /// What several objects are, in one request. Names may belong to different DNs, and
     /// the answer says how many it covered and where to carry on (§9.1.3.12).
@@ -356,6 +399,9 @@ enum Cmd {
         limit: u64,
         #[arg(long, default_value_t = 0)]
         from: u64,
+        /// Per-path range as METRIC:START:LENGTH. Repeat once per path; use - for the full object.
+        #[arg(long)]
+        range: Vec<String>,
     },
     /// Create many objects, and time it. Paths are `<prefix><n>`.
     BenchCreate {
@@ -2133,13 +2179,25 @@ fn say(
                 ERoff::NONE => "still growing".to_string(),
                 n => format!("{n} records, {} stored", extent.length),
             };
+            let selected = extent.selected.map_or_else(String::new, |range| {
+                let metric = match range.metric {
+                    InfoMetric::Records => "records",
+                    InfoMetric::Logical => "logical bytes",
+                    InfoMetric::Extents => "extents",
+                };
+                format!(
+                    ", selected {metric} [{}, {})",
+                    range.start,
+                    range.start.saturating_add(range.length)
+                )
+            });
             // The whole name, since that is what a hint is built from (§8.1.1a-10).
             // ⚠️ As numbers, not as `{:?}` — a typed id's `Debug` is `DiskId(0)`, which is right
             // in a panic and noise in a listing.
             let disks: Vec<u16> = extent.disks.iter().map(|(_, disk)| disk.get()).collect();
             let ens: Vec<u64> = extent.disks.iter().map(|(en, _)| en.get()).collect();
             println!(
-                "    extent {} of SN{} made in second {}, from record {}, {held}, \
+                "    extent {} of SN{} made in second {}, from record {}, {held}{selected}, \
                  on disks {disks:?} at ENs {ens:?}",
                 extent.id,
                 extent.sn,
@@ -2600,8 +2658,11 @@ fn build(cmd: &Cmd) -> Result<Req> {
             payload.number_u64(*limit as u64);
             Req::new(Op::LogLines).structure(payload)
         }
-        Cmd::ObjectInfo { path, want, limit, from } => {
-            let asked = asking(want, *limit, *from);
+        Cmd::ObjectInfo { path, want, limit, from, range } => {
+            let mut asked = asking(want, *limit, *from);
+            if let Some(value) = range {
+                asked = asked.in_range(parse_info_range(value)?);
+            }
             let mut payload = common::StructWriter::new();
             payload.text(path);
             payload.flag(asked != Want::plain());
@@ -2610,8 +2671,12 @@ fn build(cmd: &Cmd) -> Result<Req> {
             }
             Req::new(Op::ObjectInfo).structure(payload)
         }
-        Cmd::BatchObjectInfo { paths, want, limit, from } => {
-            let asked = asking(want, *limit, *from);
+        Cmd::BatchObjectInfo { paths, want, limit, from, range } => {
+            let mut asked = asking(want, *limit, *from);
+            let ranges = parse_batch_info_ranges(paths, range)?;
+            if !range.is_empty() {
+                asked = asked.with(Detail::Extents);
+            }
             let mut payload = common::StructWriter::new();
             payload.number_u64(paths.len() as u64);
             for path in paths {
@@ -2620,6 +2685,9 @@ fn build(cmd: &Cmd) -> Result<Req> {
             payload.flag(asked != Want::plain());
             if asked != Want::plain() {
                 asked.write(&mut payload);
+            }
+            if asked.wants(Detail::Extents) {
+                write_batch_ranges(&ranges, &mut payload);
             }
             Req::new(Op::BatchInfo).structure(payload)
         }
@@ -2963,7 +3031,8 @@ mod tests {
     #[test]
     fn asking_for_nothing_is_the_request_that_predates_the_field() {
         assert_eq!(asking(&[], 0, 0), Want::plain());
-        let bare = Cmd::ObjectInfo { path: "/x".into(), want: Vec::new(), limit: 0, from: 0 };
+        let bare =
+            Cmd::ObjectInfo { path: "/x".into(), want: Vec::new(), limit: 0, from: 0, range: None };
         let request = build(&bare).expect("a request");
         let (mut payload, rest) =
             structure(&request.args(), Op::ObjectInfo, "an object-info request")
@@ -2977,8 +3046,13 @@ mod tests {
     /// And anything actually asked for does travel, in the four arguments `Want` defines.
     #[test]
     fn asking_for_something_sends_the_want_field() {
-        let asked =
-            Cmd::ObjectInfo { path: "/x".into(), want: vec![Want1::Instances], limit: 7, from: 3 };
+        let asked = Cmd::ObjectInfo {
+            path: "/x".into(),
+            want: vec![Want1::Instances],
+            limit: 7,
+            from: 3,
+            range: None,
+        };
         let request = build(&asked).expect("a request");
         let (mut payload, rest) =
             structure(&request.args(), Op::ObjectInfo, "an object-info request")

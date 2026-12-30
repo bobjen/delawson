@@ -9888,6 +9888,20 @@ impl SN {
                     )
                 }
             }
+            ListingStart::Ordinal(from) => {
+                let index = usize::try_from(from).unwrap_or(usize::MAX).min(refs.len());
+                if index < refs.len() {
+                    initial_cursor = refs
+                        .cursor_at_ordinal(index, |id| {
+                            let extent = extents.get(id.get() as usize).ok_or_else(|| {
+                                Error::new("stream reference names an unknown extent")
+                            })?;
+                            Ok((extent.records.number(), extent.logical.number()))
+                        })
+                        .expect("sealed extent ordinal is valid");
+                }
+                index
+            }
         };
         let total = refs.len() as u64 + u64::from(held.open.is_some());
         let sealed_end = first.saturating_add(room as usize).min(refs.len());
@@ -9914,6 +9928,8 @@ impl SN {
                 id: sealed.id,
                 created: sealed.created,
                 first_record: SRoff::new(cursor.record_number()),
+                first_logical: SLoff::new(cursor.logical_offset()),
+                ordinal: cursor.reference_ordinal() as u64,
                 records: sealed.records,
                 logical: sealed.logical,
                 length: sealed.compressed,
@@ -9922,6 +9938,7 @@ impl SN {
                 } else {
                     Vec::new()
                 },
+                selected: None,
             });
             if index + 1 < sealed_end {
                 let advanced = cursor
@@ -9950,6 +9967,8 @@ impl SN {
                 id: open.id,
                 created: open.created,
                 first_record: held.sealed_records,
+                first_logical: stream_totals(state, held).logical,
+                ordinal: refs.len() as u64,
                 records: ERoff::NONE,
                 logical: ELoff::NONE,
                 length: ECoff::NONE,
@@ -9958,6 +9977,7 @@ impl SN {
                 } else {
                     Vec::new()
                 },
+                selected: None,
             });
         }
 
