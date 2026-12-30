@@ -3692,8 +3692,7 @@ fn pick_disks(total_disks: usize, want: usize) -> Result<Vec<SnDiskId>> {
 }
 
 fn random_below(upper: f64) -> f64 {
-    assert!(upper > 0.0 && upper.is_finite());
-    RNG.with(|rng| rng.borrow_mut().next_double(upper))
+    RNG.with(|rng| rng.borrow_mut().next_double() * upper)
 }
 
 #[cfg(test)]
