@@ -19,7 +19,6 @@ use crate::time::TimeSec;
 use crate::wire::Arg;
 use crate::wire::{Op, StructReader, StructWriter, checked_vec, structure};
 use crate::{Error, Result};
-use std::collections::HashMap;
 
 /// An object as the DN describes it, at one of its streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,143 +219,6 @@ impl Described {
 /// At the top of the range rather than at zero, because zero is a count a stream can
 /// legitimately have — §8.1.6.3's rule, and #90 is what putting it at zero costs.
 pub const UNKNOWN: u64 = u64::MAX;
-
-/// Sentinel for an absent index in the compact ObjectInfo response tables.
-/// Every indexed table is limited to fewer than 2^16 entries, leaving u16::MAX
-/// available as a sentinel.
-pub const INDEX_NONE: u64 = u16::MAX as u64;
-
-fn compact_index(value: u64, what: &str) -> Result<u16> {
-    u16::try_from(value).map_err(|_| Error::new(format!("{what} exceeds the 16-bit index limit")))
-}
-
-fn compact_count(value: usize, what: &str) -> Result<u16> {
-    u16::try_from(value).map_err(|_| Error::new(format!("{what} has at least 2^16 entries")))
-}
-
-fn compact_table_len(value: u64, what: &str) -> Result<usize> {
-    if value > u64::from(u16::MAX) {
-        return Err(Error::new(format!("{what} has at least 2^16 entries")));
-    }
-    usize::try_from(value).map_err(|_| Error::new(format!("{what} count does not fit in memory")))
-}
-
-/// The coordinate space of an ObjectInfo range. Unlike a read budget, these ranges
-/// select metadata by the position of an extent reference in its containing object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum InfoMetric {
-    Records,
-    Logical,
-    Extents,
-}
-
-/// A half-open ObjectInfo range, `[start, start + length)`, in one coordinate space.
-/// Extent ranges count references, so they can select zero-length extents. Record and
-/// logical ranges naturally skip references that cover no records or bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InfoRange {
-    pub metric: InfoMetric,
-    pub start: u64,
-    pub length: u64,
-}
-
-impl InfoRange {
-    pub fn write(self, payload: &mut StructWriter) {
-        payload.number_u8(match self.metric {
-            InfoMetric::Records => 0,
-            InfoMetric::Logical => 1,
-            InfoMetric::Extents => 2,
-        });
-        payload.number_u64(self.start);
-        payload.number_u64(self.length);
-    }
-
-    pub fn read(payload: &mut StructReader<'_>) -> Result<InfoRange> {
-        let metric = match payload.number_u8()? {
-            0 => InfoMetric::Records,
-            1 => InfoMetric::Logical,
-            2 => InfoMetric::Extents,
-            other => return Err(Error::new(format!("no object-info metric of kind {other}"))),
-        };
-        Ok(InfoRange { metric, start: payload.number_u64()?, length: payload.number_u64()? })
-    }
-
-    pub fn end(self) -> u128 {
-        u128::from(self.start) + u128::from(self.length)
-    }
-
-    /// The portion of an extent's span covered by this request, expressed in the
-    /// selected coordinate space. A caller can use this to trim data after fetching
-    /// complete extents for caching. The returned bounds are half-open and use u128
-    /// so a range ending just beyond u64::MAX does not wrap or lose its last byte.
-    pub fn clip(
-        self,
-        ordinal: u64,
-        records: (u64, u64),
-        logical: (u64, u64),
-    ) -> Option<(u128, u128)> {
-        if self.length == 0 {
-            return None;
-        }
-        let (span_start, span_length) = match self.metric {
-            InfoMetric::Records => records,
-            InfoMetric::Logical => logical,
-            InfoMetric::Extents => (ordinal, 1),
-        };
-        if span_length == 0 {
-            return None;
-        }
-        let span_start = u128::from(span_start);
-        let span_end = span_start + u128::from(span_length);
-        let start = span_start.max(u128::from(self.start));
-        let end = span_end.min(self.end());
-        (start < end).then_some((start, end))
-    }
-
-    /// Whether an extent's span intersects this range. `ordinal` is its position in
-    /// the object's extent-reference sequence; the other spans are in the selected
-    /// coordinate space.
-    pub fn intersects(self, ordinal: usize, records: (u64, u64), logical: (u64, u64)) -> bool {
-        self.clip(ordinal as u64, records, logical).is_some()
-    }
-}
-
-/// Append per-name range overrides to a BatchInfo request. Omitting an all-`None`
-/// vector preserves the compact shared-want wire form used by ordinary batches.
-pub fn write_batch_ranges(ranges: &[Option<InfoRange>], payload: &mut StructWriter) {
-    if !ranges.iter().any(Option::is_some) {
-        return;
-    }
-    payload.number_u64(ranges.len() as u64);
-    for range in ranges {
-        payload.flag(range.is_some());
-        if let Some(range) = range {
-            range.write(payload);
-        }
-    }
-}
-
-/// Read optional per-name range overrides; absent means the common Want range for
-/// every name. The range count must match the name count to keep prefixes aligned.
-pub fn read_batch_ranges(
-    payload: &mut StructReader<'_>,
-    count: usize,
-    fallback: Option<InfoRange>,
-) -> Result<Vec<Option<InfoRange>>> {
-    if payload.remaining() == 0 {
-        return Ok(vec![fallback; count]);
-    }
-    let encoded = usize::try_from(payload.number_u64()?)
-        .map_err(|_| Error::new("batch range count does not fit in memory"))?;
-    if encoded != count {
-        return Err(Error::new(format!("batch has {count} names but {encoded} per-name ranges")));
-    }
-    let mut ranges = payload.checked_vec(encoded)?;
-    for _ in 0..encoded {
-        ranges.push(if payload.flag()? { Some(InfoRange::read(payload)?) } else { None });
-    }
-    Ok(ranges)
-}
 
 /// What an answer covered and what it did not tell you (§9.1.3.2).
 ///
@@ -776,10 +638,6 @@ pub struct StreamRow {
     pub sn: SnId,
     /// The object-local number of this stream's first record.
     pub first_record: ORoff,
-    /// The object's logical byte offset where this stream begins.
-    pub first_logical: OLoff,
-    /// The object's extent-reference ordinal where this stream begins.
-    pub first_extent: OEoff,
     /// The stream-local record corresponding to `first_record`. Usually zero;
     /// packed objects start at a record offset inside their shared stream.
     pub stream_record_offset: SRoff,
@@ -798,39 +656,15 @@ pub struct StreamRow {
 }
 
 impl StreamRow {
-    /// The extent's object-logical start. For a packed object the only extent is
-    /// shared with other objects; its object-relative start is zero, while the
-    /// permitted physical offset is `PackedSlice.extent_logical_offset`.
-    pub fn object_logical_start(&self, extent: &ExtentRow, packed: Option<PackedSlice>) -> OLoff {
-        if packed.is_some() {
-            return OLoff::ZERO;
-        }
-        self.first_logical.plus(OLoff::from_stream(extent.first_logical)).unwrap_or(OLoff::MAX)
-    }
-
-    /// The extent's object-wide reference ordinal. A packed small object has one
-    /// reference regardless of the shared stream's physical extent ordinal.
-    pub fn object_extent_ordinal(&self, extent: &ExtentRow, packed: Option<PackedSlice>) -> u64 {
-        if packed.is_some() {
-            0
-        } else if self.first_extent.is_none() {
-            UNKNOWN
-        } else {
-            self.first_extent.number().saturating_add(extent.ordinal)
-        }
-    }
-
     pub fn args(&self) -> Vec<Arg> {
         vec![self.arg()]
     }
 
     pub fn arg(&self) -> Arg {
-        let mut payload = StructWriter::with_capacity(8 * 8 + 3 * 4);
+        let mut payload = StructWriter::with_capacity(6 * 8 + 2 * 4);
         payload.stream_id(self.stream);
         payload.sn_id(self.sn);
         payload.oroff(self.first_record);
-        payload.oloff(self.first_logical);
-        payload.oeoff(self.first_extent);
         payload.sroff(self.stream_record_offset);
         payload.sroff(self.records);
         payload.time_sec(self.created);
@@ -847,8 +681,6 @@ impl StreamRow {
             stream: payload.stream_id()?,
             sn: payload.sn_id()?,
             first_record: payload.oroff()?,
-            first_logical: payload.oloff()?,
-            first_extent: payload.oeoff()?,
             stream_record_offset: payload.sroff()?,
             records: payload.sroff()?,
             created: payload.time_sec()?,
@@ -894,11 +726,6 @@ pub struct ExtentRow {
     /// Its first record within the stream, at every tier. Add the parent
     /// StreamRow.first_record only when an object-relative position is needed.
     pub first_record: SRoff,
-    /// Its first logical byte within the stream. ObjectInfo combines this with the
-    /// containing StreamRow's `first_logical` to locate it in the object.
-    pub first_logical: SLoff,
-    /// Its zero-based extent-reference ordinal within the stream.
-    pub ordinal: u64,
     /// Records in it, or `UNKNOWN` while it is the one being appended to — which is
     /// also what says it is not sealed.
     pub records: ERoff,
@@ -914,155 +741,11 @@ pub struct ExtentRow {
     pub length: ECoff,
     /// The disks holding its instances, primary first, each as `(EnId, DiskId)`.
     pub disks: Vec<(EnId, DiskId)>,
-    /// The exact portion of this extent selected by a bounded ObjectInfo request.
-    /// Logical and record offsets are extent-local; extent metric selections carry
-    /// the object-wide ordinal. This is separate from the full extent metadata so
-    /// callers can cache the extent while exposing only the authorized slice.
-    pub selected: Option<InfoRange>,
 }
 
 impl ExtentRow {
     pub fn sealed(&self) -> bool {
         self.records != ERoff::NONE
-    }
-
-    /// The exact bytes of this physical extent that belong to this object and a
-    /// logical-byte request. Returned offsets are extent-local, so a caller may
-    /// cache a wider block but must only expose this slice to the user. A packed
-    /// small object starts at its recorded offset inside the shared extent.
-    pub fn clip_logical_read(
-        &self,
-        stream: &StreamRow,
-        packed: Option<PackedSlice>,
-        range: InfoRange,
-    ) -> Option<(u64, u64)> {
-        if range.metric != InfoMetric::Logical {
-            return None;
-        }
-        let object_start = stream.object_logical_start(self, packed).number();
-        let object_length = match packed {
-            Some(slice) => slice.logical_length.number(),
-            None if self.logical.is_some() => u64::from(self.logical.get()),
-            None => return None,
-        };
-        let ordinal = stream.object_extent_ordinal(self, packed);
-        let (start, end) = range.clip(ordinal, (0, 0), (object_start, object_length))?;
-        let extent_start = packed.map_or(0, |slice| u64::from(slice.extent_logical_offset.get()));
-        Some((extent_start + (start - u128::from(object_start)) as u64, (end - start) as u64))
-    }
-
-    /// The exact extent-local selection represented by a bounded object range.
-    /// An open extent still reports its permitted start, with `UNKNOWN` length until
-    /// EN supplies the current block boundary.
-    pub fn selected_by(
-        &self,
-        stream: &StreamRow,
-        packed: Option<PackedSlice>,
-        range: InfoRange,
-    ) -> Option<InfoRange> {
-        let ordinal = stream.object_extent_ordinal(self, packed);
-        match range.metric {
-            InfoMetric::Logical => {
-                let (start, length) = if self.logical.is_none() && packed.is_none() {
-                    let extent_start = stream.object_logical_start(self, None).number();
-                    if range.length == 0 || range.end() <= u128::from(extent_start) {
-                        return None;
-                    }
-                    (range.start.max(extent_start).saturating_sub(extent_start), UNKNOWN)
-                } else {
-                    self.clip_logical_read(stream, packed, range)?
-                };
-                Some(InfoRange { metric: InfoMetric::Logical, start, length })
-            }
-            InfoMetric::Records => {
-                let first = if packed.is_some() {
-                    0
-                } else {
-                    stream.first_record.number().saturating_add(
-                        self.first_record
-                            .number()
-                            .saturating_sub(stream.stream_record_offset.number()),
-                    )
-                };
-                let records = match packed {
-                    Some(slice) => u64::from(slice.records.get()),
-                    None if self.records.is_none() => {
-                        if range.length == 0 || range.end() <= u128::from(first) {
-                            return None;
-                        }
-                        return Some(InfoRange {
-                            metric: InfoMetric::Records,
-                            start: range.start.max(first).saturating_sub(first),
-                            length: UNKNOWN,
-                        });
-                    }
-                    None => u64::from(self.records.get()),
-                };
-                let (start, end) = range.clip(ordinal, (first, records), (0, 0))?;
-                Some(InfoRange {
-                    metric: InfoMetric::Records,
-                    start: (start - u128::from(first)) as u64,
-                    length: (end - start) as u64,
-                })
-            }
-            InfoMetric::Extents => {
-                if ordinal == UNKNOWN {
-                    return None;
-                }
-                range.clip(ordinal, (0, 0), (0, 0))?;
-                Some(InfoRange { metric: InfoMetric::Extents, start: ordinal, length: 1 })
-            }
-        }
-    }
-
-    /// Whether this extent contributes data or a reference to an ObjectInfo range.
-    /// Open extents have unknown lengths, so any non-empty range reaching their
-    /// starting position includes them; an extent-number range can also select a
-    /// sealed zero-length extent.
-    pub fn intersects_object_range(
-        &self,
-        stream: &StreamRow,
-        packed: Option<PackedSlice>,
-        range: InfoRange,
-    ) -> bool {
-        let ordinal = stream.object_extent_ordinal(self, packed);
-        let record_start = if packed.is_some() {
-            0
-        } else {
-            stream.first_record.number().saturating_add(
-                self.first_record.number().saturating_sub(stream.stream_record_offset.number()),
-            )
-        };
-        let logical_start = stream.object_logical_start(self, packed).number();
-        match range.metric {
-            InfoMetric::Records => match packed {
-                Some(slice) => range.intersects(
-                    ordinal as usize,
-                    (0, slice.records.number()),
-                    (logical_start, 0),
-                ),
-                None if self.records.is_none() => range.end() > u128::from(record_start),
-                None => range.intersects(
-                    ordinal as usize,
-                    (record_start, self.records.number()),
-                    (logical_start, 0),
-                ),
-            },
-            InfoMetric::Logical => match packed {
-                Some(slice) => range.intersects(
-                    ordinal as usize,
-                    (0, 0),
-                    (logical_start, slice.logical_length.number()),
-                ),
-                None if self.logical.is_none() => range.end() > u128::from(logical_start),
-                None => range.intersects(
-                    ordinal as usize,
-                    (0, 0),
-                    (logical_start, u64::from(self.logical.get())),
-                ),
-            },
-            InfoMetric::Extents => range.intersects(ordinal as usize, (0, 0), (0, 0)),
-        }
     }
 
     pub fn args(&self) -> Vec<Arg> {
@@ -1071,8 +754,6 @@ impl ExtentRow {
         payload.extent_id(self.id);
         payload.time_sec(self.created);
         payload.sroff(self.first_record);
-        payload.sloff(self.first_logical);
-        payload.number_u64(self.ordinal);
         payload.eroff(self.records);
         payload.eloff(self.logical);
         payload.ecoff(self.length);
@@ -1080,16 +761,6 @@ impl ExtentRow {
         for (en, disk) in &self.disks {
             payload.en_id(*en);
             payload.disk_id(*disk);
-        }
-        payload.flag(self.selected.is_some());
-        if let Some(selected) = self.selected {
-            payload.number_u8(match selected.metric {
-                InfoMetric::Records => 0,
-                InfoMetric::Logical => 1,
-                InfoMetric::Extents => 2,
-            });
-            payload.number_u64(selected.start);
-            payload.number_u64(selected.length);
         }
         vec![payload.finish(Op::ExtentRowResp)]
     }
@@ -1100,8 +771,6 @@ impl ExtentRow {
         let id = payload.extent_id()?;
         let created = payload.time_sec()?;
         let first_record = payload.sroff()?;
-        let first_logical = payload.sloff()?;
-        let ordinal = payload.number_u64()?;
         let records = payload.eroff()?;
         let logical = payload.eloff()?;
         let length = payload.ecoff()?;
@@ -1110,34 +779,8 @@ impl ExtentRow {
         for _ in 0..count {
             disks.push((payload.en_id()?, payload.disk_id()?));
         }
-        let selected = if payload.flag()? {
-            let metric = match payload.number_u8()? {
-                0 => InfoMetric::Records,
-                1 => InfoMetric::Logical,
-                2 => InfoMetric::Extents,
-                other => return Err(Error::new(format!("no object-info metric of kind {other}"))),
-            };
-            Some(InfoRange { metric, start: payload.number_u64()?, length: payload.number_u64()? })
-        } else {
-            None
-        };
         payload.done()?;
-        Ok((
-            ExtentRow {
-                sn,
-                id,
-                created,
-                first_record,
-                first_logical,
-                ordinal,
-                records,
-                logical,
-                length,
-                disks,
-                selected,
-            },
-            rest,
-        ))
+        Ok((ExtentRow { sn, id, created, first_record, records, logical, length, disks }, rest))
     }
 
     pub fn some_of_args(args: &[Arg], given: u64) -> Result<(Vec<ExtentRow>, &[Arg])> {
@@ -1305,13 +948,10 @@ pub struct Listing {
 }
 
 /// A start position for listing one stream's extents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListingStart {
     Record(SRoff),
     Logical(SLoff),
-    /// Zero-based extent-reference position. This is useful for extent-number
-    /// range queries and skips record/logical search when only references matter.
-    Ordinal(u64),
 }
 
 impl ListingStart {
@@ -1325,10 +965,6 @@ impl ListingStart {
                 payload.number_u8(1);
                 payload.sloff(offset);
             }
-            ListingStart::Ordinal(ordinal) => {
-                payload.number_u8(2);
-                payload.number_u64(ordinal);
-            }
         }
     }
 
@@ -1336,7 +972,6 @@ impl ListingStart {
         match payload.number_u8()? {
             0 => Ok(ListingStart::Record(payload.sroff()?)),
             1 => Ok(ListingStart::Logical(payload.sloff()?)),
-            2 => Ok(ListingStart::Ordinal(payload.number_u64()?)),
             other => Err(Error::new(format!("unknown stream-listing start kind {other}"))),
         }
     }
@@ -1372,909 +1007,6 @@ impl Listing {
         }
         Ok(Listing { limit, instances, at })
     }
-}
-
-/// One stream-local interval requested by a batch range lookup. The optional end is
-/// exclusive; `None` means the current end of the stream. Different metrics are
-/// resolved to extent ordinals by the SN before any ranges are sorted or merged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentRangeQuery {
-    pub id: u64,
-    pub name: StreamName,
-    pub start: ListingStart,
-    pub end: Option<ListingStart>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtentRangeRequest {
-    pub limit: u64,
-    pub instances: bool,
-    pub at: Vec<ExtentRangeQuery>,
-}
-
-impl ExtentRangeRequest {
-    pub fn write_payload(&self, payload: &mut StructWriter) {
-        payload.number_u64(self.limit);
-        payload.flag(self.instances);
-        payload.number_u32(self.at.len() as u32);
-        for query in &self.at {
-            payload.number_u64(query.id);
-            payload.number_u64(query.name.range.get());
-            payload.number_u32(query.name.stream.get());
-            payload.number_u64(query.name.created.number());
-            query.start.write(payload);
-            payload.flag(query.end.is_some());
-            if let Some(end) = query.end {
-                end.write(payload);
-            }
-        }
-    }
-
-    pub fn read_payload(payload: &mut StructReader<'_>) -> Result<Self> {
-        let limit = payload.number_u64()?;
-        let instances = payload.flag()?;
-        let count = payload.number_u32()?;
-        let mut at = payload.checked_vec(count)?;
-        for _ in 0..count {
-            let id = payload.number_u64()?;
-            let name = StreamName {
-                range: RangeId::new(payload.number_u64()?),
-                stream: StreamId::new(payload.number_u32()?),
-                created: TimeSec::new(payload.number_u64()?),
-            };
-            let start = ListingStart::read(payload)?;
-            let end = if payload.flag()? { Some(ListingStart::read(payload)?) } else { None };
-            if end.is_some_and(|end| std::mem::discriminant(&end) != std::mem::discriminant(&start))
-            {
-                return Err(Error::new("extent range endpoints use different metrics"));
-            }
-            at.push(ExtentRangeQuery { id, name, start, end });
-        }
-        Ok(Self { limit, instances, at })
-    }
-}
-
-/// A point in a stream range's extent slice. `extent` is relative to that slice;
-/// `offset` is one extent-local record or logical position. For extent-number
-/// ranges, it has no offset and `extent` is the boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentPoint {
-    /// Index into the range's extent-reference slice. The end point may equal
-    /// the reference count to represent the exclusive end of an extent range.
-    pub extent: u16,
-    pub offset: ExtentOffset,
-}
-
-impl Default for ExtentPoint {
-    fn default() -> Self {
-        Self { extent: 0, offset: ExtentOffset::None }
-    }
-}
-
-/// One extent-local position, retaining its four-byte coordinate-space type.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ExtentOffset {
-    Record(ERoff),
-    Logical(ELoff),
-    #[default]
-    None,
-}
-
-impl ExtentOffset {
-    fn wire_value(self, metric: InfoMetric) -> Result<u32> {
-        match (metric, self) {
-            (InfoMetric::Records, Self::Record(offset)) => Ok(offset.get()),
-            (InfoMetric::Logical, Self::Logical(offset)) => Ok(offset.get()),
-            (_, Self::None) => Ok(0),
-            _ => Err(Error::new("extent-local offset type does not match its metric")),
-        }
-    }
-
-    fn from_wire(metric: InfoMetric, value: u32) -> Self {
-        match metric {
-            InfoMetric::Records => Self::Record(ERoff::new(value)),
-            InfoMetric::Logical => Self::Logical(ELoff::new(value)),
-            InfoMetric::Extents => Self::None,
-        }
-    }
-
-    pub fn is_nonzero(self) -> bool {
-        match self {
-            Self::Record(offset) => offset.get() != 0,
-            Self::Logical(offset) => offset.get() != 0,
-            Self::None => false,
-        }
-    }
-}
-
-/// Metadata shared by every reference to one `(StreamId, ExtentId)` in a result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtentInfo {
-    pub id: ExtentId,
-    pub created: TimeSec,
-    pub records: ERoff,
-    pub logical: ELoff,
-    pub length: ECoff,
-    pub disks: Vec<(EnId, DiskId)>,
-}
-
-impl ExtentInfo {
-    fn arg(&self) -> Arg {
-        let mut payload = StructWriter::new();
-        payload.extent_id(self.id);
-        payload.time_sec(self.created);
-        payload.eroff(self.records);
-        payload.eloff(self.logical);
-        payload.ecoff(self.length);
-        payload.number_u32(self.disks.len() as u32);
-        for (en, disk) in &self.disks {
-            payload.en_id(*en);
-            payload.disk_id(*disk);
-        }
-        payload.finish(Op::ExtentInfoResp)
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) = structure(args, Op::ExtentInfoResp, "an extent info")?;
-        let id = payload.extent_id()?;
-        let created = payload.time_sec()?;
-        let records = payload.eroff()?;
-        let logical = payload.eloff()?;
-        let length = payload.ecoff()?;
-        let count = payload.number_u32()?;
-        let mut disks = payload.checked_vec(count)?;
-        for _ in 0..count {
-            disks.push((payload.en_id()?, payload.disk_id()?));
-        }
-        payload.done()?;
-        Ok((ExtentInfo { id, created, records, logical, length, disks }, rest))
-    }
-}
-
-/// One occurrence of an extent info in a stream. Repeated extent IDs use the same
-/// ExtentInfo row and distinct reference rows, preserving their stream positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentReference {
-    pub extent_info: u64,
-    pub first_record: SRoff,
-    pub first_logical: SLoff,
-    pub ordinal: u64,
-}
-
-impl ExtentReference {
-    fn arg(self) -> Result<Arg> {
-        let mut payload = StructWriter::new();
-        payload.number_u16(compact_index(self.extent_info, "extent-info index")?);
-        Ok(payload.finish(Op::ExtentReferenceResp))
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) = structure(args, Op::ExtentReferenceResp, "an extent reference")?;
-        let reference = Self {
-            extent_info: u64::from(payload.number_u16()?),
-            first_record: SRoff::ZERO,
-            first_logical: SLoff::ZERO,
-            ordinal: 0,
-        };
-        payload.done()?;
-        Ok((reference, rest))
-    }
-}
-
-/// A coalesced extent-reference run. Stream and reference indexes are implicit in
-/// the ordered stream/range tables. The bases plus extent totals reconstruct each
-/// reference's stream-local record and logical position. The wire carries only the
-/// bases, ordinal, reference count, and a continuation bit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamExtentRange {
-    pub stream: u64,
-    pub first_ordinal: u64,
-    pub first_reference: u64,
-    pub references: u64,
-    /// The stream-local position of the first reference in each metric.
-    pub first_record: SRoff,
-    pub first_logical: SLoff,
-    /// The next stream-local extent ordinal, or `UNKNOWN` when this range is complete.
-    pub next_ordinal: u64,
-    /// The stream-local record at `next_ordinal`, or `NONE` when complete.
-    pub next_record: SRoff,
-}
-
-impl StreamExtentRange {
-    fn arg(self) -> Result<Arg> {
-        let mut payload = StructWriter::new();
-        payload.number_u64(self.first_ordinal);
-        payload.number_u16(compact_index(self.references, "reference count")?);
-        payload.sroff(self.first_record);
-        payload.sloff(self.first_logical);
-        payload.flag(self.next_ordinal != UNKNOWN);
-        Ok(payload.finish(Op::StreamExtentRangeResp))
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) =
-            structure(args, Op::StreamExtentRangeResp, "a stream extent range")?;
-        let first_ordinal = payload.number_u64()?;
-        let references = u64::from(payload.number_u16()?);
-        let first_record = payload.sroff()?;
-        let first_logical = payload.sloff()?;
-        let has_more = payload.flag()?;
-        let next_ordinal = if has_more {
-            first_ordinal
-                .checked_add(references)
-                .ok_or_else(|| Error::new("extent-range continuation ordinal overflows"))?
-        } else {
-            UNKNOWN
-        };
-        let row = Self {
-            stream: INDEX_NONE,
-            first_ordinal,
-            first_reference: 0,
-            references,
-            first_record,
-            first_logical,
-            next_ordinal,
-            next_record: SRoff::NONE,
-        };
-        payload.done()?;
-        Ok((row, rest))
-    }
-}
-
-/// Stream metadata shared by all of its coalesced ranges in one response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentRangeStream {
-    pub name: StreamName,
-    pub sn: SnId,
-    pub totals: Totals,
-    /// This stream owns the half-open range-index interval `[first_range, end_range)`.
-    pub first_range: u64,
-    pub end_range: u64,
-}
-
-impl ExtentRangeStream {
-    fn arg(self) -> Result<Arg> {
-        let mut payload = StructWriter::new();
-        payload.range_id(self.name.range);
-        payload.stream_id(self.name.stream);
-        payload.time_sec(self.name.created);
-        payload.sn_id(self.sn);
-        payload.extent_id(self.totals.extents);
-        payload.sloff(self.totals.logical);
-        payload.scoff(self.totals.compressed);
-        payload.number_u16(compact_index(self.first_range, "first range index")?);
-        payload.number_u16(compact_index(self.end_range, "end range index")?);
-        Ok(payload.finish(Op::ExtentRangeStreamResp))
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) =
-            structure(args, Op::ExtentRangeStreamResp, "an extent-range stream")?;
-        let row = Self {
-            name: StreamName {
-                range: payload.range_id()?,
-                stream: payload.stream_id()?,
-                created: payload.time_sec()?,
-            },
-            sn: payload.sn_id()?,
-            totals: Totals {
-                extents: payload.extent_id()?,
-                logical: payload.sloff()?,
-                compressed: payload.scoff()?,
-            },
-            first_range: u64::from(payload.number_u16()?),
-            end_range: u64::from(payload.number_u16()?),
-        };
-        payload.done()?;
-        if row.end_range < row.first_range {
-            return Err(Error::new("extent-range stream has reversed range bounds"));
-        }
-        Ok((row, rest))
-    }
-}
-
-/// How one original request is clipped inside a coalesced stream extent range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentRangeMatch {
-    pub query: u64,
-    pub stream_range: u64,
-    pub metric: InfoMetric,
-    pub start: ExtentPoint,
-    pub end: ExtentPoint,
-}
-
-impl ExtentRangeMatch {
-    fn arg(self) -> Result<Arg> {
-        let mut payload = StructWriter::new();
-        payload.number_u16(compact_index(self.query, "range-query index")?);
-        payload.number_u16(compact_index(self.stream_range, "stream-range index")?);
-        payload.number_u8(match self.metric {
-            InfoMetric::Records => 0,
-            InfoMetric::Logical => 1,
-            InfoMetric::Extents => 2,
-        });
-        payload.number_u16(self.start.extent);
-        payload.number_u32(self.start.offset.wire_value(self.metric)?);
-        payload.number_u16(self.end.extent);
-        payload.number_u32(self.end.offset.wire_value(self.metric)?);
-        Ok(payload.finish(Op::ExtentRangeMatchResp))
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) =
-            structure(args, Op::ExtentRangeMatchResp, "an extent range mapping")?;
-        let query = u64::from(payload.number_u16()?);
-        let stream_range = u64::from(payload.number_u16()?);
-        let metric = match payload.number_u8()? {
-            0 => InfoMetric::Records,
-            1 => InfoMetric::Logical,
-            2 => InfoMetric::Extents,
-            other => return Err(Error::new(format!("no object-info metric of kind {other}"))),
-        };
-        let start = ExtentPoint {
-            extent: payload.number_u16()?,
-            offset: ExtentOffset::from_wire(metric, payload.number_u32()?),
-        };
-        let end = ExtentPoint {
-            extent: payload.number_u16()?,
-            offset: ExtentOffset::from_wire(metric, payload.number_u32()?),
-        };
-        payload.done()?;
-        Ok((ExtentRangeMatch { query, stream_range, metric, start, end }, rest))
-    }
-}
-
-/// A repeated DN/framing pair shared by object rows in one batch response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ObjectRangeContext {
-    dn: DnId,
-    framing: Framing,
-}
-
-impl ObjectRangeContext {
-    fn key(self) -> (DnId, u8, u32) {
-        let (kind, width) = self.framing.wire();
-        (self.dn, kind, width)
-    }
-
-    fn arg(self) -> Arg {
-        let mut payload = StructWriter::new();
-        payload.dn_id(self.dn);
-        let (kind, width) = self.framing.wire();
-        payload.number_u8(kind);
-        payload.number_u32(width);
-        payload.finish(Op::ObjectRangeContextResp)
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) =
-            structure(args, Op::ObjectRangeContextResp, "an object-range context")?;
-        let dn = payload.dn_id()?;
-        let framing = Framing::of_wire(payload.number_u8()?, payload.number_u32()?)?;
-        payload.done()?;
-        Ok((Self { dn, framing }, rest))
-    }
-}
-
-/// The per-object fields that are not recoverable from a ranged extent description.
-/// Stream identity and object-relative positions are carried by the shared tables
-/// and user-range segments instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjectRangeInfo {
-    pub object: ObjectName,
-    pub dn: DnId,
-    /// Whether the object is addressed by keys rather than record numbers.
-    pub keyed: bool,
-    pub framing: Framing,
-}
-
-impl ObjectRangeInfo {
-    const PRESENT: u8 = 1 << 0;
-    const KEYED: u8 = 1 << 1;
-    const INLINE_CONTEXT: u8 = 1 << 2;
-
-    fn arg(self, context_index: Option<u16>) -> Arg {
-        let mut payload = StructWriter::new();
-        let flags = Self::PRESENT
-            | (u8::from(self.keyed) * Self::KEYED)
-            | (u8::from(context_index.is_none()) * Self::INLINE_CONTEXT);
-        payload.number_u8(flags);
-        payload.range_id(self.object.range);
-        payload.object_id(self.object.object);
-        payload.time_sec(self.object.created);
-        if let Some(index) = context_index {
-            payload.number_u16(index);
-        } else {
-            payload.dn_id(self.dn);
-            let (kind, width) = self.framing.wire();
-            payload.number_u8(kind);
-            payload.number_u32(width);
-        }
-        payload.finish(Op::ObjectRangeInfoResp)
-    }
-
-    fn missing_arg() -> Arg {
-        let mut payload = StructWriter::new();
-        payload.number_u8(0);
-        payload.finish(Op::ObjectRangeInfoResp)
-    }
-
-    fn of_args<'a>(
-        args: &'a [Arg],
-        contexts: &[ObjectRangeContext],
-    ) -> Result<(Option<Self>, &'a [Arg])> {
-        let (mut payload, rest) = structure(args, Op::ObjectRangeInfoResp, "an object range info")?;
-        let flags = payload.number_u8()?;
-        if flags & !(Self::PRESENT | Self::KEYED | Self::INLINE_CONTEXT) != 0 {
-            return Err(Error::new("object range info has unknown flags"));
-        }
-        let row = if flags & Self::PRESENT != 0 {
-            let object = ObjectName {
-                range: payload.range_id()?,
-                object: payload.object_id()?,
-                created: payload.time_sec()?,
-            };
-            if object.object.is_none() {
-                return Err(Error::new("present object range info has no object name"));
-            }
-            let (dn, framing) = if flags & Self::INLINE_CONTEXT != 0 {
-                (payload.dn_id()?, Framing::of_wire(payload.number_u8()?, payload.number_u32()?)?)
-            } else {
-                let index = usize::from(payload.number_u16()?);
-                let context = contexts
-                    .get(index)
-                    .ok_or_else(|| Error::new("object range info names an unknown context"))?;
-                (context.dn, context.framing)
-            };
-            Some(Self { object, dn, keyed: flags & Self::KEYED != 0, framing })
-        } else {
-            if flags != 0 {
-                return Err(Error::new("missing object range info has flags set"));
-            }
-            None
-        };
-        payload.done()?;
-        Ok((row, rest))
-    }
-}
-
-/// The SN's deduplicated answer: coalesced stream slices, one row per extent
-/// reference in those slices, and original-query boundaries into each slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtentRangeSet {
-    pub streams: Vec<ExtentRangeStream>,
-    pub ranges: Vec<StreamExtentRange>,
-    pub matches: Vec<ExtentRangeMatch>,
-    pub extent_infos: Vec<ExtentInfo>,
-    pub references: Vec<ExtentReference>,
-}
-
-/// Non-derivable per-object fields plus shared tables and ordered segments for ranged
-/// batch info. The batch request order is preserved in `objects` and `user_ranges`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchObjectInfoRanges {
-    pub objects: Vec<Option<ObjectRangeInfo>>,
-    pub user_ranges: Vec<u64>,
-    pub segments: Vec<UserRangeSegment>,
-    pub tables: ExtentRangeSet,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserRangeStart {
-    pub range: u64,
-    /// Reference position within the range's extent-reference slice.
-    pub extent: u64,
-    /// The metric's extent-local offset, as an `ERoff` or `ELoff`.
-    pub offset: ExtentOffset,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserRangeEnd {
-    /// Reference position within the range's extent-reference slice.
-    pub extent: u64,
-    pub offset: ExtentOffset,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserRangeSegment {
-    pub metric: InfoMetric,
-    /// The following segment for this request is the next array entry.
-    pub has_next: bool,
-    pub start: UserRangeStart,
-    pub end: UserRangeEnd,
-}
-
-impl UserRangeSegment {
-    const HAS_NEXT: u8 = 1 << 7;
-
-    fn arg(self) -> Result<Arg> {
-        let mut payload = StructWriter::new();
-        let metric = match self.metric {
-            InfoMetric::Records => 0,
-            InfoMetric::Logical => 1,
-            InfoMetric::Extents => 2,
-        };
-        payload.number_u8(metric | (u8::from(self.has_next) * Self::HAS_NEXT));
-        payload.number_u16(compact_index(self.start.range, "user-range extent-range index")?);
-        payload.number_u16(compact_index(self.start.extent, "user-range start extent index")?);
-        payload.number_u32(self.start.offset.wire_value(self.metric)?);
-        payload.number_u16(compact_index(self.end.extent, "user-range end extent index")?);
-        payload.number_u32(self.end.offset.wire_value(self.metric)?);
-        Ok(payload.finish(Op::UserRangeSegmentResp))
-    }
-
-    fn of_args(args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) =
-            structure(args, Op::UserRangeSegmentResp, "a user-range segment")?;
-        let flags = payload.number_u8()?;
-        if flags & !(Self::HAS_NEXT | 0b11) != 0 {
-            return Err(Error::new("user-range segment has unknown flags"));
-        }
-        let metric = match flags & !Self::HAS_NEXT {
-            0 => InfoMetric::Records,
-            1 => InfoMetric::Logical,
-            2 => InfoMetric::Extents,
-            other => return Err(Error::new(format!("no user-range metric of kind {other}"))),
-        };
-        let segment = Self {
-            metric,
-            has_next: flags & Self::HAS_NEXT != 0,
-            start: UserRangeStart {
-                range: u64::from(payload.number_u16()?),
-                extent: u64::from(payload.number_u16()?),
-                offset: ExtentOffset::from_wire(metric, payload.number_u32()?),
-            },
-            end: UserRangeEnd {
-                extent: u64::from(payload.number_u16()?),
-                offset: ExtentOffset::from_wire(metric, payload.number_u32()?),
-            },
-        };
-        payload.done()?;
-        Ok((segment, rest))
-    }
-}
-
-impl BatchObjectInfoRanges {
-    fn contexts(&self) -> (Vec<ObjectRangeContext>, HashMap<(DnId, u8, u32), u16>) {
-        let mut counts = HashMap::new();
-        for row in self.objects.iter().flatten() {
-            let key = ObjectRangeContext { dn: row.dn, framing: row.framing }.key();
-            *counts.entry(key).or_insert(0usize) += 1;
-        }
-        let mut contexts = Vec::new();
-        let mut indexes = HashMap::new();
-        for row in self.objects.iter().flatten() {
-            let context = ObjectRangeContext { dn: row.dn, framing: row.framing };
-            let key = context.key();
-            if counts.get(&key).copied().unwrap_or_default() < 2 || indexes.contains_key(&key) {
-                continue;
-            }
-            // Keep u16::MAX available for the user-range head sentinel.
-            if contexts.len() == usize::from(u16::MAX) {
-                break;
-            }
-            let index = contexts.len() as u16;
-            contexts.push(context);
-            indexes.insert(key, index);
-        }
-        (contexts, indexes)
-    }
-
-    fn validate_segments(&self) -> Result<()> {
-        if self.objects.len() != self.user_ranges.len() {
-            return Err(Error::new("object rows and user-range heads have different lengths"));
-        }
-        let mut expected = 0usize;
-        for (object, &head) in self.objects.iter().zip(&self.user_ranges) {
-            if head == INDEX_NONE {
-                continue;
-            }
-            let head_index = usize::try_from(head)
-                .map_err(|_| Error::new("user-range head index does not fit"))?;
-            if object.is_none() || head_index != expected || head_index >= self.segments.len() {
-                return Err(Error::new("user-range head has no object or segment"));
-            }
-            let mut at = head_index;
-            loop {
-                let segment = self
-                    .segments
-                    .get(at)
-                    .ok_or_else(|| Error::new("user-range segment successor is out of bounds"))?;
-                if segment.has_next {
-                    at += 1;
-                } else {
-                    expected = at + 1;
-                    break;
-                }
-            }
-        }
-        if expected != self.segments.len() {
-            return Err(Error::new("user-range segment is not linked from a request"));
-        }
-        Ok(())
-    }
-
-    pub fn args(&self) -> Result<Vec<Arg>> {
-        if self.segments.len() > usize::from(u16::MAX) {
-            return Err(Error::new("user-range segment table has at least 2^16 entries"));
-        }
-        self.validate_segments()?;
-        let (contexts, context_indexes) = self.contexts();
-        let context_count = compact_count(contexts.len(), "object-range context table")?;
-        let mut header = StructWriter::new();
-        header.number_u64(self.objects.len() as u64);
-        header.number_u16(compact_count(self.segments.len(), "user-range segment table")?);
-        header.number_u16(context_count);
-        let mut args = vec![header.finish(Op::BatchObjectInfoRangesResp)];
-        args.extend(contexts.iter().copied().map(ObjectRangeContext::arg));
-        for object in &self.objects {
-            args.push(object.map_or_else(ObjectRangeInfo::missing_arg, |row| {
-                let key = ObjectRangeContext { dn: row.dn, framing: row.framing }.key();
-                row.arg(context_indexes.get(&key).copied())
-            }));
-        }
-        for first in &self.user_ranges {
-            let mut payload = StructWriter::new();
-            payload.number_u16(compact_index(*first, "user-range head index")?);
-            args.push(payload.finish(Op::UserRangeHeadResp));
-        }
-        for segment in &self.segments {
-            args.push(segment.arg()?);
-        }
-        args.extend(self.tables.args()?);
-        Ok(args)
-    }
-
-    pub fn of_args(mut args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut header, rest) =
-            structure(args, Op::BatchObjectInfoRangesResp, "batch object-info ranges")?;
-        args = rest;
-        let object_count = header.number_u64()?;
-        let segment_count = u64::from(header.number_u16()?);
-        let context_count = u64::from(header.number_u16()?);
-        header.done()?;
-
-        let mut contexts = checked_vec(context_count, args.len())?;
-        for _ in 0..context_count {
-            let (context, rest) = ObjectRangeContext::of_args(args)?;
-            contexts.push(context);
-            args = rest;
-        }
-
-        let mut objects = checked_vec(object_count, args.len())?;
-        for _ in 0..object_count {
-            let (object, rest) = ObjectRangeInfo::of_args(args, &contexts)?;
-            objects.push(object);
-            args = rest;
-        }
-        let mut user_ranges = checked_vec(object_count, args.len())?;
-        for _ in 0..object_count {
-            let (mut payload, rest) = structure(args, Op::UserRangeHeadResp, "a user-range head")?;
-            user_ranges.push(u64::from(payload.number_u16()?));
-            payload.done()?;
-            args = rest;
-        }
-        let mut segments = checked_vec(segment_count, args.len())?;
-        for _ in 0..segment_count {
-            let (segment, rest) = UserRangeSegment::of_args(args)?;
-            segments.push(segment);
-            args = rest;
-        }
-        let (tables, rest) = ExtentRangeSet::of_args(args)?;
-        let result = BatchObjectInfoRanges { objects, user_ranges, segments, tables };
-        result.validate_segments()?;
-        for segment in &result.segments {
-            let range_index = usize::try_from(segment.start.range)
-                .map_err(|_| Error::new("user-range range index does not fit"))?;
-            let range = result
-                .tables
-                .ranges
-                .get(range_index)
-                .ok_or_else(|| Error::new("user range names an unknown range"))?;
-            let stream = result
-                .tables
-                .streams
-                .get(range.stream as usize)
-                .ok_or_else(|| Error::new("user range names an unknown stream"))?;
-            if segment.start.range < stream.first_range
-                || segment.start.range >= stream.end_range
-                || segment.start.extent >= range.references
-                || segment.end.extent > range.references
-            {
-                return Err(Error::new("user-range segment has invalid bounds"));
-            }
-        }
-        Ok((result, rest))
-    }
-}
-
-impl ExtentRangeSet {
-    pub fn args(&self) -> Result<Vec<Arg>> {
-        for (what, len) in [
-            ("stream table", self.streams.len()),
-            ("extent-range table", self.ranges.len()),
-            ("extent-info table", self.extent_infos.len()),
-            ("extent-reference table", self.references.len()),
-            ("extent-range match table", self.matches.len()),
-        ] {
-            if len > usize::from(u16::MAX) {
-                return Err(Error::new(format!("{what} has at least 2^16 entries")));
-            }
-        }
-        let mut payload = StructWriter::new();
-        payload.number_u16(compact_count(self.streams.len(), "stream table")?);
-        payload.number_u16(compact_count(self.ranges.len(), "extent-range table")?);
-        payload.number_u16(compact_count(self.matches.len(), "extent-range match table")?);
-        payload.number_u16(compact_count(self.extent_infos.len(), "extent-info table")?);
-        payload.number_u16(compact_count(self.references.len(), "extent-reference table")?);
-        let mut args = vec![payload.finish(Op::ExtentRangeSetResp)];
-        for stream in &self.streams {
-            args.push(stream.arg()?);
-        }
-        for range in &self.ranges {
-            args.push(range.arg()?);
-        }
-        for matched in &self.matches {
-            args.push(matched.arg()?);
-        }
-        args.extend(self.extent_infos.iter().map(ExtentInfo::arg));
-        for reference in &self.references {
-            args.push(reference.arg()?);
-        }
-        Ok(args)
-    }
-
-    pub fn of_args(mut args: &[Arg]) -> Result<(Self, &[Arg])> {
-        let (mut payload, rest) = structure(args, Op::ExtentRangeSetResp, "an extent range set")?;
-        args = rest;
-        let streams = u64::from(payload.number_u16()?);
-        let ranges = u64::from(payload.number_u16()?);
-        let matches = u64::from(payload.number_u16()?);
-        let extent_infos = u64::from(payload.number_u16()?);
-        let references = u64::from(payload.number_u16()?);
-        payload.done()?;
-        compact_table_len(streams, "stream table")?;
-        compact_table_len(ranges, "extent-range table")?;
-        compact_table_len(matches, "extent-range match table")?;
-        compact_table_len(extent_infos, "extent-info table")?;
-        compact_table_len(references, "extent-reference table")?;
-        let (streams, rest) = extent_range_streams(args, streams)?;
-        args = rest;
-        let (mut ranges, rest) = stream_extent_ranges(args, ranges)?;
-        args = rest;
-        let (matches, rest) = extent_range_matches(args, matches)?;
-        args = rest;
-        let (extent_infos, rest) = extent_infos_of_args(args, extent_infos)?;
-        args = rest;
-        let (mut references, rest) = extent_references_of_args(args, references)?;
-        let mut next_range = 0usize;
-        let mut next_reference = 0usize;
-        for (stream_index, stream) in streams.iter().enumerate() {
-            let start = usize::try_from(stream.first_range)
-                .map_err(|_| Error::new("extent-range start does not fit in memory"))?;
-            let end = usize::try_from(stream.end_range)
-                .map_err(|_| Error::new("extent-range end does not fit in memory"))?;
-            if start != next_range || start > end || end > ranges.len() {
-                return Err(Error::new("extent-range stream slice is out of bounds"));
-            }
-            for range in &mut ranges[start..end] {
-                range.stream = stream_index as u64;
-                range.first_reference = next_reference as u64;
-                let count = usize::try_from(range.references)
-                    .map_err(|_| Error::new("extent-range reference count does not fit"))?;
-                if count == 0 {
-                    return Err(Error::new("extent range has no extent references"));
-                }
-                let reference_end = next_reference
-                    .checked_add(count)
-                    .ok_or_else(|| Error::new("extent-range reference end overflows"))?;
-                let slice = references
-                    .get_mut(next_reference..reference_end)
-                    .ok_or_else(|| Error::new("extent-range reference slice is out of bounds"))?;
-                let slice_len = slice.len();
-                let mut first_record = range.first_record.number();
-                let mut first_logical = range.first_logical.number();
-                for (offset, reference) in slice.iter_mut().enumerate() {
-                    let info =
-                        extent_infos.get(reference.extent_info as usize).ok_or_else(|| {
-                            Error::new("extent reference names an unknown extent info")
-                        })?;
-                    reference.ordinal = range
-                        .first_ordinal
-                        .checked_add(offset as u64)
-                        .ok_or_else(|| Error::new("extent ordinal overflows"))?;
-                    reference.first_record = SRoff::of_number(first_record)?;
-                    reference.first_logical = SLoff::of_number(first_logical)?;
-                    let need_next_position =
-                        offset + 1 < slice_len || range.next_ordinal != UNKNOWN;
-                    if need_next_position {
-                        if info.records.is_none() || info.logical.is_none() {
-                            return Err(Error::new(
-                                "an extent with unknown totals precedes another range position",
-                            ));
-                        }
-                        first_record = first_record
-                            .checked_add(info.records.number())
-                            .filter(|value| *value < u64::MAX)
-                            .ok_or_else(|| Error::new("extent range record total overflows"))?;
-                        first_logical = first_logical
-                            .checked_add(info.logical.number())
-                            .filter(|value| *value < u64::MAX)
-                            .ok_or_else(|| Error::new("extent range logical total overflows"))?;
-                    }
-                }
-                if range.next_ordinal != UNKNOWN {
-                    range.next_record = SRoff::of_number(first_record)?;
-                }
-                next_reference = reference_end;
-            }
-            next_range = end;
-        }
-        if next_range != ranges.len() || next_reference != references.len() {
-            return Err(Error::new("extent range tables contain unowned rows"));
-        }
-        for matched in &matches {
-            let index = usize::try_from(matched.stream_range)
-                .map_err(|_| Error::new("extent-range match index does not fit in memory"))?;
-            if index >= ranges.len() {
-                return Err(Error::new("extent-range match names an unknown range"));
-            }
-        }
-        Ok((ExtentRangeSet { streams, ranges, matches, extent_infos, references }, rest))
-    }
-}
-
-fn extent_range_streams(mut args: &[Arg], count: u64) -> Result<(Vec<ExtentRangeStream>, &[Arg])> {
-    let mut rows = checked_vec(count, args.len())?;
-    for _ in 0..count {
-        let (row, rest) = ExtentRangeStream::of_args(args)?;
-        rows.push(row);
-        args = rest;
-    }
-    Ok((rows, args))
-}
-
-fn extent_infos_of_args(mut args: &[Arg], count: u64) -> Result<(Vec<ExtentInfo>, &[Arg])> {
-    let mut rows = checked_vec(count, args.len())?;
-    for _ in 0..count {
-        let (row, rest) = ExtentInfo::of_args(args)?;
-        rows.push(row);
-        args = rest;
-    }
-    Ok((rows, args))
-}
-
-fn extent_references_of_args(
-    mut args: &[Arg],
-    count: u64,
-) -> Result<(Vec<ExtentReference>, &[Arg])> {
-    let mut rows = checked_vec(count, args.len())?;
-    for _ in 0..count {
-        let (row, rest) = ExtentReference::of_args(args)?;
-        rows.push(row);
-        args = rest;
-    }
-    Ok((rows, args))
-}
-
-fn stream_extent_ranges(mut args: &[Arg], count: u64) -> Result<(Vec<StreamExtentRange>, &[Arg])> {
-    let mut rows = checked_vec(count, args.len())?;
-    for _ in 0..count {
-        let (row, rest) = StreamExtentRange::of_args(args)?;
-        rows.push(row);
-        args = rest;
-    }
-    Ok((rows, args))
-}
-
-fn extent_range_matches(mut args: &[Arg], count: u64) -> Result<(Vec<ExtentRangeMatch>, &[Arg])> {
-    let mut rows = checked_vec(count, args.len())?;
-    for _ in 0..count {
-        let (row, rest) = ExtentRangeMatch::of_args(args)?;
-        rows.push(row);
-        args = rest;
-    }
-    Ok((rows, args))
 }
 
 /// What an SN says about a run of one stream's extents: complete in counts, partial
@@ -2339,178 +1071,8 @@ mod tests {
     use super::*;
     use crate::wire::Req;
 
-    fn extent_indexes(range: InfoRange, lengths: &[u64]) -> Vec<usize> {
-        let mut records = 0;
-        let mut logical = 0;
-        let mut found = Vec::new();
-        for (ordinal, length) in lengths.iter().copied().enumerate() {
-            if range.intersects(ordinal, (records, length), (logical, length)) {
-                found.push(ordinal);
-            }
-            records += length;
-            logical += length;
-        }
-        found
-    }
-
     #[test]
-    fn batch_info_ranges_round_trip_and_legacy_batches_use_the_shared_range() {
-        let expected = [
-            Some(InfoRange { metric: InfoMetric::Logical, start: 11, length: 7 }),
-            None,
-            Some(InfoRange { metric: InfoMetric::Records, start: 3, length: 2 }),
-        ];
-        let mut writer = StructWriter::new();
-        write_batch_ranges(&expected, &mut writer);
-        let arg = writer.finish(Op::BatchInfo);
-        let args = [arg];
-        let (mut payload, rest) =
-            structure(&args, Op::BatchInfo, "batch ranges").expect("a range sidecar");
-        assert!(rest.is_empty());
-        assert_eq!(read_batch_ranges(&mut payload, expected.len(), None).unwrap(), expected);
-        payload.done().unwrap();
-
-        let fallback = InfoRange { metric: InfoMetric::Extents, start: 4, length: 2 };
-        let arg = StructWriter::new().finish(Op::BatchInfo);
-        let args = [arg];
-        let (mut payload, rest) =
-            structure(&args, Op::BatchInfo, "old batch").expect("an old compact batch");
-        assert!(rest.is_empty());
-        assert_eq!(
-            read_batch_ranges(&mut payload, 2, Some(fallback)).unwrap(),
-            vec![Some(fallback); 2],
-            "an omitted sidecar inherits the shared Want range"
-        );
-        payload.done().unwrap();
-    }
-
-    #[test]
-    fn object_info_ranges_keep_zero_length_extents_only_by_ordinal() {
-        // Four payload extents total sixteen bytes; zero-length extents sit inside the
-        // stream at the same logical/record boundaries as their neighbors.
-        let lengths = [4, 4, 0, 4, 0, 4];
-        assert_eq!(lengths.iter().sum::<u64>(), 16);
-        assert_eq!(
-            extent_indexes(
-                InfoRange { metric: InfoMetric::Logical, start: 4, length: 1 },
-                &lengths
-            ),
-            vec![1],
-        );
-        assert_eq!(
-            extent_indexes(
-                InfoRange { metric: InfoMetric::Records, start: 8, length: 1 },
-                &lengths
-            ),
-            vec![3],
-        );
-        assert_eq!(
-            extent_indexes(
-                InfoRange { metric: InfoMetric::Extents, start: 2, length: 2 },
-                &lengths
-            ),
-            vec![2, 3],
-        );
-        assert!(
-            extent_indexes(
-                InfoRange { metric: InfoMetric::Records, start: 7, length: 0 },
-                &lengths
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            InfoRange { metric: InfoMetric::Logical, start: u64::MAX - 2, length: u64::MAX }.end(),
-            u128::from(u64::MAX - 2) + u128::from(u64::MAX),
-            "half-open end arithmetic must not wrap or discard the final bytes"
-        );
-    }
-
-    #[test]
-    fn object_info_logical_range_clips_fetched_extent_bytes_exactly() {
-        let range = InfoRange { metric: InfoMetric::Logical, start: 5, length: 7 };
-        assert_eq!(range.clip(0, (0, 10), (0, 10)), Some((5, 10)));
-        assert_eq!(range.clip(1, (10, 10), (10, 10)), Some((10, 12)));
-        assert_eq!(range.clip(2, (20, 0), (20, 0)), None);
-        assert_eq!(
-            InfoRange { metric: InfoMetric::Extents, start: 2, length: 1 }.clip(2, (0, 0), (0, 0)),
-            Some((2, 3)),
-            "extent-number ranges can select a zero-length extent"
-        );
-        assert_eq!(
-            InfoRange { metric: InfoMetric::Logical, start: u64::MAX - 1, length: 8 }.clip(
-                0,
-                (0, 1),
-                (u64::MAX - 3, 4)
-            ),
-            Some((u128::from(u64::MAX - 1), u128::from(u64::MAX) + 1)),
-            "the last addressable logical byte remains included"
-        );
-    }
-
-    #[test]
-    fn object_extent_rows_preserve_object_and_packed_read_boundaries() {
-        let stream = StreamRow {
-            first_logical: OLoff::new(1_000),
-            first_extent: OEoff::new(5),
-            ..stream(1, 0, 100)
-        };
-        let extent = ExtentRow {
-            first_logical: SLoff::new(20),
-            ordinal: 3,
-            logical: ELoff::new(40),
-            ..extent(1, 0, 4)
-        };
-        assert_eq!(stream.object_logical_start(&extent, None), OLoff::new(1_020));
-        assert_eq!(stream.object_extent_ordinal(&extent, None), 8);
-        assert_eq!(
-            extent.clip_logical_read(
-                &stream,
-                None,
-                InfoRange { metric: InfoMetric::Logical, start: 1_025, length: 10 },
-            ),
-            Some((5, 10)),
-            "the user receives only the requested overlap, in extent-local coordinates"
-        );
-
-        let packed = PackedSlice {
-            stream_record_offset: SRoff::new(7),
-            records: SRoff::new(2),
-            logical_length: SLoff::new(12),
-            compressed_length: SCoff::new(9),
-            extent: ExtentId::new(1),
-            extent_created: TimeSec::new(1_000_000),
-            extent_logical_offset: ELoff::new(300),
-        };
-        assert_eq!(stream.object_logical_start(&extent, Some(packed)), OLoff::ZERO);
-        assert_eq!(stream.object_extent_ordinal(&extent, Some(packed)), 0);
-        assert_eq!(
-            extent.clip_logical_read(
-                &stream,
-                Some(packed),
-                InfoRange { metric: InfoMetric::Logical, start: 4, length: 5 },
-            ),
-            Some((304, 5)),
-            "a packed object cannot expose earlier bytes in its shared physical extent"
-        );
-        assert_eq!(
-            extent.selected_by(
-                &stream,
-                Some(packed),
-                InfoRange { metric: InfoMetric::Logical, start: 4, length: 5 },
-            ),
-            Some(InfoRange { metric: InfoMetric::Logical, start: 304, length: 5 }),
-            "the response names the exact permitted extent-local read span"
-        );
-        let mut selected = extent.clone();
-        selected.selected = Some(InfoRange { metric: InfoMetric::Logical, start: 304, length: 5 });
-        let encoded = selected.args();
-        let (decoded, rest) = ExtentRow::of_args(&encoded).expect("selected extent row");
-        assert!(rest.is_empty());
-        assert_eq!(decoded, selected, "the allowed read start survives the response wire format");
-    }
-
-    #[test]
-    fn listing_starts_preserve_record_logical_and_ordinal_positions() {
+    fn listing_starts_preserve_record_and_logical_positions() {
         let listing = Listing {
             limit: 9,
             instances: true,
@@ -2530,14 +1092,6 @@ mod tests {
                         created: TimeSec::new(1_000_001),
                     },
                     ListingStart::Logical(SLoff::new(1 << 55)),
-                ),
-                (
-                    StreamName {
-                        range: RangeId::new(2),
-                        stream: StreamId::new(19),
-                        created: TimeSec::new(1_000_002),
-                    },
-                    ListingStart::Ordinal(1 << 20),
                 ),
             ],
         };
@@ -2690,8 +1244,6 @@ mod tests {
             stream,
             sn: SnId::new(0),
             first_record: ORoff::new(first_record),
-            first_logical: OLoff::new(first_record * 100),
-            first_extent: OEoff::new(first_record),
             stream_record_offset: SRoff::ZERO,
             records: SRoff::new(records),
             created: TimeSec::new(1_000_000),
@@ -2775,8 +1327,6 @@ mod tests {
             id: ExtentId::of_number(id).expect("an extent"),
             created: TimeSec::new(1_000_000),
             first_record: SRoff::new(first_record),
-            first_logical: SLoff::new(first_record * 100),
-            ordinal: first_record,
             records: ERoff::new(records as u32),
             logical: if records == UNKNOWN {
                 ELoff::NONE
@@ -2790,7 +1340,6 @@ mod tests {
                 (EnId::new(0), DiskId::new(0)),
                 (EnId::new(2), DiskId::new(0)),
             ],
-            selected: None,
         }
     }
 
@@ -2863,7 +1412,7 @@ mod tests {
         let mut args = extent(1, 0, 40).args();
         let payload = args[0].bytes_mut();
         let mut writer = crate::wire::MessageBytes::from(std::mem::take(payload));
-        writer.write_at(56, &99u32.to_le_bytes()).unwrap();
+        writer.write_at(40, &99u32.to_le_bytes()).unwrap();
         *payload = writer.into();
         assert!(ExtentRow::of_args(&args).is_err());
         assert!(ExtentRow::of_args(&args[..0]).is_err(), "and a short row too");

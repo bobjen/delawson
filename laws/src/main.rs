@@ -18,8 +18,7 @@ use common::config::{ClusterConfig, Messaging, ServiceKind};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, StreamId};
 use common::info::{
-    AppendFlags, Batch, BatchObjectInfoRanges, Described, Expecting, ExtentRow, InfoMetric,
-    InfoRange, ObjectName, Shape, StreamRow, UNKNOWN, write_batch_ranges,
+    AppendFlags, Batch, Described, Expecting, ExtentRow, ObjectName, Shape, StreamRow, UNKNOWN,
 };
 #[cfg(test)]
 use common::offset::ELoff;
@@ -106,44 +105,6 @@ fn asking(want: &[Want1], limit: u64, from: u64) -> Want {
         asked = asked.with(one.detail());
     }
     asked
-}
-
-fn parse_info_range(value: &str) -> Result<Option<InfoRange>> {
-    if value == "-" {
-        return Ok(None);
-    }
-    let parts: Vec<_> = value.split(':').collect();
-    let [metric, start, length] = parts.as_slice() else {
-        return Err(Error::new(format!("--range takes METRIC:START:LENGTH or -, not {value}")));
-    };
-    let metric = match *metric {
-        "records" => InfoMetric::Records,
-        "logical" => InfoMetric::Logical,
-        "extents" => InfoMetric::Extents,
-        _ => return Err(Error::new(format!("unknown ObjectInfo range metric {metric:?}"))),
-    };
-    let parse = |what: &str, text: &str| {
-        text.parse::<u64>().map_err(|_| Error::new(format!("{what} {text:?} is not a u64")))
-    };
-    Ok(Some(InfoRange {
-        metric,
-        start: parse("range start", start)?,
-        length: parse("range length", length)?,
-    }))
-}
-
-fn batch_info_ranges(paths: &[String], requested: &[String]) -> Result<Vec<Option<InfoRange>>> {
-    if requested.is_empty() {
-        return Ok(vec![None; paths.len()]);
-    }
-    if requested.len() != paths.len() {
-        return Err(Error::new(format!(
-            "BatchObjectInfo has {} paths but {} --range values",
-            paths.len(),
-            requested.len()
-        )));
-    }
-    requested.iter().map(|range| parse_info_range(range)).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -381,9 +342,6 @@ enum Cmd {
         /// Describe from this record onward, for an object too large to describe at once.
         #[arg(long, default_value_t = 0)]
         from: u64,
-        /// Limit metadata to METRIC:START:LENGTH, where METRIC is records, logical, or extents.
-        #[arg(long, value_name = "METRIC:START:LENGTH")]
-        range: Option<String>,
     },
     /// What several objects are, in one request. Names may belong to different DNs, and
     /// the answer says how many it covered and where to carry on (§9.1.3.12).
@@ -392,10 +350,6 @@ enum Cmd {
         paths: Vec<String>,
         #[arg(long, value_enum)]
         want: Vec<Want1>,
-        /// Per-name range as METRIC:START:LENGTH. Repeat once per path; use `-` for a full range.
-        /// METRIC is records, logical, or extents. Repeat a path to request multiple ranges.
-        #[arg(long, value_name = "METRIC:START:LENGTH")]
-        range: Vec<String>,
         /// The most entries the answer may carry, over objects plus streams. Zero means
         /// the cluster's configured default.
         #[arg(long, default_value_t = 0)]
@@ -1097,14 +1051,7 @@ fn run(cli: Cli) -> Result<()> {
                 trials: *trials,
                 timeout,
             };
-            bench_info(
-                &target,
-                &plan,
-                &cluster.messaging,
-                *trial,
-                *flags,
-                *one_object,
-            )
+            bench_info(&target, &plan, &cluster.messaging, *trial, *flags, *one_object)
         }
         Cmd::Scan { path, framing, from, before, budget, rounds, read_soft_deleted } => {
             let target = resolve(&cluster, &cli, ServiceKind::Fe)?;
@@ -1136,15 +1083,8 @@ fn run(cli: Cli) -> Result<()> {
                 (_, Op::ObjectInfo | Op::CreateObject) => {
                     object(&target, &answer, cluster.extents.expansion())
                 }
-                (Cmd::BatchObjectInfo { paths, want, range, .. }, Op::BatchInfo) => {
-                    let ranged = range.iter().any(|range| range != "-");
-                    batch(
-                        &target,
-                        paths,
-                        !want.is_empty() || ranged,
-                        &answer,
-                        cluster.extents.expansion(),
-                    )
+                (Cmd::BatchObjectInfo { paths, want, .. }, Op::BatchInfo) => {
+                    batch(&target, paths, !want.is_empty(), &answer, cluster.extents.expansion())
                 }
                 _ => report(&target, &answer),
             }
@@ -1578,13 +1518,9 @@ fn bench_info(
         let path = format!("{}0", mine.prefix);
         create_one_extent(target, &path, plan.timeout, messaging)?;
         let one = Objects { objects: 1, ..mine };
-        return trials(&target.identity, plan.trials, || {
-            info_once(target, &one, messaging, flags)
-        });
+        return trials(&target.identity, plan.trials, || info_once(target, &one, messaging, flags));
     }
-    trials(&target.identity, plan.trials, || {
-        info_once(target, &mine, messaging, flags)
-    })
+    trials(&target.identity, plan.trials, || info_once(target, &mine, messaging, flags))
 }
 
 /// Set up the one-object info benchmark outside its timed lookup window.
@@ -1631,13 +1567,6 @@ fn benchmark_info_want(flags: u64) -> Want {
 }
 
 fn benchmark_info_found(args: &[Arg]) -> Result<u64> {
-    if args.first().is_some_and(|arg| arg.op == Op::BatchObjectInfoRangesResp) {
-        let (answer, rest) = BatchObjectInfoRanges::of_args(args)?;
-        if !rest.is_empty() {
-            return Err(Error::new("indexed object-info answer has trailing arguments"));
-        }
-        return Ok(answer.objects.iter().filter(|object| object.is_some()).count() as u64);
-    }
     if args.first().is_some_and(|arg| arg.op == Op::DescribedResp) {
         let (object, rest) = Described::of_args(args)?;
         if !rest.is_empty() {
@@ -1671,26 +1600,6 @@ fn report_info_sample(target: &str, response: &Resp) -> Result<()> {
     }
     let (mut objects, mut streams, mut extents, mut instances) = (0u64, 0u64, 0u64, 0u64);
     if response.status == Status::Ok {
-        if rows.first().is_some_and(|arg| arg.op == Op::BatchObjectInfoRangesResp) {
-            let (answer, rest) = BatchObjectInfoRanges::of_args(rows)?;
-            if !rest.is_empty() {
-                return Err(Error::new("indexed object-info sample has trailing arguments"));
-            }
-            objects = answer.objects.iter().filter(|object| object.is_some()).count() as u64;
-            streams = answer.tables.streams.len() as u64;
-            extents = answer.tables.extent_infos.len() as u64;
-            instances =
-                answer.tables.extent_infos.iter().map(|extent| extent.disks.len() as u64).sum();
-            println!(
-                "{target} sample response: {serialized} serialized bytes (including 4-byte frame); \
-                 returned {objects} objects, {streams} streams, {extents} unique extents, {instances} instances, \
-                 {} extent ranges, {} extent references, {} user-range segments; sampled after timing",
-                answer.tables.ranges.len(),
-                answer.tables.references.len(),
-                answer.segments.len(),
-            );
-            return Ok(());
-        }
         while !rows.is_empty() {
             let stream_count = if rows.first().is_some_and(|arg| arg.op == Op::ShapeResp) {
                 let (shape, rest) = Shape::of_args(rows)?;
@@ -1723,12 +1632,7 @@ fn report_info_sample(target: &str, response: &Resp) -> Result<()> {
     Ok(())
 }
 
-fn info_once(
-    target: &Target,
-    plan: &Objects,
-    messaging: &Messaging,
-    flags: u64,
-) -> Result<f64> {
+fn info_once(target: &Target, plan: &Objects, messaging: &Messaging, flags: u64) -> Result<f64> {
     let rich = flags != 0;
     if plan.batch == 0 || plan.clients == 0 || plan.depth == 0 || plan.seconds == 0 {
         return Err(Error::new("--batch, --clients, --depth and --seconds must all be positive"));
@@ -1806,20 +1710,13 @@ fn info_once(
                             let (covered, rows) = Batch::of_args(answer.args())?;
                             given += covered.given;
                             if rich {
-                                if rows
-                                    .first()
-                                    .is_some_and(|arg| arg.op == Op::BatchObjectInfoRangesResp)
-                                {
-                                    found += benchmark_info_found(rows)?;
-                                } else {
-                                    let pieces = Batch::pieces(rows, covered.given)?;
-                                    found += pieces
-                                        .iter()
-                                        .map(|piece| benchmark_info_found(piece))
-                                        .collect::<Result<Vec<_>>>()?
-                                        .into_iter()
-                                        .sum::<u64>();
-                                }
+                                let pieces = Batch::pieces(rows, covered.given)?;
+                                found += pieces
+                                    .iter()
+                                    .map(|piece| benchmark_info_found(piece))
+                                    .collect::<Result<Vec<_>>>()?
+                                    .into_iter()
+                                    .sum::<u64>();
                             } else {
                                 found +=
                                     Described::all_of_args(rows)?.iter().flatten().count() as u64;
@@ -2114,74 +2011,6 @@ fn batch(
         Ok(read) => read,
         Err(_) => return report(target, response),
     };
-    if rows.first().is_some_and(|arg| arg.op == Op::BatchObjectInfoRangesResp) {
-        let (indexed, rest) = match BatchObjectInfoRanges::of_args(rows) {
-            Ok(answer) => answer,
-            Err(_) => return report(target, response),
-        };
-        if !rest.is_empty() {
-            return report(target, response);
-        }
-        for (n, described) in indexed.objects.iter().enumerate() {
-            let name = paths.get(n).map(String::as_str).unwrap_or("?");
-            match described {
-                Some(row) => println!(
-                    "{name}: {} {} DN{} {} {:?}",
-                    target.identity,
-                    row.object,
-                    row.dn,
-                    if row.keyed { "keyed" } else { "unkeyed" },
-                    row.framing,
-                ),
-                None => println!("{name}: {} no object", target.identity),
-            }
-            let mut next = indexed.user_ranges[n];
-            while next != common::info::INDEX_NONE {
-                let current = next;
-                let Some(segment) =
-                    usize::try_from(current).ok().and_then(|index| indexed.segments.get(index))
-                else {
-                    return Err(Error::new("indexed object-info has an invalid user-range link"));
-                };
-                let range = indexed
-                    .tables
-                    .ranges
-                    .get(segment.start.range as usize)
-                    .ok_or_else(|| Error::new("indexed object-info has an invalid range"))?;
-                let stream = indexed
-                    .tables
-                    .streams
-                    .get(range.stream as usize)
-                    .ok_or_else(|| Error::new("indexed object-info has an invalid stream"))?;
-                println!(
-                    "  {:?} range {:?} stream {} extent {}..{} offset {:?}..{:?}",
-                    segment.metric,
-                    stream.name,
-                    range.stream,
-                    segment.start.extent,
-                    segment.end.extent,
-                    segment.start.offset,
-                    segment.end.offset,
-                );
-                next = if segment.has_next { current + 1 } else { common::info::INDEX_NONE };
-            }
-        }
-        println!(
-            "{} {} of {} names described, {} entries, {} shared streams, {} unique extents; {}",
-            target.identity,
-            covered.given,
-            covered.asked,
-            covered.entries,
-            indexed.tables.streams.len(),
-            indexed.tables.extent_infos.len(),
-            if covered.more() {
-                format!("carry on at name {}", covered.next)
-            } else {
-                "nothing more".to_string()
-            },
-        );
-        return Ok(());
-    }
     let pieces = match levelled {
         true => match Batch::pieces(rows, covered.given) {
             Ok(pieces) => pieces,
@@ -2259,12 +2088,6 @@ fn say(
         it.stream.created,
         it.first_record
     );
-    if let Some(packed) = it.packed {
-        println!(
-            "  packed slice: {} records, {} logical bytes, starts at extent {} offset {}",
-            packed.records, packed.logical_length, packed.extent, packed.extent_logical_offset
-        );
-    }
     let Some(shape) = shape else { return Ok(()) };
     if shape.records != ORoff::NONE {
         let logical =
@@ -2325,22 +2148,6 @@ fn say(
                     .plus(ORoff::from_stream(extent.first_record))
                     .expect("object record position fits")
             );
-            if let Some(selected) = extent.selected {
-                let metric = match selected.metric {
-                    common::info::InfoMetric::Logical => "logical byte",
-                    common::info::InfoMetric::Records => "record",
-                    common::info::InfoMetric::Extents => "extent ordinal",
-                };
-                println!(
-                    "      allowed {metric} range starts at {} within this extent, length {}",
-                    selected.start,
-                    if selected.length == common::info::UNKNOWN {
-                        "unknown".to_string()
-                    } else {
-                        selected.length.to_string()
-                    }
-                );
-            }
         }
     }
     // What it did not tell you, which is what makes a partial answer usable.
@@ -2793,13 +2600,8 @@ fn build(cmd: &Cmd) -> Result<Req> {
             payload.number_u64(*limit as u64);
             Req::new(Op::LogLines).structure(payload)
         }
-        Cmd::ObjectInfo { path, want, limit, from, range } => {
-            let mut asked = asking(want, *limit, *from);
-            if let Some(range) = range {
-                if let Some(range) = parse_info_range(range)? {
-                    asked = asked.in_range(range);
-                }
-            }
+        Cmd::ObjectInfo { path, want, limit, from } => {
+            let asked = asking(want, *limit, *from);
             let mut payload = common::StructWriter::new();
             payload.text(path);
             payload.flag(asked != Want::plain());
@@ -2808,12 +2610,8 @@ fn build(cmd: &Cmd) -> Result<Req> {
             }
             Req::new(Op::ObjectInfo).structure(payload)
         }
-        Cmd::BatchObjectInfo { paths, want, limit, from, range } => {
-            let ranges = batch_info_ranges(paths, range)?;
-            let mut asked = asking(want, *limit, *from);
-            if ranges.iter().any(Option::is_some) {
-                asked = asked.with(Detail::Extents);
-            }
+        Cmd::BatchObjectInfo { paths, want, limit, from } => {
+            let asked = asking(want, *limit, *from);
             let mut payload = common::StructWriter::new();
             payload.number_u64(paths.len() as u64);
             for path in paths {
@@ -2823,7 +2621,6 @@ fn build(cmd: &Cmd) -> Result<Req> {
             if asked != Want::plain() {
                 asked.write(&mut payload);
             }
-            write_batch_ranges(&ranges, &mut payload);
             Req::new(Op::BatchInfo).structure(payload)
         }
         Cmd::Mkdir { path } => {
@@ -3166,8 +2963,7 @@ mod tests {
     #[test]
     fn asking_for_nothing_is_the_request_that_predates_the_field() {
         assert_eq!(asking(&[], 0, 0), Want::plain());
-        let bare =
-            Cmd::ObjectInfo { path: "/x".into(), want: Vec::new(), limit: 0, from: 0, range: None };
+        let bare = Cmd::ObjectInfo { path: "/x".into(), want: Vec::new(), limit: 0, from: 0 };
         let request = build(&bare).expect("a request");
         let (mut payload, rest) =
             structure(&request.args(), Op::ObjectInfo, "an object-info request")
@@ -3181,13 +2977,8 @@ mod tests {
     /// And anything actually asked for does travel, in the four arguments `Want` defines.
     #[test]
     fn asking_for_something_sends_the_want_field() {
-        let asked = Cmd::ObjectInfo {
-            path: "/x".into(),
-            want: vec![Want1::Instances],
-            limit: 7,
-            from: 3,
-            range: None,
-        };
+        let asked =
+            Cmd::ObjectInfo { path: "/x".into(), want: vec![Want1::Instances], limit: 7, from: 3 };
         let request = build(&asked).expect("a request");
         let (mut payload, rest) =
             structure(&request.args(), Op::ObjectInfo, "an object-info request")
@@ -3199,36 +2990,6 @@ mod tests {
         payload.done().unwrap();
         assert!(want.wants(Detail::Instances) && want.wants(Detail::Extents));
         assert_eq!((want.limit, want.from), (7, Start::Record(ORoff::new(3))));
-    }
-
-    #[test]
-    fn batch_info_keeps_each_range_in_caller_order_without_cross_metric_union() {
-        let cmd = Cmd::BatchObjectInfo {
-            paths: vec!["/same".into(), "/same".into()],
-            want: Vec::new(),
-            range: vec!["records:4:2".into(), "logical:19:5".into()],
-            limit: 0,
-            from: 0,
-        };
-        let request = build(&cmd).expect("a per-name range batch");
-        let (mut payload, rest) =
-            structure(&request.args(), Op::BatchInfo, "a batch-info request").unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(payload.number_u64().unwrap(), 2);
-        assert_eq!(payload.text().unwrap(), "/same");
-        assert_eq!(payload.text().unwrap(), "/same");
-        assert!(payload.flag().unwrap());
-        let want = Want::read(&mut payload).unwrap();
-        assert!(want.wants(Detail::Extents));
-        let ranges = common::info::read_batch_ranges(&mut payload, 2, want.range).unwrap();
-        assert_eq!(
-            ranges,
-            vec![
-                Some(InfoRange { metric: InfoMetric::Records, start: 4, length: 2 }),
-                Some(InfoRange { metric: InfoMetric::Logical, start: 19, length: 5 }),
-            ]
-        );
-        payload.done().unwrap();
     }
 
     /// A limit or a start without any detail is not detail, so it must not make a plain lookup

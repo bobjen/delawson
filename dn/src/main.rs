@@ -24,10 +24,8 @@ use common::deletion::{
 use common::framing::Framing;
 use common::ids::{DnId, ExtentId, ObjectId, RangeId, SnId, StreamId};
 use common::info::{
-    AppendFlags, Batch, Described, Expecting, ExtentRangeQuery, ExtentRangeRequest, ExtentRangeSet,
-    ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing, ListingStart, ObjectName, PackedSlice,
-    Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted, read_batch_ranges,
-    write_batch_ranges,
+    AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, Listing, ListingStart,
+    ObjectName, PackedSlice, Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
 };
 use common::logw;
 use common::offset::{OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
@@ -97,18 +95,9 @@ type ConcatTotals = Vec<(String, StreamName, Totals)>;
 /// One original stream-row request. The index is a reply slot, not a stream identity.
 #[derive(Debug, Clone)]
 struct ExtentAsk {
-    rows: Vec<usize>,
+    row: usize,
     name: StreamName,
     from: ListingStart,
-}
-
-#[derive(Debug, Clone)]
-struct BatchExtentRangeAsk {
-    row: usize,
-    query: u64,
-    name: StreamName,
-    start: ListingStart,
-    end: Option<ListingStart>,
 }
 
 const BATCH_ANSWERS: u64 = Detail::Streams.bit() | Detail::Counts.bit();
@@ -171,43 +160,8 @@ fn detailed(
 
     let total = StreamId::of_number(object.streams.len() as u64).expect("object stream count fits");
     let prior_len = object.streams.prior_len();
-    let from = match want.range {
-        Some(range) if range.metric == common::info::InfoMetric::Records => {
-            Start::Record(ORoff::new(range.start))
-        }
-        Some(range) if range.metric == common::info::InfoMetric::Logical => {
-            Start::Logical(OLoff::new(range.start))
-        }
-        _ => want.from,
-    };
-    let (first, extent_from) = match (want.range, from) {
-        (Some(range), _) if range.metric == common::info::InfoMetric::Extents => {
-            if object.packed.is_some() {
-                if range.start == 0 {
-                    (0, ListingStart::Ordinal(0))
-                } else {
-                    (prior_len, ListingStart::Ordinal(0))
-                }
-            } else {
-                let mut base = 0u64;
-                let mut selected = None;
-                for (index, (_, stream)) in object.streams_from_at(table, pool, 0).enumerate() {
-                    if stream.extents.is_none() {
-                        selected =
-                            Some((index, ListingStart::Ordinal(range.start.saturating_sub(base))));
-                        break;
-                    }
-                    let count = stream.extents.number();
-                    if range.start < base.saturating_add(count) {
-                        selected = Some((index, ListingStart::Ordinal(range.start - base)));
-                        break;
-                    }
-                    base = base.saturating_add(count);
-                }
-                selected.unwrap_or((prior_len, ListingStart::Ordinal(0)))
-            }
-        }
-        (_, Start::Record(from)) => {
+    let (first, extent_from) = match want.from {
+        Start::Record(from) => {
             let cursor = object.cursor_at_record(table, pool, from.number()).ok()?;
             let (first, start) = cursor
                 .map(|cursor| (cursor.reference_ordinal(), cursor.record_number()))
@@ -220,7 +174,7 @@ fn detailed(
             let extent_from = ListingStart::Record(local);
             (first, extent_from)
         }
-        (_, Start::Logical(offset)) => {
+        Start::Logical(offset) => {
             if let Some(slice) = object.packed {
                 // A packed object occupies one extent. Its logical start is inside
                 // that slice, while SN indexes the containing extent by stream record.
@@ -234,27 +188,7 @@ fn detailed(
                 (first, ListingStart::Logical(SLoff::new(local)))
             }
         }
-        (_, Start::RecordThen(_, _)) => {
-            unreachable!("unsupported ObjectInfo start passed validation")
-        }
-    };
-    let range_empty = want.range.is_some_and(|range| range.length == 0);
-    let range_end_stream = match want.range {
-        Some(range) if range.length != 0 && range.metric == common::info::InfoMetric::Records => {
-            let last = range.end().saturating_sub(1).min(u128::from(ORoff::MAX.number())) as u64;
-            object
-                .cursor_at_record(table, pool, last)
-                .ok()?
-                .map(|cursor| cursor.reference_ordinal())
-        }
-        Some(range) if range.length != 0 && range.metric == common::info::InfoMetric::Logical => {
-            let last = range.end().saturating_sub(1).min(u128::from(OLoff::MAX.number())) as u64;
-            object
-                .cursor_at_logical(table, pool, last)
-                .ok()?
-                .map(|cursor| cursor.reference_ordinal())
-        }
-        _ => None,
+        Start::RecordThen(_, _) => unreachable!("unsupported ObjectInfo start passed validation"),
     };
 
     // One entry for the object, then one per stream, against whichever cap is smaller.
@@ -267,46 +201,13 @@ fn detailed(
     let counts_only = want.wants(Detail::Counts) && !want.wants(Detail::Streams);
     if want.wants(Detail::Streams) {
         let streams = object.streams_from_at(table, pool, first);
-        let stream_room = if range_empty {
-            0
-        } else {
-            range_end_stream.map_or(room as usize, |last| {
-                last.saturating_sub(first).saturating_add(1).min(room as usize)
-            })
-        };
-        let streams = streams.take(stream_room);
-        let mut position = object
-            .streams
-            .cursor_at_ordinal(pool, first, |id| {
-                let (records, logical, _) = measure_object_stream(id, table, object.framing)?;
-                Ok((records, logical))
-            })
-            .ok()?;
-        let mut first_extent = if object.packed.is_some() {
-            OEoff::ZERO
-        } else {
-            object.streams_from_at(table, pool, 0).take(first).fold(
-                OEoff::ZERO,
-                |total, (_, stream)| {
-                    if total.is_none() || stream.extents.is_none() {
-                        OEoff::NONE
-                    } else {
-                        total.plus(OEoff::from_stream(stream.extents)).unwrap_or(OEoff::MAX)
-                    }
-                },
-            )
-        };
+        let streams = streams.take(room as usize);
         for (at, held) in streams {
             let packed = object.packed;
-            let first_logical =
-                OLoff::of_number(position.as_ref().map_or(0, ObjectStreamCursor::logical_offset))
-                    .unwrap_or(OLoff::MAX);
             rows.push(StreamRow {
                 stream: held.id,
                 sn: held.sn,
                 first_record: at,
-                first_logical,
-                first_extent,
                 stream_record_offset: packed
                     .map_or(SRoff::ZERO, |slice| slice.stream_record_offset),
                 // ⚠️ UNKNOWN, not zero: how far the stream being appended to reaches is
@@ -325,33 +226,13 @@ fn detailed(
                 ),
                 given: ExtentId::FIRST,
             });
-            if let Some(cursor) = position.as_mut() {
-                cursor
-                    .next(|id| {
-                        let (records, logical, _) =
-                            measure_object_stream(id, table, object.framing)?;
-                        Ok((records, logical))
-                    })
-                    .ok()?;
-            }
-            if object.packed.is_none() {
-                first_extent = if first_extent.is_none() || held.extents.is_none() {
-                    OEoff::NONE
-                } else {
-                    first_extent.plus(OEoff::from_stream(held.extents)).unwrap_or(OEoff::MAX)
-                };
-            }
         }
     }
 
     // Where to carry on: the first record of the stream after the last one described,
     // and nothing when the last stream described is the object's last.
     let after = first + rows.len();
-    let next = if range_empty || range_end_stream.is_some_and(|last| after > last) {
-        ORoff::NONE
-    } else {
-        object.streams_from_at(table, pool, after).next().map_or(ORoff::NONE, |(at, _)| at)
-    };
+    let next = object.streams_from_at(table, pool, after).next().map_or(ORoff::NONE, |(at, _)| at);
     let shape = Shape {
         streams: if want.wants(Detail::Counts) { total } else { StreamId::NONE },
         given: StreamId::of_number(rows.len() as u64).expect("stream row count fits"),
@@ -392,7 +273,6 @@ fn detailed(
         head: args,
         rows,
         from: extent_from,
-        range: want.range,
         hide_rows: counts_only,
         instances: want.wants(Detail::Instances),
     })
@@ -405,8 +285,6 @@ struct Levelled {
     rows: Vec<StreamRow>,
     /// The selected first stream's local start; subsequent streams begin at zero.
     from: ListingStart,
-    /// Optional bounded request used to select exactly the overlapping extent rows.
-    range: Option<common::info::InfoRange>,
     hide_rows: bool,
     instances: bool,
 }
@@ -429,18 +307,11 @@ impl Levelled {
     }
 }
 
-/// Once there is more than one stream, the sealed prefix lives in this sidecar;
-/// the current stream normally stays inline as its optional tail.
+/// Once there is more than one stream, both references live in this sidecar:
+/// the prior sealed references are indexed and the current tail stays inline in it.
 struct ObjectStreamList {
-    /// The current stream when it contains data or is still open. Sealing an
-    /// empty stream clears this slot while retaining the sealed prefix.
-    tail: Option<StreamId>,
+    tail: StreamId,
     previous: StreamRefs,
-}
-
-#[inline]
-fn is_empty_sealed_stream(done: StreamDone) -> bool {
-    done.records.number() == 0 && done.totals.logical.number() == 0
 }
 
 /// Most objects have zero or one stream, so keep those forms in the Object itself.
@@ -460,24 +331,12 @@ impl ObjectStreams {
         match self {
             Self::Empty => 0,
             Self::One(_) => 1,
-            Self::Many(list) => list.previous.len() + usize::from(list.tail.is_some()),
+            Self::Many(list) => list.previous.len() + 1,
         }
     }
 
     fn is_empty(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::One(_) => false,
-            Self::Many(list) => list.previous.is_empty() && list.tail.is_none(),
-        }
-    }
-
-    fn has_inline_tail(&self) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::One(_) => true,
-            Self::Many(list) => list.tail.is_some(),
-        }
+        matches!(self, Self::Empty)
     }
 
     fn prior_len(&self) -> usize {
@@ -498,40 +357,25 @@ impl ObjectStreams {
         }
     }
 
-    fn cursor_at_last<'a>(
-        &'a self,
-        pool: &'a ReferenceTreePool,
-        mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64)>,
-    ) -> common::Result<Option<ObjectStreamCursor<'a>>> {
+    fn cursor_at_last<'a>(&'a self, pool: &'a ReferenceTreePool) -> Option<ObjectStreamCursor<'a>> {
         match self {
-            Self::Empty => Ok(None),
-            Self::One(id) => Ok(Some(ObjectStreamCursor {
+            Self::Empty => None,
+            Self::One(id) => Some(ObjectStreamCursor {
                 streams: self,
                 pool,
                 inner: ObjectStreamCursorInner::Inline(*id),
                 ordinal: 0,
                 records: 0,
                 logical: 0,
-            })),
-            Self::Many(list) => match list.tail {
-                Some(id) => Ok(Some(ObjectStreamCursor {
-                    streams: self,
-                    pool,
-                    inner: ObjectStreamCursorInner::Inline(id),
-                    ordinal: list.previous.len(),
-                    records: list.previous.records(),
-                    logical: list.previous.logical(),
-                })),
-                None => {
-                    let Some(ordinal) = list.previous.len().checked_sub(1) else {
-                        return Ok(None);
-                    };
-                    Ok(list
-                        .previous
-                        .cursor_at_ordinal(pool, ordinal, &mut measure)?
-                        .map(|cursor| ObjectStreamCursor::from_previous(self, pool, cursor)))
-                }
-            },
+            }),
+            Self::Many(list) => Some(ObjectStreamCursor {
+                streams: self,
+                pool,
+                inner: ObjectStreamCursorInner::Inline(list.tail),
+                ordinal: list.previous.len(),
+                records: list.previous.records(),
+                logical: list.previous.logical(),
+            }),
         }
     }
 
@@ -551,9 +395,7 @@ impl ObjectStreams {
                 records: 0,
                 logical: 0,
             })),
-            Self::Many(list) if list.tail.is_some() && ordinal == list.previous.len() => {
-                Ok(self.cursor_at_last(pool, &mut measure)?)
-            }
+            Self::Many(list) if ordinal == list.previous.len() => Ok(self.cursor_at_last(pool)),
             Self::Many(list) => Ok(list
                 .previous
                 .cursor_at_ordinal(pool, ordinal, &mut measure)?
@@ -574,7 +416,7 @@ impl ObjectStreams {
                 return Ok(Some(ObjectStreamCursor::from_previous(self, pool, cursor)));
             }
         }
-        self.cursor_at_last(pool, &mut measure)
+        Ok(self.cursor_at_last(pool))
     }
 
     /// Locate within the sealed prefix, then fall through to the inline tail.
@@ -589,7 +431,7 @@ impl ObjectStreams {
                 return Ok(Some(ObjectStreamCursor::from_previous(self, pool, cursor)));
             }
         }
-        self.cursor_at_last(pool, &mut measure)
+        Ok(self.cursor_at_last(pool))
     }
 
     fn from_ids(
@@ -603,7 +445,7 @@ impl ObjectStreams {
             _ => {
                 let tail = ids.pop().expect("multi-stream object has a tail");
                 let previous = StreamRefs::from_ids(pool, ids, &mut measure)?;
-                Ok(Self::Many(Box::new(ObjectStreamList { tail: Some(tail), previous })))
+                Ok(Self::Many(Box::new(ObjectStreamList { tail, previous })))
             }
         }
     }
@@ -620,38 +462,15 @@ impl ObjectStreams {
                 let (records, logical, compressed) = measure(*previous_id)?;
                 let mut previous = StreamRefs::new();
                 previous.push(pool, *previous_id, records, logical, compressed, &mut measure)?;
-                *self = Self::Many(Box::new(ObjectStreamList { tail: Some(id), previous }));
+                *self = Self::Many(Box::new(ObjectStreamList { tail: id, previous }));
             }
             Self::Many(list) => {
-                if let Some(tail) = list.tail {
-                    let (records, logical, compressed) = measure(tail)?;
-                    list.previous.push(pool, tail, records, logical, compressed, &mut measure)?;
-                }
-                list.tail = Some(id);
+                let (records, logical, compressed) = measure(list.tail)?;
+                list.previous.push(pool, list.tail, records, logical, compressed, &mut measure)?;
+                list.tail = id;
             }
         }
         Ok(())
-    }
-
-    /// Remove the just-sealed empty tail from the object's visible stream list.
-    /// Older sealed references stay in their existing tree nodes.
-    fn remove_empty_tail(&mut self, pool: &ReferenceTreePool, id: StreamId) -> bool {
-        match self {
-            Self::One(tail) if *tail == id => {
-                *self = Self::Empty;
-                true
-            }
-            Self::Many(list) if list.tail == Some(id) => {
-                if list.previous.is_empty() {
-                    list.previous.clear(pool);
-                    *self = Self::Empty;
-                } else {
-                    list.tail = None;
-                }
-                true
-            }
-            _ => false,
-        }
     }
 
     fn clear(&mut self, pool: &ReferenceTreePool) {
@@ -745,12 +564,11 @@ impl<'a> ObjectStreamCursor<'a> {
             }
         }
         if let ObjectStreams::Many(list) = self.streams {
-            if list.tail.is_some() && matches!(self.inner, ObjectStreamCursorInner::Previous(_)) {
+            if matches!(self.inner, ObjectStreamCursorInner::Previous(_)) {
                 self.ordinal = list.previous.len();
                 self.records = list.previous.records();
                 self.logical = list.previous.logical();
-                self.inner =
-                    ObjectStreamCursorInner::Inline(list.tail.expect("checked an inline tail"));
+                self.inner = ObjectStreamCursorInner::Inline(list.tail);
                 return Ok(true);
             }
         }
@@ -788,12 +606,11 @@ impl<'a> ObjectStreamCursor<'a> {
             return Ok(false);
         }
         if let ObjectStreams::Many(list) = self.streams {
-            if list.tail.is_some() && ordinal == list.previous.len() {
+            if ordinal == list.previous.len() {
                 self.ordinal = ordinal;
                 self.records = list.previous.records();
                 self.logical = list.previous.logical();
-                self.inner =
-                    ObjectStreamCursorInner::Inline(list.tail.expect("checked an inline tail"));
+                self.inner = ObjectStreamCursorInner::Inline(list.tail);
                 return Ok(true);
             }
             if let ObjectStreamCursorInner::Previous(cursor) = &mut self.inner {
@@ -2080,16 +1897,7 @@ impl Object {
         if let Some(packed) = self.packed {
             return ORoff::from_stream(packed.records);
         }
-        let Some(cursor) = self
-            .streams
-            .cursor_at_last(pool, |id| {
-                measure_object_stream(id, table, self.framing)
-                    .map(|(records, logical, _)| (records, logical))
-            })
-            .expect("object stream references are valid")
-        else {
-            return ORoff::ZERO;
-        };
+        let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
         let id = cursor.current();
         let last = &table[id.get() as usize];
         if last.records.is_none() {
@@ -2102,16 +1910,7 @@ impl Object {
     }
 
     fn cached_records(&self, table: &[Stream], pool: &ReferenceTreePool) -> ORoff {
-        let Some(cursor) = self
-            .streams
-            .cursor_at_last(pool, |id| {
-                measure_object_stream(id, table, self.framing)
-                    .map(|(records, logical, _)| (records, logical))
-            })
-            .expect("object stream references are valid")
-        else {
-            return ORoff::ZERO;
-        };
+        let Some(cursor) = self.streams.cursor_at_last(pool) else { return ORoff::ZERO };
         let mut total = ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX);
         let records = table[cursor.current().get() as usize].records;
         if records.is_some() && total != ORoff::MAX {
@@ -2142,16 +1941,7 @@ impl Object {
         }
         // Sum in the visible space, before any canonical total can overflow.
         // An unrepresentable byte count does not restrict the object's records.
-        let Some(cursor) = self
-            .streams
-            .cursor_at_last(pool, |id| {
-                measure_object_stream(id, table, self.framing)
-                    .map(|(records, logical, _)| (records, logical))
-            })
-            .expect("object stream references are valid")
-        else {
-            return OLoff::ZERO;
-        };
+        let Some(cursor) = self.streams.cursor_at_last(pool) else { return OLoff::ZERO };
         let prior = cursor.logical_offset();
         let mut total = if prior >= u64::MAX - 1 { OLoff::MAX } else { OLoff::new(prior) };
         let stream = &table[cursor.current().get() as usize];
@@ -2179,19 +1969,10 @@ impl Object {
             })
             .unwrap_or(u64::MAX);
         let mut total = if prior >= u64::MAX - 1 { OCoff::MAX } else { OCoff::new(prior) };
-        if self.streams.has_inline_tail() {
-            if let Some(cursor) = self
-                .streams
-                .cursor_at_last(pool, |id| {
-                    measure_object_stream(id, table, self.framing)
-                        .map(|(records, logical, _)| (records, logical))
-                })
-                .expect("object stream references are valid")
-            {
-                let compressed = table[cursor.current().get() as usize].compressed;
-                if !compressed.is_none() && total != OCoff::MAX {
-                    total = total.plus(OCoff::from_stream(compressed)).unwrap_or(OCoff::MAX);
-                }
+        if let Some(cursor) = self.streams.cursor_at_last(pool) {
+            let compressed = table[cursor.current().get() as usize].compressed;
+            if !compressed.is_none() && total != OCoff::MAX {
+                total = total.plus(OCoff::from_stream(compressed)).unwrap_or(OCoff::MAX);
             }
         }
         total
@@ -2203,13 +1984,7 @@ impl Object {
         table: &'a [Stream],
         pool: &ReferenceTreePool,
     ) -> Option<(ORoff, &'a Stream)> {
-        let cursor = self
-            .streams
-            .cursor_at_last(pool, |id| {
-                measure_object_stream(id, table, self.framing)
-                    .map(|(records, logical, _)| (records, logical))
-            })
-            .ok()??;
+        let cursor = self.streams.cursor_at_last(pool)?;
         let id = cursor.current();
         let stream = table.get(id.get() as usize).filter(|stream| stream.id == id)?;
         Some((ORoff::of_number(cursor.record_number()).unwrap_or(ORoff::MAX), stream))
@@ -2278,7 +2053,6 @@ fn arrived(gather: &Arc<Mutex<Gather>>, asked: &[ExtentAsk], answer: Resp) {
         head: std::mem::take(&mut held.head),
         rows: std::mem::take(&mut held.rows),
         from: ListingStart::Record(SRoff::ZERO),
-        range: held.range,
         hide_rows: held.hide_rows,
         instances: held.instances,
     };
@@ -2286,12 +2060,11 @@ fn arrived(gather: &Arc<Mutex<Gather>>, asked: &[ExtentAsk], answer: Resp) {
 }
 
 /// Group by destination only. Keep every occurrence, its start, and its input order.
-#[cfg(test)]
 fn extent_asks(range: RangeId, rows: &[StreamRow], from: ORoff) -> HashMap<SnId, Vec<ExtentAsk>> {
     let mut groups: HashMap<SnId, Vec<ExtentAsk>> = HashMap::new();
     for (at, row) in rows.iter().enumerate() {
         groups.entry(row.sn).or_default().push(ExtentAsk {
-            rows: vec![at],
+            row: at,
             name: StreamName { range, stream: row.stream, created: row.created },
             from: ListingStart::Record(
                 row.stream_record_offset
@@ -2310,38 +2083,16 @@ fn extent_asks_from(
     range: RangeId,
     rows: &[StreamRow],
     first_from: ListingStart,
-    info_range: Option<InfoRange>,
 ) -> HashMap<SnId, Vec<ExtentAsk>> {
     let mut groups: HashMap<SnId, Vec<ExtentAsk>> = HashMap::new();
     for (row_index, row) in rows.iter().enumerate() {
         groups.entry(row.sn).or_default().push(ExtentAsk {
-            rows: vec![row_index],
+            row: row_index,
             name: StreamName { range, stream: row.stream, created: row.created },
-            from: if row_index == 0 {
-                first_from
-            } else {
-                next_stream_start(row, None, info_range)
-            },
+            from: if row_index == 0 { first_from } else { ListingStart::Record(SRoff::ZERO) },
         });
     }
     groups
-}
-
-/// Start later stream listings in the coordinate system used by the range. Packed
-/// objects have one stream and must find their backing physical extent by record.
-fn next_stream_start(
-    row: &StreamRow,
-    packed: Option<PackedSlice>,
-    range: Option<InfoRange>,
-) -> ListingStart {
-    match (packed, range.map(|range| range.metric)) {
-        (Some(slice), _) => ListingStart::Record(slice.stream_record_offset),
-        (None, Some(InfoMetric::Logical)) => ListingStart::Logical(SLoff::ZERO),
-        (None, Some(InfoMetric::Extents)) => ListingStart::Ordinal(0),
-        (None, Some(InfoMetric::Records)) | (None, None) => {
-            ListingStart::Record(row.stream_record_offset)
-        }
-    }
 }
 
 fn ask_extents(asked: &[ExtentAsk], limit: u64, instances: bool) -> Req {
@@ -2364,14 +2115,12 @@ fn receive_extents(
         ));
     }
     for (ask, (run, _)) in asked.iter().zip(&replies) {
-        if run.stream != ask.name.stream || ask.rows.iter().any(|row| *row >= slots.len()) {
+        if run.stream != ask.name.stream || ask.row >= slots.len() {
             return Err(common::Error::new("SN extent response does not match its request"));
         }
     }
     for (ask, reply) in asked.iter().zip(replies) {
-        for row in &ask.rows {
-            slots[*row] = Some(reply.clone());
-        }
+        slots[ask.row] = Some(reply);
     }
     Ok(())
 }
@@ -2429,7 +2178,7 @@ fn merge_object_info(mut held: Levelled, runs: &[Option<ExtentReply>], limit: u6
     assert_eq!(held.rows.len(), runs.len());
     for (row, reply) in held.rows.iter_mut().zip(runs) {
         if let Some((run, rows)) = reply {
-            let mut rows: Vec<_> = if let Some(slice) = packed {
+            let rows: Vec<_> = if let Some(slice) = packed {
                 rows.iter()
                     .filter(|extent| {
                         extent.id == slice.extent && extent.created == slice.extent_created
@@ -2439,42 +2188,6 @@ fn merge_object_info(mut held: Levelled, runs: &[Option<ExtentReply>], limit: u6
             } else {
                 rows.clone()
             };
-            let framing_for_rows = framing.unwrap_or(Framing::Length);
-            if framing_for_rows.overhead() != 0 {
-                for extent in &mut rows {
-                    if extent.first_logical.is_some() && extent.first_record.is_some() {
-                        let visible_start = extent
-                            .first_logical
-                            .number()
-                            .saturating_add(
-                                extent
-                                    .first_record
-                                    .number()
-                                    .saturating_mul(framing_for_rows.overhead() as u64),
-                            )
-                            .min(SLoff::MAX.number());
-                        extent.first_logical = SLoff::new(visible_start);
-                    }
-                    extent.logical = if extent.logical.is_none() || extent.records.is_none() {
-                        common::offset::ELoff::NONE
-                    } else {
-                        framing_for_rows
-                            .visible_length(extent.logical.number(), extent.records.number())
-                            .map(|n| {
-                                common::offset::ELoff::new(
-                                    n.min(common::offset::ELoff::MAX.number()) as u32,
-                                )
-                            })
-                            .unwrap_or(common::offset::ELoff::MAX)
-                    };
-                }
-            }
-            if let Some(range) = held.range {
-                rows.retain_mut(|extent| {
-                    extent.selected = extent.selected_by(row, packed, range);
-                    extent.selected.is_some()
-                });
-            }
             if let Some(slice) = packed {
                 row.totals = Totals {
                     extents: ExtentId::FIRST,
@@ -2496,6 +2209,21 @@ fn merge_object_info(mut held: Levelled, runs: &[Option<ExtentReply>], limit: u6
             }
             body.push(row.arg());
             for extent in &rows {
+                let mut extent = extent.clone();
+                if let Some(framing) = framing.filter(|f| f.overhead() != 0) {
+                    extent.logical = if extent.logical.is_none() || extent.records.is_none() {
+                        common::offset::ELoff::NONE
+                    } else {
+                        framing
+                            .visible_length(extent.logical.number(), extent.records.number())
+                            .map(|n| {
+                                common::offset::ELoff::new(
+                                    n.min(common::offset::ELoff::MAX.number()) as u32,
+                                )
+                            })
+                            .unwrap_or(common::offset::ELoff::MAX)
+                    };
+                }
                 body.extend(extent.args());
             }
             given += rows.len() as u64;
@@ -2540,7 +2268,6 @@ struct Gather {
     head: Vec<Arg>,
     rows: Vec<StreamRow>,
     shape: Shape,
-    range: Option<common::info::InfoRange>,
     hide_rows: bool,
     instances: bool,
     limit: u64,
@@ -2551,7 +2278,6 @@ struct BatchCountGather {
     reply: Option<Respond>,
     base: Vec<Arg>,
     runs: Vec<Option<ExtentReply>>,
-    ranges: Vec<Option<InfoRange>>,
     failed: Option<Resp>,
 }
 
@@ -6060,7 +5786,7 @@ impl DN {
         // ⚠️ The whole name per stream, not the id: the SN keys streams by
         // `(RangeId, StreamId, CreateSec)` (#109), and the DN is what holds all three.
         // The DN's own range, which it already holds — see `DN::mine`.
-        let by_sn = extent_asks_from(self.mine, &levelled.rows, levelled.from, levelled.range);
+        let by_sn = extent_asks_from(self.mine, &levelled.rows, levelled.from);
         if by_sn.is_empty() {
             return reply.send(Resp::from_args(Status::Ok, levelled.args()).id(0));
         }
@@ -6075,7 +5801,6 @@ impl DN {
             head: levelled.head,
             rows: levelled.rows,
             shape: levelled.shape,
-            range: levelled.range,
             hide_rows: levelled.hide_rows,
             instances: levelled.instances,
             limit,
@@ -6118,7 +5843,7 @@ impl DN {
     }
 
     /// Parse one batch-info request.
-    fn read_batch_info(request: &Req) -> Result<(Vec<String>, Want, Vec<Option<InfoRange>>), Resp> {
+    fn read_batch_info(request: &Req) -> Result<(Vec<String>, Want), Resp> {
         let (mut payload, rest) =
             structure(&request.args(), Op::BatchInfo, "a batch-object-info request")
                 .map_err(|e| Resp::error(Status::BadRequest, e.to_string()))?;
@@ -6138,8 +5863,6 @@ impl DN {
         } else {
             Want::plain()
         };
-        let ranges = read_batch_ranges(&mut payload, count, want.range)
-            .map_err(|e| Resp::error(Status::BadRequest, e.to_string()))?;
         payload.done().map_err(|e| Resp::error(Status::BadRequest, e.to_string()))?;
         if !rest.is_empty() {
             return Err(Resp::error(
@@ -6147,12 +5870,12 @@ impl DN {
                 "a batch-object-info request has trailing arguments",
             ));
         }
-        Ok((names, want, ranges))
+        Ok((names, want))
     }
 
     /// Start a rich batch-info scatter.  The replies are intentionally not interpreted yet.
     fn begin_info_many(self: &Arc<Self>, process: &Arc<Process>, request: &Req, reply: Respond) {
-        let (names, want, ranges) = match Self::read_batch_info(request) {
+        let (names, want) = match Self::read_batch_info(request) {
             Ok(value) => value,
             Err(answer) => return reply.send(answer),
         };
@@ -6164,9 +5887,8 @@ impl DN {
                 format!("object-info cannot yet return {}", unsupported.join(", ")),
             ));
         }
-        let has_ranges = ranges.iter().any(Option::is_some);
         let beyond = want.beyond(BATCH_ANSWERS);
-        if beyond.is_empty() && !has_ranges {
+        if beyond.is_empty() {
             return reply.send(self.info_many(request));
         }
         if matches!(want.from, Start::Logical(_)) {
@@ -6190,8 +5912,7 @@ impl DN {
             base_payload.text(name);
         }
         base_payload.flag(true);
-        Want { detail: want.detail & BATCH_ANSWERS, range: None, ..want }.write(&mut base_payload);
-        write_batch_ranges(&ranges, &mut base_payload);
+        Want { detail: want.detail & BATCH_ANSWERS, ..want }.write(&mut base_payload);
         let base = self.info_many(&Req::new(Op::BatchInfo).structure(base_payload));
         if base.status != Status::Ok {
             return reply.send(base);
@@ -6200,7 +5921,7 @@ impl DN {
             Ok(rows) => rows,
             Err(e) => return reply.send(Resp::error(Status::Internal, e.to_string())),
         };
-        let by_sn = batch_extent_range_asks(self.mine, &rows, &ranges, from);
+        let by_sn = extent_asks(self.mine, &rows, from);
         if by_sn.is_empty() {
             return reply.send(base);
         }
@@ -6209,21 +5930,19 @@ impl DN {
             reply: Some(reply),
             base: base.into_args(),
             runs: vec![None; rows.len()],
-            ranges: ranges.clone(),
             failed: None,
         }));
         for (sn, at) in by_sn {
             let identity = format!("SN{sn}");
-            let ask = ask_extent_ranges(&at, limit, want.wants(Detail::Instances));
+            let ask = ask_extents(&at, limit, want.wants(Detail::Instances));
             let waiting = Arc::clone(&gather);
-            let callback_asks = at.clone();
             if let Err(e) = process.ask(&identity, &ask, move |answer| {
-                batch_extent_ranges_arrived(&waiting, &callback_asks, answer, limit);
+                batch_arrived(&waiting, &at, answer, limit);
             }) {
                 logw!("could not reach an SN", "sn {identity},{e}");
-                batch_extent_ranges_arrived(
+                batch_arrived(
                     &gather,
-                    &at,
+                    &[],
                     Resp::error(Status::Internal, format!("could not reach {identity}")),
                     limit,
                 );
@@ -6244,7 +5963,7 @@ impl DN {
     fn info_many(&self, request: &Req) -> Resp {
         // The names, then one want field for all of them — a batch asks the same question about
         // every name, so carrying it per name would repeat it a thousand times (§9.1.3.11).
-        let (names, want, ranges) = match Self::read_batch_info(request) {
+        let (names, want) = match Self::read_batch_info(request) {
             Ok(value) => value,
             Err(answer) => return answer,
         };
@@ -6270,13 +5989,12 @@ impl DN {
         // Whether the last name given was described completely. Only the last one can be partial:
         // an earlier one stopping short would have spent the whole limit.
         let mut whole = true;
-        for (index, name) in names.iter().enumerate() {
+        for name in &names {
             let name = name.as_str();
             // What this name will cost, before committing to it: an object, plus its streams if
             // they were asked for. ⚠️ Measured first so the answer never overruns the limit — the
             // §17.22.2 bug was spending a cap and then spending it again.
-            let item_want = Want { range: ranges[index], ..want };
-            let piece = self.piece(name, &item_want, limit.saturating_sub(spent));
+            let piece = self.piece(name, &want, limit.saturating_sub(spent));
             let cost = piece.as_ref().map_or(1, |piece| piece.entries);
             if given > 0 && spent + cost > limit {
                 break;
@@ -6400,7 +6118,6 @@ impl DN {
     fn apply_seal_state(&self, state: &mut DNState, cmd: &DnSealCmd) -> common::Result<()> {
         let DNState { object_table, stream_table, reference_tree_pool, .. } = state;
         stream_table.reclaim();
-        let empty_stream = is_empty_sealed_stream(cmd.done);
         let Some(object) = object_table.get_mut(cmd.name.as_str()) else { return Ok(()) };
         if object.id != cmd.object
             || object.created != cmd.object_created
@@ -6419,8 +6136,7 @@ impl DN {
             return Ok(());
         }
         if let Some(next) = cmd.next {
-            let existing_streams = object.streams.len().saturating_sub(usize::from(empty_stream));
-            if existing_streams >= self.config.max_streams_per_object as usize {
+            if object.streams.len() >= self.config.max_streams_per_object as usize {
                 return Err(common::Error::new(
                     "DN rollover exceeds the configured stream-reference limit",
                 ));
@@ -6440,9 +6156,6 @@ impl DN {
                 return Ok(());
             }
             stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
-            if empty_stream && !object.streams.remove_empty_tail(reference_tree_pool, cmd.stream) {
-                return Err(common::Error::new("sealed empty stream was not the object tail"));
-            }
             stream_table
                 .install(Stream::new(next.stream, next.sn, next.created))
                 .map_err(|error| common::Error::new(error.to_string()))?;
@@ -6450,9 +6163,6 @@ impl DN {
             self.streams.fetch_add(1, Ordering::Relaxed);
         } else {
             stream_table[cmd.stream.get() as usize].set_done(cmd.done)?;
-            if empty_stream && !object.streams.remove_empty_tail(reference_tree_pool, cmd.stream) {
-                return Err(common::Error::new("sealed empty stream was not the object tail"));
-            }
             object.sealed = true;
         }
         Ok(())
@@ -6543,14 +6253,9 @@ impl DN {
         if object.id != cmd.object
             || object.created != cmd.object_created
             || !object.deletion.readable(false)
+            || !object.contains_stream(&state.stream_table, &state.reference_tree_pool, cmd.stream)
         {
             return bad("object changed while sealing");
-        }
-        let contains_sealed_stream =
-            object.contains_stream(&state.stream_table, &state.reference_tree_pool, cmd.stream);
-        let empty_stream = is_empty_sealed_stream(cmd.done);
-        if (empty_stream && contains_sealed_stream) || (!empty_stream && !contains_sealed_stream) {
-            return bad("sealed stream reference does not match its final contents");
         }
         let Some(held) = state.stream_table.get(cmd.stream.get() as usize) else {
             return bad("sealed stream disappeared");
@@ -6573,11 +6278,9 @@ impl DN {
             {
                 return bad("rollover did not declare the next stream");
             }
-        } else if (!empty_stream
-            && object
-                .last(&state.stream_table, &state.reference_tree_pool)
-                .is_none_or(|(_, last)| last.id != cmd.stream))
-            || (empty_stream && !object.sealed)
+        } else if object
+            .last(&state.stream_table, &state.reference_tree_pool)
+            .is_none_or(|(_, last)| last.id != cmd.stream)
         {
             return bad("seal-object named a non-tail stream");
         }
@@ -6614,7 +6317,6 @@ impl DN {
             return Err(common::Error::new("empty DN create action"));
         }
         let packed_create = cmd.rows.len() == 1 && cmd.rows[0].packed.is_some() && cmd.flags.seal();
-        let done = cmd.done;
         let all_streamless = cmd.rows.iter().all(|row| row.stream.is_none());
         if cmd.rows.iter().any(|row| row.stream.is_none()) && !all_streamless {
             return Err(common::Error::new(
@@ -6664,10 +6366,7 @@ impl DN {
                             && object.keyed == row.keyed
                             && object.purge_only == cmd.flags.purge_only()
                             && object.framing == row.framing
-                            && if row.stream.is_none()
-                                || (row.packed.is_none()
-                                    && done.is_some_and(is_empty_sealed_stream))
-                            {
+                            && if row.stream.is_none() {
                                 object.streams.is_empty()
                             } else {
                                 object.streams.len() == 1
@@ -6791,6 +6490,7 @@ impl DN {
         let mut added = 0u64;
         let mut added_streams = 0u64;
         let table = &mut *stream_table;
+        let done = cmd.done;
         for (row, choice) in cmd.rows.into_iter().zip(choices) {
             if matches!(choice, Choice::Keep) {
                 object_table.cancel_pending(row.id.get());
@@ -6833,16 +6533,12 @@ impl DN {
             }
             if matches!(choice, Choice::Attach) {
                 let object = object_table.get_mut(row.name.as_str()).expect("attached object");
-                let omit_empty = row.packed.is_none() && done.is_some_and(is_empty_sealed_stream);
-                if !omit_empty {
-                    object
-                        .add_stream(reference_tree_pool, table, row.stream)
-                        .expect("attached stream predecessor is sealed");
-                }
+                object
+                    .add_stream(reference_tree_pool, table, row.stream)
+                    .expect("attached stream predecessor is sealed");
                 object.sealed = cmd.flags.seal();
                 continue;
             }
-            let omit_empty = row.packed.is_none() && done.is_some_and(is_empty_sealed_stream);
             object_table
                 .insert_value(
                     &row.name,
@@ -6852,7 +6548,7 @@ impl DN {
                         purge_only: cmd.flags.purge_only(),
                         id: row.id,
                         framing: row.framing,
-                        streams: if row.stream.is_none() || omit_empty {
+                        streams: if row.stream.is_none() {
                             ObjectStreams::new()
                         } else {
                             ObjectStreams::One(row.stream)
@@ -7125,265 +6821,33 @@ impl DN {
 }
 
 /// Stream rows in the already selected batch prefix, in original request order.
-fn batch_stream_rows(
-    args: &[Arg],
-) -> common::Result<Vec<(usize, Option<PackedSlice>, Option<ObjectName>, StreamRow)>> {
+fn batch_stream_rows(args: &[Arg]) -> common::Result<Vec<StreamRow>> {
     let (batch, rest) = Batch::of_args(args)?;
     let mut all = Vec::new();
-    for (index, piece) in Batch::pieces(rest, batch.given)?.into_iter().enumerate() {
+    for piece in Batch::pieces(rest, batch.given)? {
         let (shape, rest) = Shape::of_args(piece)?;
-        let (described, rest) = Described::of_args(rest)?;
+        let (_, rest) = Described::of_args(rest)?;
         let (rows, rest) = StreamRow::some_of_args(rest, shape.given.number())?;
         if !rest.is_empty() {
             return Err(common::Error::new("batch base has trailing rows"));
         }
-        let object = described.map(|it| it.object);
-        let packed = described.and_then(|it| it.packed);
-        all.extend(rows.into_iter().map(|row| (index, packed, object, row)));
+        all.extend(rows);
     }
     Ok(all)
 }
 
-fn batch_extent_range_asks(
-    range: RangeId,
-    rows: &[(usize, Option<PackedSlice>, Option<ObjectName>, StreamRow)],
-    ranges: &[Option<InfoRange>],
-    default_from: ORoff,
-) -> HashMap<SnId, Vec<BatchExtentRangeAsk>> {
-    let mut groups: HashMap<SnId, Vec<BatchExtentRangeAsk>> = HashMap::new();
-    let mut previous_item = None;
-    for (row_index, (item, packed, _, row)) in rows.iter().enumerate() {
-        let first_for_item = previous_item != Some(*item);
-        previous_item = Some(*item);
-        let query = ranges.get(*item).copied().flatten();
-        if query.is_some_and(|query| query.length == 0) {
-            continue;
-        }
-        let (start, end) = match (packed, query) {
-            (Some(slice), Some(query)) => {
-                let intersects = match query.metric {
-                    InfoMetric::Records => {
-                        query.start < slice.records.number() && query.end() > 0 && query.length != 0
-                    }
-                    InfoMetric::Logical => {
-                        query.start < slice.logical_length.number()
-                            && query.end() > 0
-                            && query.length != 0
-                    }
-                    InfoMetric::Extents => query.start == 0 && query.end() > 0 && query.length != 0,
-                };
-                if !intersects {
-                    continue;
-                }
-                (
-                    ListingStart::Record(slice.stream_record_offset),
-                    Some(ListingStart::Record(
-                        slice.stream_record_offset.plus(slice.records).unwrap_or(SRoff::MAX),
-                    )),
-                )
-            }
-            (None, Some(query)) => {
-                let start = match query.metric {
-                    InfoMetric::Records => ListingStart::Record(
-                        row.stream_record_offset
-                            .plus(SRoff::new(query.start.saturating_sub(row.first_record.number())))
-                            .unwrap_or(SRoff::MAX),
-                    ),
-                    InfoMetric::Logical => ListingStart::Logical(SLoff::new(
-                        query.start.saturating_sub(row.first_logical.number()),
-                    )),
-                    InfoMetric::Extents => ListingStart::Ordinal(if row.first_extent.is_none() {
-                        0
-                    } else {
-                        query.start.saturating_sub(row.first_extent.number())
-                    }),
-                };
-                let end = match query.metric {
-                    InfoMetric::Records => ListingStart::Record(
-                        row.stream_record_offset
-                            .plus(SRoff::new(
-                                (query.end().min(u128::from(SRoff::MAX.number())) as u64)
-                                    .saturating_sub(row.first_record.number()),
-                            ))
-                            .unwrap_or(SRoff::MAX),
-                    ),
-                    InfoMetric::Logical => ListingStart::Logical(SLoff::new(
-                        (query.end().min(u128::from(SLoff::MAX.number())) as u64)
-                            .saturating_sub(row.first_logical.number()),
-                    )),
-                    InfoMetric::Extents => ListingStart::Ordinal(
-                        (query.end().min(u128::from(u64::MAX)) as u64)
-                            .saturating_sub(row.first_extent.number()),
-                    ),
-                };
-                (start, Some(end))
-            }
-            (Some(slice), None) => (
-                if first_for_item {
-                    ListingStart::Record(
-                        slice
-                            .stream_record_offset
-                            .plus(stream_start(default_from, row.first_record))
-                            .unwrap_or(SRoff::MAX),
-                    )
-                } else {
-                    ListingStart::Record(slice.stream_record_offset)
-                },
-                None,
-            ),
-            (None, None) => (
-                if first_for_item {
-                    ListingStart::Record(
-                        row.stream_record_offset
-                            .plus(stream_start(default_from, row.first_record))
-                            .unwrap_or(SRoff::MAX),
-                    )
-                } else {
-                    ListingStart::Record(row.stream_record_offset)
-                },
-                None,
-            ),
-        };
-        let name = StreamName { range, stream: row.stream, created: row.created };
-        groups.entry(row.sn).or_default().push(BatchExtentRangeAsk {
-            row: row_index,
-            query: row_index as u64,
-            name,
-            start,
-            end,
-        });
-    }
-    groups
-}
-
-fn ask_extent_ranges(asked: &[BatchExtentRangeAsk], limit: u64, instances: bool) -> Req {
-    let mut payload = StructWriter::new();
-    ExtentRangeRequest {
-        limit,
-        instances,
-        at: asked
-            .iter()
-            .map(|ask| ExtentRangeQuery {
-                id: ask.query,
-                name: ask.name,
-                start: ask.start,
-                end: ask.end,
-            })
-            .collect(),
-    }
-    .write_payload(&mut payload);
-    Req::new(Op::ListExtentRanges).structure(payload)
-}
-
-fn batch_extent_ranges_arrived(
+fn batch_arrived(
     gather: &Arc<Mutex<BatchCountGather>>,
-    asked: &[BatchExtentRangeAsk],
+    asked: &[ExtentAsk],
     answer: Resp,
     limit: u64,
 ) {
-    let answer = pending_batch_extent_range_answer(answer, asked);
+    let answer = pending_stream_answer(answer, asked);
     let mut held = gather.lock().expect("batch-info gather");
     if answer.status != Status::Ok {
         held.failed.get_or_insert(answer);
-    } else {
-        let parsed = (|| -> common::Result<ExtentRangeSet> {
-            let (set, rest) = ExtentRangeSet::of_args(answer.args())?;
-            if !rest.is_empty() {
-                return Err(common::Error::new("SN extent-range response has trailing rows"));
-            }
-            let mut by_query = HashMap::with_capacity(asked.len());
-            for ask in asked {
-                if by_query.insert(ask.query, ask).is_some() {
-                    return Err(common::Error::new("duplicate extent-range query id"));
-                }
-            }
-            for matched in &set.matches {
-                let ask = by_query.get(&matched.query).ok_or_else(|| {
-                    common::Error::new("SN returned an unknown extent-range query")
-                })?;
-                let stream_range = usize::try_from(matched.stream_range)
-                    .map_err(|_| common::Error::new("SN stream-range index does not fit"))?;
-                let range = set
-                    .ranges
-                    .get(stream_range)
-                    .ok_or_else(|| common::Error::new("SN returned an unknown stream range"))?;
-                let stream_index = usize::try_from(range.stream)
-                    .map_err(|_| common::Error::new("SN stream index does not fit"))?;
-                let stream = set
-                    .streams
-                    .get(stream_index)
-                    .ok_or_else(|| common::Error::new("SN range names an unknown stream"))?;
-                if stream.name != ask.name
-                    || ask.row >= held.runs.len()
-                    || matched.metric != listing_metric(ask.start)
-                {
-                    return Err(common::Error::new(
-                        "SN extent-range response does not match its request",
-                    ));
-                }
-                if held.runs[ask.row].is_some() {
-                    return Err(common::Error::new("SN returned an extent range twice"));
-                }
-                let first = usize::try_from(matched.start.extent)
-                    .map_err(|_| common::Error::new("extent-range start does not fit"))?;
-                let end = usize::try_from(matched.end.extent)
-                    .map_err(|_| common::Error::new("extent-range end does not fit"))?
-                    .saturating_add(u8::from(matched.end.offset.is_nonzero()) as usize);
-                let available = usize::try_from(range.references)
-                    .map_err(|_| common::Error::new("extent-range count does not fit"))?;
-                if first > end || end > available {
-                    return Err(common::Error::new("SN returned invalid extent-range bounds"));
-                }
-                let base = usize::try_from(range.first_reference)
-                    .map_err(|_| common::Error::new("extent-range base does not fit"))?;
-                let first = base
-                    .checked_add(first)
-                    .ok_or_else(|| common::Error::new("extent-range start overflows"))?;
-                let end = base
-                    .checked_add(end)
-                    .ok_or_else(|| common::Error::new("extent-range end overflows"))?;
-                let references = set.references.get(first..end).ok_or_else(|| {
-                    common::Error::new("SN extent-reference slice is out of bounds")
-                })?;
-                let mut rows = Vec::with_capacity(references.len());
-                for reference in references {
-                    let info_index = usize::try_from(reference.extent_info).map_err(|_| {
-                        common::Error::new("SN extent-info index does not fit in memory")
-                    })?;
-                    let info = set.extent_infos.get(info_index).ok_or_else(|| {
-                        common::Error::new("SN reference names an unknown extent info")
-                    })?;
-                    rows.push(ExtentRow {
-                        sn: stream.sn,
-                        id: info.id,
-                        created: info.created,
-                        first_record: reference.first_record,
-                        first_logical: reference.first_logical,
-                        ordinal: reference.ordinal,
-                        records: info.records,
-                        logical: info.logical,
-                        length: info.length,
-                        disks: info.disks.clone(),
-                        selected: None,
-                    });
-                }
-                let run = ExtentRun {
-                    stream: stream.name.stream,
-                    totals: stream.totals,
-                    given: ExtentId::of_number(rows.len() as u64)?,
-                    next: if range.next_ordinal == UNKNOWN {
-                        SRoff::NONE
-                    } else {
-                        range.next_record
-                    },
-                };
-                held.runs[ask.row] = Some((run, rows));
-            }
-            Ok(set)
-        })();
-        if let Err(e) = parsed {
-            held.failed.get_or_insert(Resp::error(Status::Internal, e.to_string()));
-        }
+    } else if let Err(e) = receive_extents(&mut held.runs, asked, answer.args()) {
+        held.failed.get_or_insert(Resp::error(Status::Internal, e.to_string()));
     }
     held.left -= 1;
     if held.left != 0 {
@@ -7392,49 +6856,14 @@ fn batch_extent_ranges_arrived(
     let failed = held.failed.take();
     let base = std::mem::take(&mut held.base);
     let runs = std::mem::take(&mut held.runs);
-    let ranges = std::mem::take(&mut held.ranges);
     let reply = held.reply.take().expect("the last response owns the reply");
     drop(held);
-    let response = failed.unwrap_or_else(|| merge_batch_info_ranges(base, &runs, limit, &ranges));
-    reply.send(response);
-}
-
-fn pending_batch_extent_range_answer(answer: Resp, asked: &[BatchExtentRangeAsk]) -> Resp {
-    if answer.status != Status::NotFound {
-        return answer;
-    }
-    let Some(message) = answer.message() else { return answer };
-    let Some(missing) = message.strip_prefix("no ") else { return answer };
-    let Some(ask) = asked.iter().find(|ask| ask.name.to_string() == missing) else {
-        return answer;
-    };
-    Resp::error(
-        Status::NotFound,
-        format!("pending: DN declares {}, but SN has not created it", ask.name),
-    )
-}
-
-fn listing_metric(start: ListingStart) -> InfoMetric {
-    match start {
-        ListingStart::Record(_) => InfoMetric::Records,
-        ListingStart::Logical(_) => InfoMetric::Logical,
-        ListingStart::Ordinal(_) => InfoMetric::Extents,
-    }
+    reply.send(failed.unwrap_or_else(|| merge_batch_info(base, &runs, limit)));
 }
 
 /// Merge SN extent runs into the batch body, retaining stream-relative positions.
 /// Each parent stream row carries its object-relative base once.
-#[cfg(test)]
 fn merge_batch_info(args: Vec<Arg>, runs: &[Option<ExtentReply>], limit: u64) -> Resp {
-    merge_batch_info_ranges(args, runs, limit, &[])
-}
-
-fn merge_batch_info_ranges(
-    args: Vec<Arg>,
-    runs: &[Option<ExtentReply>],
-    limit: u64,
-    ranges: &[Option<InfoRange>],
-) -> Resp {
     let merge = || -> common::Result<Vec<Arg>> {
         let (mut batch, rest) = Batch::of_args(&args)?;
         let pieces = Batch::pieces(rest, batch.given)?;
@@ -7463,7 +6892,6 @@ fn merge_batch_info_ranges(
                     head: described.map_or_else(Described::missing, |row| row.args()),
                     rows,
                     from: ListingStart::Record(SRoff::ZERO),
-                    range: ranges.get(i).copied().flatten(),
                     hide_rows: false,
                     instances: false,
                 },
@@ -8971,13 +8399,10 @@ mod tests {
             id: ExtentId::new(3),
             created: TimeSec::new(100),
             first_record: SRoff::new((1 << 32) + 7),
-            first_logical: SLoff::new((1 << 32) + 70),
-            ordinal: 1,
             records: common::offset::ERoff::new(13),
             logical: common::offset::ELoff::new(100),
             length: common::offset::ECoff::new(80),
             disks: vec![],
-            selected: None,
         };
         (summary, run, extent)
     }
@@ -9066,7 +8491,7 @@ mod tests {
             stream: StreamId::new(7),
             created: TimeSec::new(500),
         };
-        let asked = [ExtentAsk { rows: vec![0], name, from: ListingStart::Record(SRoff::ZERO) }];
+        let asked = [ExtentAsk { row: 0, name, from: ListingStart::Record(SRoff::ZERO) }];
         let answer =
             pending_stream_answer(Resp::error(Status::NotFound, format!("no {name}")), &asked);
         assert_eq!(answer.status, Status::NotFound);
