@@ -6160,13 +6160,14 @@ impl DN {
         // Whether the last name given was described completely. Only the last one can be partial:
         // an earlier one stopping short would have spent the whole limit.
         let mut whole = true;
+        let state = self.state_read();
         for (index, name) in names.iter().enumerate() {
             let name = name.as_str();
             // What this name will cost, before committing to it: an object, plus its streams if
             // they were asked for. ⚠️ Measured first so the answer never overruns the limit — the
             // §17.22.2 bug was spending a cap and then spending it again.
             let item_want = Want { range: ranges[index], ..want };
-            let piece = self.piece(name, &item_want, limit.saturating_sub(spent));
+            let piece = self.piece(&state, name, &item_want, limit.saturating_sub(spent));
             let cost = piece.as_ref().map_or(1, |piece| piece.entries);
             if given > 0 && spent + cost > limit {
                 break;
@@ -6192,6 +6193,7 @@ impl DN {
             }
             given += 1;
         }
+        drop(state);
 
         // Where to resume. ⚠️ A name given only in part leaves the answer incomplete even when
         // every name was reached, so the continuation is *that* name rather than the one after it —
@@ -6209,9 +6211,8 @@ impl DN {
 
     /// One name's worth of a batch answer, and what it costs in entries.
     ///
-    /// ⚠️ **Takes the global read lock** — see `look`.
-    fn piece(&self, name: &str, want: &Want, room: u64) -> Option<Piece> {
-        let state = self.state_read();
+    /// Uses the global read guard held across the whole batch.
+    fn piece(&self, state: &DNState, name: &str, want: &Want, room: u64) -> Option<Piece> {
         let object = state.object_table.get(name)?;
         if !object.deletion.readable(false) {
             return None;
