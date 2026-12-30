@@ -1187,7 +1187,11 @@ fn write_disk_extent_indexes(
     Ok((range(file, start)?, chunks, entries))
 }
 
-fn stream_head(stream: &SnStream, extra: Option<&Extra<StreamExtra>>) -> Result<StreamHead> {
+fn stream_head(
+    stream: &SnStream,
+    extra: Option<&Extra<StreamExtra>>,
+    extents: &ExtentTable,
+) -> Result<StreamHead> {
     if stream.deletion.extra() != extra.is_some() {
         return Err(Error::new("SN stream extra flag does not match its checkpoint data"));
     }
@@ -1198,11 +1202,16 @@ fn stream_head(stream: &SnStream, extra: Option<&Extra<StreamExtra>>) -> Result<
         flags: stream.deletion.bits(),
         creator: stream.creator.get(),
         sealed_len: u64::try_from(
-            usize::from(!stream.sealed.is_none())
-                + extra.map_or(0, |extra| extra.references.extents.len()),
+            if let Some(extra) = extra
+                && !extra.references.extents.is_empty()
+            {
+                extra.references.extents.len()
+            } else {
+                usize::from(!stream.last.is_none() && extents[stream.last.get() as usize].sealed)
+            },
         )
         .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?,
-        open: stream.open.map(|id| u64::from(id.get())),
+        open: stream.open_extent(extents).map(|id| u64::from(id.get())),
         sealed_records: stream.sealed_records.number(),
         sealed_stream: stream.sealed_stream,
         retain_until: stream
@@ -1217,8 +1226,9 @@ fn write_stream(
     stream: &SnStream,
     extra: Option<&Extra<StreamExtra>>,
     pool: &common::reference_tree::SnReferenceTreePool,
+    extents: &ExtentTable,
 ) -> Result<()> {
-    write_piece(file, &stream_head(stream, extra)?)?;
+    write_piece(file, &stream_head(stream, extra, extents)?)?;
     let mut ids = Vec::with_capacity(REF_CHUNK);
     let mut error = None;
     let mut write_id = |id: ExtentId| {
@@ -1234,13 +1244,14 @@ fn write_stream(
             ids = Vec::with_capacity(REF_CHUNK);
         }
     };
-    if !stream.sealed.is_none() {
-        write_id(stream.sealed);
-    }
-    if let Some(extra) = extra {
+    if let Some(extra) = extra
+        && !extra.references.extents.is_empty()
+    {
         extra.references.extents.for_each(pool, |id| {
             write_id(id);
         });
+    } else if !stream.last.is_none() && extents[stream.last.get() as usize].sealed {
+        write_id(stream.last);
     }
     if let Some(error) = error {
         return Err(error);
@@ -1274,6 +1285,7 @@ fn encode_stream_chunk(state: &SNState, first: u64, span: u64) -> Result<(u64, V
                 stream,
                 state.stream_extras.get(&stream.name),
                 &state.reference_tree_pool,
+                &state.extent_table,
             ) {
                 result = Err(error);
                 return;
@@ -2258,7 +2270,8 @@ fn read_stream(
     }
     let sealed_len = usize::try_from(row.sealed_len)
         .map_err(|_| Error::new("SN checkpoint stream extent list is too large"))?;
-    let has_tail = sealed_len > 1;
+    let open = row.open.map(ExtentId::of_number).transpose()?;
+    let has_tail = sealed_len > 1 || (open.is_some() && sealed_len != 0);
     if flags.extra() != (flags.soft_deleted() || has_tail) {
         return Err(Error::new("SN checkpoint stream EXTRA flag has no sidecar data"));
     }
@@ -2278,19 +2291,15 @@ fn read_stream(
         }
     }
     let mut stream = SnStream::with_flags(name, SnId::new(row.creator), flags);
-    let (inline, tail_ids) = match sealed.len() {
-        0 => (ExtentId::NONE, Vec::new()),
-        1 => (sealed[0], Vec::new()),
-        _ => (ExtentId::NONE, sealed),
-    };
+    let last_sealed = sealed.last().copied().unwrap_or(ExtentId::NONE);
+    let tail_ids = if has_tail { sealed } else { Vec::new() };
     let tail = ExtentRefs::from_ids(tree_pool, tail_ids, |id| {
         let extent = extents
             .get(id.get() as usize)
             .ok_or_else(|| Error::new("SN checkpoint stream references an unknown extent"))?;
         Ok((extent.records.number(), extent.logical.number(), u64::from(extent.compressed.get())))
     })?;
-    stream.sealed = inline;
-    stream.open = row.open.map(ExtentId::of_number).transpose()?;
+    stream.last = open.unwrap_or(last_sealed);
     stream.sealed_records = SRoff::of_number(row.sealed_records)?;
     stream.sealed_stream = row.sealed_stream;
     let extra = if flags.extra() {
