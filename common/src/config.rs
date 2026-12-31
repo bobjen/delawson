@@ -303,6 +303,34 @@ impl Logging {
     }
 }
 
+/// Maximum number of staging units supported by the current inline roster.
+pub const MAX_STAGE_UNITS: usize = 4;
+
+/// Number of EN units holding each stage's temporary data. Kept separate from
+/// final extent instance count because the two may use different coding.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stages {
+    pub units: usize,
+}
+
+impl Default for Stages {
+    fn default() -> Self {
+        Self { units: MAX_STAGE_UNITS }
+    }
+}
+
+impl Stages {
+    fn validate(&self) -> Result<()> {
+        if self.units == 0 || self.units > MAX_STAGE_UNITS {
+            return Err(Error::new(format!(
+                "stages.units must be between 1 and {MAX_STAGE_UNITS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// How many instances an extent has, and how many must have written an append
 /// before it is durable.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -479,6 +507,8 @@ struct ClusterFile {
     ks: KsBootstrap,
     failure_domains: FailureDomains,
     extents: Extents,
+    #[serde(default)]
+    stages: Stages,
     rings: Rings,
     messaging: Messaging,
     logging: Logging,
@@ -504,6 +534,7 @@ pub struct ClusterConfig {
     pub ks: KsBootstrap,
     pub failure_domains: FailureDomains,
     pub extents: Extents,
+    pub stages: Stages,
     pub rings: Rings,
     pub messaging: Messaging,
     pub logging: Logging,
@@ -575,6 +606,7 @@ impl ClusterConfig {
             ks: file.ks,
             failure_domains: file.failure_domains,
             extents: file.extents,
+            stages: file.stages,
             rings: file.rings,
             messaging: file.messaging,
             logging: file.logging,
@@ -602,6 +634,7 @@ impl ClusterConfig {
             return Err(Error::new("failure_domains.levels is empty"));
         }
         self.extents.validate()?;
+        self.stages.validate()?;
         let mut seen = BTreeSet::new();
         for service in &self.services {
             if !seen.insert(&service.identity) {

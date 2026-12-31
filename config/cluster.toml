@@ -58,6 +58,11 @@ seal_bytes = 4194304
 # roughly a dozen MiB.
 per_stream = 3
 
+# Number of EN storage units in each temporary staging area. Kept separate from
+# final extent instances because the two may use different coding schemes.
+[stages]
+units = 4
+
 [rings]
 members = 1
 

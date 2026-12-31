@@ -974,16 +974,29 @@ impl<'a> JournalRead<'a> {
         if id.is_none() {
             return Err(Error::new("EN journal contains a stage with no id"));
         }
-        let mut members = [(EnId::new(0), DiskId::new(0)); STAGE_MEMBERS];
-        for member in &mut members {
-            *member = (EnId::new(self.u64()?), DiskId::new(self.u16()?));
-        }
-        for (at, member) in members.iter().enumerate() {
-            if members[..at].contains(member) {
+        let sentinel = (EnId::NONE, DiskId::NONE);
+        let mut members = [sentinel; STAGE_MEMBERS];
+        let mut member_count = 0usize;
+        let mut saw_unused = false;
+        for slot in 0..STAGE_MEMBERS {
+            let decoded = (EnId::new(self.u64()?), DiskId::new(self.u16()?));
+            if decoded == sentinel {
+                saw_unused = true;
+                continue;
+            }
+            if saw_unused || decoded.0.is_none() || decoded.1.is_none() {
+                return Err(Error::new("EN journal stage has invalid member padding"));
+            }
+            if members[..member_count].contains(&decoded) {
                 return Err(Error::new("EN journal stage contains duplicate members"));
             }
+            members[slot] = decoded;
+            member_count += 1;
         }
-        Ok(StageMembership { sn, id, members, journaled: true })
+        if member_count == 0 {
+            return Err(Error::new("EN journal stage has no members"));
+        }
+        Ok(StageMembership { sn, id, members, member_count: member_count as u8, journaled: true })
     }
 
     fn done(self) -> Result<()> {
@@ -1198,13 +1211,15 @@ struct DiskSnExtentList {
     slots: Vec<InstanceId>,
 }
 
-const STAGE_MEMBERS: usize = 4;
+const STAGE_MEMBERS: usize = common::config::MAX_STAGE_UNITS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StageMembership {
     sn: SnId,
     id: StageId,
     members: [(EnId, DiskId); STAGE_MEMBERS],
+    /// Number of active entries at the start of `members`.
+    member_count: u8,
     /// True after an append journal record containing this roster has synced.
     journaled: bool,
 }
@@ -1215,31 +1230,41 @@ impl StageMembership {
         id: StageId,
         members: &[(EnId, DiskId)],
         mine: (EnId, DiskId),
+        expected_members: usize,
     ) -> Result<Self> {
         if id.is_none()
-            || members.len() != STAGE_MEMBERS
+            || expected_members == 0
+            || expected_members > STAGE_MEMBERS
+            || members.len() != expected_members
             || members.iter().any(|(en, disk)| en.is_none() || disk.is_none())
             || !members.contains(&mine)
         {
-            return Err(Error::new("stage create must name this disk and exactly four members"));
+            return Err(Error::new(format!(
+                "stage create must name this disk and exactly {expected_members} members"
+            )));
         }
         for (at, member) in members.iter().enumerate() {
             if members[..at].contains(member) {
                 return Err(Error::new("stage create names one EN disk more than once"));
             }
         }
+        let mut stored_members = [(EnId::NONE, DiskId::NONE); STAGE_MEMBERS];
+        stored_members[..members.len()].copy_from_slice(members);
         Ok(Self {
             sn,
             id,
-            members: members
-                .try_into()
-                .map_err(|_| Error::new("stage create does not have four members"))?,
+            members: stored_members,
+            member_count: members.len() as u8,
             journaled: false,
         })
     }
 
+    fn active_members(&self) -> &[(EnId, DiskId)] {
+        &self.members[..usize::from(self.member_count)]
+    }
+
     fn roster(self) -> Vec<(EnId, DiskId)> {
-        self.members.to_vec()
+        self.members[..usize::from(self.member_count)].to_vec()
     }
 }
 
@@ -1521,6 +1546,7 @@ impl Extents {
         stage_id: StageId,
         members: Option<&[(EnId, DiskId)]>,
         mine: (EnId, DiskId),
+        expected_members: usize,
     ) -> Result<Vec<(EnId, DiskId)>> {
         if stage_id.is_none() {
             return if members.is_none() {
@@ -1534,12 +1560,13 @@ impl Extents {
         let mut rosters = self.stage_rosters.write().expect("stage rosters");
         if let Some(existing) = rosters.get(&key).copied() {
             if let Some(members) = members {
-                let requested = StageMembership::new(sn, stage_id, members, mine)?;
-                if requested.members != existing.members {
+                let requested =
+                    StageMembership::new(sn, stage_id, members, mine, expected_members)?;
+                if requested.active_members() != existing.active_members() {
                     return Err(Error::new("stage create conflicts with the known stage roster"));
                 }
             }
-            if !existing.members.contains(&mine) {
+            if !existing.active_members().contains(&mine) {
                 return Err(Error::new("EN disk does not belong to the referenced stage"));
             }
             return Ok(existing.roster());
@@ -1548,7 +1575,7 @@ impl Extents {
         let members = members.ok_or_else(|| {
             Error::new("EN does not know this stage; a stage-member descriptor is required")
         })?;
-        let stage = StageMembership::new(sn, stage_id, members, mine)?;
+        let stage = StageMembership::new(sn, stage_id, members, mine, expected_members)?;
         let roster = stage.roster();
         rosters.insert(key, stage);
         Ok(roster)
@@ -1576,7 +1603,7 @@ impl Extents {
         let known = rosters
             .get_mut(&(stage.sn, stage.id))
             .ok_or_else(|| Error::new("synced EN stage is missing from its roster table"))?;
-        if known.members != stage.members {
+        if known.active_members() != stage.active_members() {
             return Err(Error::new("synced EN stage roster changed before journal completion"));
         }
         known.journaled = true;
@@ -1587,7 +1614,7 @@ impl Extents {
         stage.journaled = true;
         let mut rosters = self.stage_rosters.write().expect("stage rosters");
         match rosters.get(&(stage.sn, stage.id)) {
-            Some(existing) if existing.members != stage.members => {
+            Some(existing) if existing.active_members() != stage.active_members() => {
                 Err(Error::new("EN journal contains conflicting stage rosters"))
             }
             Some(_) => Ok(()),
@@ -4189,7 +4216,7 @@ impl Disk {
             let localflags = Arc::clone(&current.localflags);
             let primary = held
                 .stage_membership(sn, stage_id)
-                .is_none_or(|stage| stage.members.first() == Some(&mine));
+                .is_none_or(|stage| stage.active_members().first() == Some(&mine));
             if primary && localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS != 0 {
                 let mut seal_replies = self.seal_replies.lock().expect("seal replies");
                 if localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS != 0 {
@@ -4331,13 +4358,14 @@ impl Disk {
         fake: bool,
         reply: Reply,
     ) -> Result<()> {
-        let stage_members = match self.reserve_append_extent(&appending, mine) {
-            Ok((_, members)) => members,
-            Err(error) => {
-                reply.send(bad(error));
-                return Ok(());
-            }
-        };
+        let stage_members =
+            match self.reserve_append_extent(&appending, mine, process.cluster.stages.units) {
+                Ok((_, members)) => members,
+                Err(error) => {
+                    reply.send(bad(error));
+                    return Ok(());
+                }
+            };
         if !stage_members.is_empty() && stage_members.first() != Some(&mine) {
             reply.send(bad("AppendExtent must target the primary member of its stage"));
             return Ok(());
@@ -4366,6 +4394,7 @@ impl Disk {
         &self,
         appending: &AppendBlock,
         mine: (EnId, DiskId),
+        expected_members: usize,
     ) -> Result<(usize, Vec<(EnId, DiskId)>)> {
         {
             let held = self.held.read().expect("extents");
@@ -4381,6 +4410,7 @@ impl Disk {
                     stage_id,
                     appending.stage_members.as_deref(),
                     mine,
+                    expected_members,
                 )?;
                 return Ok((place, members));
             }
@@ -4393,16 +4423,27 @@ impl Disk {
             appending.created,
         )?;
         let place = held.place(appending.sn, appending.extent, stage_id, appending.created)?;
-        let members =
-            held.resolve_stage(appending.sn, stage_id, appending.stage_members.as_deref(), mine)?;
+        let members = held.resolve_stage(
+            appending.sn,
+            stage_id,
+            appending.stage_members.as_deref(),
+            mine,
+            expected_members,
+        )?;
         Ok((place, members))
     }
 
-    fn create_stage(self: &Arc<Self>, stage: StageMembership, mine: (EnId, DiskId), reply: Reply) {
+    fn create_stage(
+        self: &Arc<Self>,
+        stage: StageMembership,
+        mine: (EnId, DiskId),
+        expected_members: usize,
+        reply: Reply,
+    ) {
         let stage = {
             let held = self.held.read().expect("extents");
             if let Some(known) = held.stage_membership(stage.sn, stage.id) {
-                if known.members != stage.members {
+                if known.active_members() != stage.active_members() {
                     reply.send(Resp::error(Status::BadRequest, "stage roster changed"));
                     return;
                 }
@@ -4410,9 +4451,13 @@ impl Disk {
                     reply.send(Resp::from_args(Status::Ok, Vec::new()));
                     return;
                 }
-            } else if let Err(error) =
-                held.resolve_stage(stage.sn, stage.id, Some(&stage.members), mine)
-            {
+            } else if let Err(error) = held.resolve_stage(
+                stage.sn,
+                stage.id,
+                Some(stage.active_members()),
+                mine,
+                expected_members,
+            ) {
                 reply.send(Resp::error(Status::BadRequest, error.to_string()));
                 return;
             }
@@ -5126,9 +5171,13 @@ impl Disk {
                 Ok(stage_id) => stage_id,
                 Err(error) => return bad(error),
             };
-            if let Err(error) =
-                held.resolve_stage(appending.sn, stage_id, appending.stage_members.as_deref(), mine)
-            {
+            if let Err(error) = held.resolve_stage(
+                appending.sn,
+                stage_id,
+                appending.stage_members.as_deref(),
+                mine,
+                process.cluster.stages.units,
+            ) {
                 return bad(error);
             }
             match held.place(appending.sn, appending.extent, stage_id, appending.created) {
@@ -5191,7 +5240,8 @@ impl Disk {
         let extent = appending.extent;
         let created = appending.created;
         let storage = self.storage.read().expect("disk storage").clone();
-        let place = match self.reserve_append_extent(&appending, mine) {
+        let place = match self.reserve_append_extent(&appending, mine, process.cluster.stages.units)
+        {
             Ok((place, _)) => place,
             Err(error) => {
                 reply.send(bad(error));
@@ -5715,11 +5765,11 @@ impl EN {
             Err(error) => return reply.send(bad(error)),
         };
         let count = match payload.number_u32() {
-            Ok(count) if count as usize == STAGE_MEMBERS => count as usize,
+            Ok(count) if count as usize == process.cluster.stages.units => count as usize,
             Ok(_) => {
                 return reply.send(Resp::error(
                     Status::BadRequest,
-                    "stage-create request must name four disks",
+                    "stage-create request has the wrong unit count",
                 ));
             }
             Err(error) => return reply.send(bad(error)),
@@ -5746,8 +5796,9 @@ impl EN {
             ));
         }
         let mine = (en, primary_disk);
-        let stage = match StageMembership::new(sn, id, &members, mine) {
-            Ok(stage) if stage.members.first() == Some(&mine) => stage,
+        let expected_members = process.cluster.stages.units;
+        let stage = match StageMembership::new(sn, id, &members, mine, expected_members) {
+            Ok(stage) if stage.active_members().first() == Some(&mine) => stage,
             Ok(_) => {
                 return reply.send(Resp::error(
                     Status::BadRequest,
@@ -5760,7 +5811,7 @@ impl EN {
         let Some(disk) = disks.get(primary_disk.get() as usize).and_then(Option::as_ref) else {
             return reply.send(Resp::error(Status::NotFound, "stage primary disk is unavailable"));
         };
-        disk.create_stage(stage, mine, reply);
+        disk.create_stage(stage, mine, expected_members, reply);
     }
 
     fn sync_disks(&self, process: &Process, request: &Req, reply: Reply) {

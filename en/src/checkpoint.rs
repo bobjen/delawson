@@ -486,16 +486,29 @@ impl<'a> ReadCheckpoint<'a> {
         if id.is_none() {
             return Err(Error::new("EN checkpoint contains a stage with no id"));
         }
-        let mut members = [(EnId::new(0), DiskId::new(0)); STAGE_MEMBERS];
-        for member in &mut members {
-            *member = (EnId::new(self.u64()?), DiskId::new(self.u16()?));
-        }
-        for (at, member) in members.iter().enumerate() {
-            if members[..at].contains(member) {
+        let sentinel = (EnId::NONE, DiskId::NONE);
+        let mut members = [sentinel; STAGE_MEMBERS];
+        let mut member_count = 0usize;
+        let mut saw_unused = false;
+        for slot in 0..STAGE_MEMBERS {
+            let decoded = (EnId::new(self.u64()?), DiskId::new(self.u16()?));
+            if decoded == sentinel {
+                saw_unused = true;
+                continue;
+            }
+            if saw_unused || decoded.0.is_none() || decoded.1.is_none() {
+                return Err(Error::new("EN checkpoint stage has invalid member padding"));
+            }
+            if members[..member_count].contains(&decoded) {
                 return Err(Error::new("EN checkpoint stage contains duplicate members"));
             }
+            members[slot] = decoded;
+            member_count += 1;
         }
-        Ok(StageMembership { sn, id, members, journaled: true })
+        if member_count == 0 {
+            return Err(Error::new("EN checkpoint stage has no members"));
+        }
+        Ok(StageMembership { sn, id, members, member_count: member_count as u8, journaled: true })
     }
 
     fn stage_ref(&mut self) -> Result<Option<journal::StageRef>> {

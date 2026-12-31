@@ -1081,7 +1081,7 @@ fn write_stages(
                 }
                 rows.push(StageRow {
                     id: u64::from(stage.id.get()),
-                    disks: disk_indices(&stage.disks, disks)?,
+                    disks: disk_indices(stage.member_disks(), disks)?,
                     empty_since: stage.empty_since().map_or(u64::MAX, TimeSec::number),
                 });
             }
@@ -1925,8 +1925,8 @@ fn read_stages(
             }
             let id = StageId::of_number(row.id)?;
             let disks = remap_disks(row.disks, old_to_new)?;
-            if disks.len() != STAGE_INSTANCES {
-                return Err(Error::new("SN checkpoint staging area does not have four instances"));
+            if disks.is_empty() || disks.len() > STAGE_INSTANCES {
+                return Err(Error::new("SN checkpoint staging area must have 1–4 instances"));
             }
             let empty_since = (row.empty_since != u64::MAX).then(|| TimeSec::new(row.empty_since));
             let stage = Stage::from_disks(id, &disks, 0, empty_since)?;

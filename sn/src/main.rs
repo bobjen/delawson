@@ -824,7 +824,8 @@ unsafe impl pool::LockedItem for SnStream {
 /// was wrong for every other (§17.29.1).
 const INLINE_EXTENT_INSTANCES: usize = 4;
 const EXTENT_INSTANCE_BYTES: usize = 5;
-const STAGE_INSTANCES: usize = 4;
+/// Maximum inline stage membership. The active count comes from `stages.units`.
+const STAGE_INSTANCES: usize = common::config::MAX_STAGE_UNITS;
 
 /// An exponential average of extent creations per sync-loop interval.
 #[derive(Default)]
@@ -886,7 +887,7 @@ fn target_stage_count(
     }
 }
 
-/// One staging area is replicated, with the same contents and metadata, on four EN disks.
+/// One staging area is replicated, with the same contents and metadata, on each stage member.
 /// Its extent-reference count is reconstructed from extents when a checkpoint is loaded.
 #[repr(C)]
 struct Stage {
@@ -903,6 +904,8 @@ struct Stage {
     ready: AtomicBool,
     /// Guard against retiring this persistent ID more than once.
     retired: AtomicBool,
+    /// Active prefix length in `disks`; the remainder is unused capacity.
+    member_count: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<Stage>() == 40);
@@ -917,7 +920,12 @@ impl Stage {
             empty_since: AtomicU64::new(u64::MAX),
             retired: AtomicBool::new(false),
             retired_next: AtomicU32::new(u32::MAX),
+            member_count: 0,
         }
+    }
+
+    fn member_disks(&self) -> &[SnDiskId] {
+        &self.disks[..usize::from(self.member_count)]
     }
 
     fn from_disks(
@@ -926,25 +934,29 @@ impl Stage {
         extent_refs: u32,
         empty_since: Option<TimeSec>,
     ) -> Result<Self> {
-        if id.is_none() || disks.len() != STAGE_INSTANCES || disks.iter().any(|disk| disk.is_none())
+        if id.is_none()
+            || disks.is_empty()
+            || disks.len() > STAGE_INSTANCES
+            || disks.iter().any(|disk| disk.is_none())
         {
-            return Err(Error::new("SN staging area needs an id and exactly four disks"));
+            return Err(Error::new("SN staging area needs an id and 1–4 disks"));
         }
         for (at, disk) in disks.iter().enumerate() {
             if disks[..at].contains(disk) {
                 return Err(Error::new("SN staging area names one disk more than once"));
             }
         }
-        let disks =
-            disks.try_into().map_err(|_| Error::new("SN staging area does not have four disks"))?;
+        let mut member_disks = [SnDiskId::NONE; STAGE_INSTANCES];
+        member_disks[..disks.len()].copy_from_slice(disks);
         Ok(Self {
             id,
-            disks,
+            disks: member_disks,
             ready: AtomicBool::new(false),
             extent_refs: AtomicU32::new(extent_refs),
             empty_since: AtomicU64::new(empty_since.map_or(u64::MAX, TimeSec::number)),
             retired: AtomicBool::new(false),
             retired_next: AtomicU32::new(u32::MAX),
+            member_count: disks.len() as u8,
         })
     }
 
@@ -958,6 +970,7 @@ impl Stage {
     fn init(&mut self) {
         self.id = StageId::NONE;
         self.disks = [SnDiskId::NONE; STAGE_INSTANCES];
+        self.member_count = 0;
         self.ready.store(false, Ordering::Relaxed);
         self.extent_refs.store(0, Ordering::Relaxed);
         self.empty_since.store(u64::MAX, Ordering::Relaxed);
@@ -2428,7 +2441,7 @@ impl StageTable {
             .get(id.get() as usize)
             .filter(|stage| stage.id == id)
             .ok_or_else(|| Error::new("extent refers to an unknown staging area"))?;
-        if stage.disks.as_slice() != disks {
+        if stage.member_disks() != disks {
             return Err(Error::new("staged extent instances do not match their staging area"));
         }
         stage
@@ -2487,6 +2500,7 @@ impl StageTable {
         let stage = &mut self[index];
         stage.id = StageId::NONE;
         stage.disks = [SnDiskId::NONE; STAGE_INSTANCES];
+        stage.member_count = 0;
         stage.ready.store(false, Ordering::Release);
         stage.extent_refs.store(0, Ordering::Release);
         stage.empty_since.store(u64::MAX, Ordering::Release);
@@ -2883,8 +2897,8 @@ fn staged_instance_disks(extent: &ExtentData) -> Result<Vec<SnDiskId>> {
         .zip(&extent.instance_flags)
         .filter_map(|(&disk, &flags)| (flags & common::instance::STAGED != 0).then_some(disk))
         .collect();
-    if disks.len() != STAGE_INSTANCES {
-        return Err(Error::new("extent must have four staged instances for its Stage"));
+    if disks.is_empty() || disks.len() > STAGE_INSTANCES {
+        return Err(Error::new("extent has an invalid number of staged instances for its Stage"));
     }
     Ok(disks)
 }
@@ -3828,8 +3842,8 @@ sn_wire!(
     |r: &mut StructReader<'_>| {
         let id = r.stage_id()?;
         let count = r.number_u32()? as usize;
-        if count != STAGE_INSTANCES || count > r.remaining() / 12 {
-            return Err(Error::new("SN stage create must name exactly four disks"));
+        if !(1..=STAGE_INSTANCES).contains(&count) || count > r.remaining() / 12 {
+            return Err(Error::new("SN stage create must name 1–4 disks"));
         }
         let mut disks = Vec::with_capacity(count);
         for _ in 0..count {
@@ -4757,8 +4771,8 @@ fn append_placement(
     let first = payload.sroff()?;
     let records = payload.eroff()?;
     let count = payload.number_u32()?;
-    if count != 4 {
-        return Err(Error::new("an extent placement does not have four stage members"));
+    if !(1..=STAGE_INSTANCES).contains(&(count as usize)) {
+        return Err(Error::new("an extent placement must have 1–4 stage members"));
     }
     let mut members = payload.checked_vec(count)?;
     for _ in 0..count {
@@ -6658,10 +6672,10 @@ fn apply_sn_slot_with_changes(
     match action.op {
         Op::SnCreateStage => {
             let cmd: StageCreateCmd = raft::codec::decode(&action.fields)?;
-            if cmd.disks.len() != STAGE_INSTANCES {
-                return Err(Error::new("SN stage create must name exactly four disks"));
+            if cmd.disks.is_empty() || cmd.disks.len() > STAGE_INSTANCES {
+                return Err(Error::new("SN stage create must name 1–4 disks"));
             }
-            let mut stage_disks = Vec::with_capacity(STAGE_INSTANCES);
+            let mut stage_disks = Vec::with_capacity(cmd.disks.len());
             for disk in cmd.disks {
                 let local = disks
                     .iter()
@@ -7932,8 +7946,11 @@ impl SN {
                 if stage.ready.load(Ordering::Acquire) || !planner.in_flight.insert(id) {
                     continue;
                 }
-                let members =
-                    stage.disks.iter().map(|disk| state.disk_roster[disk.get() as usize]).collect();
+                let members = stage
+                    .member_disks()
+                    .iter()
+                    .map(|disk| state.disk_roster[disk.get() as usize])
+                    .collect();
                 existing.push((id, members));
                 room -= 1;
             }
@@ -7946,7 +7963,7 @@ impl SN {
         }
 
         for _ in 0..new_count {
-            let disks = match self.pick_available_disks(STAGE_INSTANCES) {
+            let disks = match self.pick_available_disks(process.cluster.stages.units) {
                 Ok(disks) => disks,
                 Err(error) => {
                     common::logn!("SN could not place a staging area", "{}", error);
@@ -8828,7 +8845,7 @@ impl SN {
         &self,
         state: &SNState,
         disk_count: usize,
-    ) -> Result<(StageId, [SnDiskId; STAGE_INSTANCES])> {
+    ) -> Result<(StageId, [SnDiskId; STAGE_INSTANCES], usize)> {
         let target = target_stage_count(
             f64::from_bits(self.stage_average_creations.load(Ordering::Acquire)),
             state.stage_table.live_count(),
@@ -8856,27 +8873,27 @@ impl SN {
             else {
                 continue;
             };
-            return Ok((stage_id, stage.disks));
+            return Ok((stage_id, stage.disks, usize::from(stage.member_count)));
         }
         Err(Error::new("SN found no ready staging area within the retry limit"))
     }
 
     fn reserve_new_staged_extent(&self) -> Result<(ExtentData, PendingSlots)> {
         let now = TimeSec::now();
-        let (id, stage, disks) = {
+        let (id, stage, disks, member_count) = {
             let state = self.global_lock.read();
             let disk_count = state.disk_roster.len();
             if disk_count == 0 {
                 return Err(Error::new("SN has no EN disks for a staging area"));
             }
-            let (stage, disks) = self.pick_ready_stage(&state, disk_count)?;
+            let (stage, disks, member_count) = self.pick_ready_stage(&state, disk_count)?;
             let id = state
                 .extent_table
                 .alloc_id()
                 .map_err(|error| Error::new(format!("SN extent table is full: {error}")))?;
-            (id, stage, disks)
+            (id, stage, disks, member_count)
         };
-        let disks = disks.to_vec();
+        let disks = disks[..member_count].to_vec();
         let extent = ExtentData {
             deletion: Flags::live(),
             sealed: false,
