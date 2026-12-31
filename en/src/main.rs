@@ -274,14 +274,13 @@ type QueuedAppend = (AppendBlock, Reply);
 type ReadyAppend = (QueuedAppend, bool);
 
 struct PendingFixedAppend {
-    logical: ELoff,
-    record: Option<ERoff>,
     appending: AppendBlock,
     reply: Reply,
 }
 
-/// Per-extent fixed-offset waiters, ordered by a linear scan on logical/record offset.
-type PendingFixed = HashMap<(SnId, ExtentId), VecDeque<PendingFixedAppend>>;
+/// Per-extent fixed-offset waiters, ordered by logical/record offset and arrival.
+type PendingFixed =
+    HashMap<(SnId, ExtentId), BTreeMap<(ELoff, Option<ERoff>, u64), PendingFixedAppend>>;
 
 /// The version of the extent on-disk layout.
 pub const EXTENT_VERSION: u32 = 1;
@@ -2939,6 +2938,7 @@ impl Extents {
             cap,
             stage,
             scn,
+            true,
         )
     }
 
@@ -2953,6 +2953,7 @@ impl Extents {
         cap: ECoff,
         stage: Option<&journal::DiskFiles>,
         scn: Scn,
+        store_append: bool,
     ) -> Result<Took> {
         let logical_size = appending.holds.logical;
         if !extent.deletion.readable(false) {
@@ -3054,48 +3055,50 @@ impl Extents {
             extent.open_record = true;
         }
 
-        let pieces = if appending.pieces.is_empty() {
-            vec![AppendPiece {
-                holds: appending.holds,
-                crc: appending.crc,
-                bytes: appending.bytes.clone(),
-            }]
-        } else {
-            appending.pieces.clone()
-        };
-        let mut encrypted = Vec::with_capacity(pieces.len());
-        let mut piece_logical = logical_offset;
-        let mut piece_records = first_record;
-        for piece in pieces {
-            encrypted.push(Encrypted::encrypt(
-                daily_cache,
-                extent_cache,
-                process,
-                &extent,
+        if store_append {
+            let pieces = if appending.pieces.is_empty() {
+                vec![AppendPiece {
+                    holds: appending.holds,
+                    crc: appending.crc,
+                    bytes: appending.bytes.clone(),
+                }]
+            } else {
+                appending.pieces.clone()
+            };
+            let mut encrypted = Vec::with_capacity(pieces.len());
+            let mut piece_logical = logical_offset;
+            let mut piece_records = first_record;
+            for piece in pieces {
+                encrypted.push(Encrypted::encrypt(
+                    daily_cache,
+                    extent_cache,
+                    process,
+                    &extent,
+                    offset,
+                    piece_logical,
+                    piece_records,
+                    appending.framing,
+                    piece.crc,
+                    piece.holds,
+                    &piece.bytes,
+                )?);
+                piece_logical = piece_logical.plus(piece.holds.logical)?;
+                piece_records = piece_records.plus(piece.holds.records)?;
+            }
+            let append = Append {
                 offset,
-                piece_logical,
-                piece_records,
-                appending.framing,
-                piece.crc,
-                piece.holds,
-                &piece.bytes,
-            )?);
-            piece_logical = piece_logical.plus(piece.holds.logical)?;
-            piece_records = piece_records.plus(piece.holds.records)?;
+                logical: logical_offset,
+                first_record,
+                scn: Some(scn),
+                stage: None,
+                holds: appending.holds,
+                written: false,
+                quorum: false,
+                blocks: encrypted,
+            };
+            let key = (append.logical, append.first_record);
+            Self::insert_append(&mut extent.appends, key, append);
         }
-        let append = Append {
-            offset,
-            logical: logical_offset,
-            first_record,
-            scn: Some(scn),
-            stage: None,
-            holds: appending.holds,
-            written: false,
-            quorum: false,
-            blocks: encrypted,
-        };
-        let key = (append.logical, append.first_record);
-        Self::insert_append(&mut extent.appends, key, append);
         extent.updated = extent.updated.max(scn.time_sec());
 
         Ok(Took::Landed(Landed {
@@ -3538,7 +3541,7 @@ struct Disk {
     daily_cache: Arc<DailyKeyCache>,
     extent_cache: Arc<ExtentKeyCache>,
     pending_fixed: Mutex<PendingFixed>,
-    max_pending_fixed_appends_per_extent: usize,
+    pending_fixed_order: AtomicU64,
     /// Appends parked while a force-seal record is made durable.
     seal_waiting: Mutex<HashMap<(SnId, ExtentId), Vec<(AppendBlock, Reply)>>>,
     /// Duplicate force-seal requests join the current durability wait.
@@ -3552,7 +3555,6 @@ impl Disk {
         daily_cache: Arc<DailyKeyCache>,
         journal_tree_pool: Arc<JournalExtentTreePool>,
         disk_capacity_bytes: u64,
-        max_pending_fixed_appends_per_extent: usize,
     ) -> Disk {
         Disk {
             held: RwLock::new(Extents::with_indexes(
@@ -3573,7 +3575,7 @@ impl Disk {
             daily_cache,
             extent_cache: Arc::new(ExtentKeyCache::new()),
             pending_fixed: Mutex::new(HashMap::new()),
-            max_pending_fixed_appends_per_extent,
+            pending_fixed_order: AtomicU64::new(0),
             seal_waiting: Mutex::new(HashMap::new()),
             seal_replies: Mutex::new(HashMap::new()),
         }
@@ -3596,9 +3598,9 @@ impl Disk {
         let mut queued = None;
         let remove_extent = {
             loop {
-                let Some(first) = waiting.front() else { break };
-                let logical = first.logical;
-                let records = first.record;
+                let Some((key, _)) = waiting.first_key_value() else { break };
+                let logical = key.0;
+                let records = key.1;
                 let is_stale =
                     logical < current_logical || records.is_some_and(|n| n < current_records);
                 let is_current =
@@ -3606,7 +3608,7 @@ impl Disk {
                 if !is_stale && !is_current {
                     break;
                 }
-                if let Some(PendingFixedAppend { appending, reply, .. }) = waiting.pop_front() {
+                if let Some((_, PendingFixedAppend { appending, reply })) = waiting.pop_first() {
                     if is_stale {
                         stale.push(reply);
                     } else {
@@ -3628,6 +3630,61 @@ impl Disk {
             reply.send(bad("fixed-offset append is behind the current extent offset"));
         }
         queued
+    }
+
+    fn ready_fixed_after(
+        &self,
+        sn: SnId,
+        extent: ExtentId,
+        next_logical: ELoff,
+        next_record: ERoff,
+    ) -> Vec<ReadyAppend> {
+        let (ready, stale) = {
+            let mut queue = self.pending_fixed.lock().expect("queue");
+            if queue.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut ready = Vec::new();
+                let mut stale = Vec::new();
+                let extent_key = (sn, extent);
+                let mut remove_extent = false;
+                if let Some(waiting) = queue.get_mut(&extent_key) {
+                    loop {
+                        let Some((key, _)) = waiting.first_key_value() else { break };
+                        let logical = key.0;
+                        let records = key.1;
+                        let is_ready = logical < next_logical
+                            || records.is_some_and(|n| n < next_record)
+                            || (logical == next_logical
+                                && records.is_none_or(|n| n == next_record));
+                        if !is_ready {
+                            break;
+                        }
+                        if let Some((_, PendingFixedAppend { appending, reply })) =
+                            waiting.pop_first()
+                        {
+                            if logical < next_logical || records.is_some_and(|n| n < next_record) {
+                                stale.push(reply);
+                            } else {
+                                ready.push(((appending, reply), false));
+                            }
+                        }
+                        if logical == next_logical && records.is_none_or(|n| n == next_record) {
+                            break;
+                        }
+                    }
+                    remove_extent = waiting.is_empty();
+                }
+                if remove_extent {
+                    queue.remove(&extent_key);
+                }
+                (ready, stale)
+            }
+        };
+        for reply in stale {
+            reply.send(bad("fixed-offset append is behind the current extent offset"));
+        }
+        ready
     }
 
     fn recover(
@@ -3948,7 +4005,7 @@ impl Disk {
     fn cancel_pending_appends(&self, sn: SnId, extent: ExtentId) {
         let mut queued = self.pending_fixed.lock().expect("queue");
         if let Some(waiting) = queued.remove(&(sn, extent)) {
-            for pending in waiting {
+            for (_, pending) in waiting {
                 pending.reply.send(bad("extent was deleted"));
             }
         }
@@ -4069,6 +4126,38 @@ impl Disk {
             created,
             Box::new(move |answer| reply.send(answer)),
         );
+    }
+
+    fn fake_seal(
+        &self,
+        sn: SnId,
+        extent: ExtentId,
+        created: TimeSec,
+    ) -> Result<(Filled, Arc<AtomicU8>)> {
+        let held = self.held.read().expect("extents");
+        let place = held
+            .extent_place(sn, extent)
+            .ok_or_else(|| Error::new(format!("no extent {extent} of sn {sn}")))?;
+        let mut current = held.extents[place].lock().expect("extent");
+        if current.created != created {
+            return Err(Error::new("seal names an extent with the wrong creation second"));
+        }
+        if !current.deletion.readable(false) {
+            return Err(Error::new("extent is deleted"));
+        }
+        current.sealed = true;
+        current.instance_flags |= common::instance::SEALED;
+        current.updated = current.updated.max(TimeSec::now());
+        let gate = Arc::clone(&current.localflags);
+        gate.fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+        Ok((
+            Filled {
+                records: current.records,
+                logical: current.logical_end,
+                compressed: current.end,
+            },
+            gate,
+        ))
     }
 
     fn seal_wait_with(
@@ -4199,7 +4288,7 @@ impl Disk {
             let fixed = queue
                 .remove(&(sn, extent))
                 .into_iter()
-                .flatten()
+                .flat_map(BTreeMap::into_values)
                 .map(|pending| (pending.appending, pending.reply))
                 .collect::<Vec<_>>();
             fixed
@@ -4218,12 +4307,12 @@ impl Disk {
             }
             Err(answer) => {
                 for (appending, reply) in appends {
-                    if let Err(error) = self.append(process, mine, appending, reply) {
+                    if let Err(error) = self.append(process, mine, appending, false, reply) {
                         logw!("could not retry append after failed seal", "{}", error);
                     }
                 }
                 for (appending, reply) in fixed {
-                    if let Err(error) = self.append(process, mine, appending, reply) {
+                    if let Err(error) = self.append(process, mine, appending, false, reply) {
                         logw!("could not retry queued append after failed seal", "{}", error);
                     }
                 }
@@ -4239,6 +4328,7 @@ impl Disk {
         process: &Arc<Process>,
         mine: (EnId, DiskId),
         appending: AppendBlock,
+        fake: bool,
         reply: Reply,
     ) -> Result<()> {
         let stage_members = match self.reserve_append_extent(&appending, mine) {
@@ -4269,7 +4359,7 @@ impl Disk {
             return Ok(());
         }
 
-        self.try_append(process, mine, appending, stage_members, reply)
+        self.try_append(process, mine, appending, stage_members, fake, reply)
     }
 
     fn reserve_append_extent(
@@ -4402,9 +4492,11 @@ impl Disk {
         mine: (EnId, DiskId),
         appending: AppendBlock,
         stage_members: Vec<(EnId, DiskId)>,
+        fake: bool,
         reply: Reply,
     ) -> Result<()> {
         let mut ready = VecDeque::from([(appending, reply, true)]);
+        let mut fake_replies = Vec::new();
         while let Some((appending, reply, check_pending)) = ready.pop_front() {
             if check_pending
                 && let Some((next_appending, next_reply)) =
@@ -4414,11 +4506,21 @@ impl Disk {
                 ready.push_front((next_appending, next_reply, false));
                 continue;
             }
-            let followups =
-                self.try_append_one(process, mine, appending, stage_members.clone(), reply)?;
+            let followups = self.try_append_one(
+                process,
+                mine,
+                appending,
+                stage_members.clone(),
+                fake,
+                &mut fake_replies,
+                reply,
+            )?;
             for ((next_appending, next_reply), check_pending) in followups.into_iter().rev() {
                 ready.push_front((next_appending, next_reply, check_pending));
             }
+        }
+        for (reply, answer) in fake_replies {
+            reply.send(answer);
         }
         Ok(())
     }
@@ -4429,6 +4531,8 @@ impl Disk {
         mine: (EnId, DiskId),
         appending: AppendBlock,
         stage_members: Vec<(EnId, DiskId)>,
+        fake: bool,
+        fake_replies: &mut Vec<(Reply, Resp)>,
         mut reply: Reply,
     ) -> Result<Vec<ReadyAppend>> {
         let length: u32 = match u32::try_from(appending.bytes.len()) {
@@ -4468,7 +4572,7 @@ impl Disk {
                 }
                 extent = held.extents[place].lock().expect("extent");
             }
-            let scn = if storage.is_some() {
+            let scn = if storage.is_some() && !fake {
                 match common::scn::next() {
                     Ok(scn) => scn,
                     Err(error) => {
@@ -4489,49 +4593,54 @@ impl Disk {
                 cap,
                 storage.as_deref(),
                 scn,
+                !fake,
             ) {
                 Ok(took) => {
-                    let append_scn =
-                        if let Took::Landed(landed) = &took { landed.scn } else { None };
-                    let event = match (&took, storage.is_some()) {
-                        (Took::Landed(landed), true) => {
-                            match held.journal_append_for_extent(
-                                &self.daily_cache,
-                                &self.extent_cache,
-                                process,
-                                &extent,
-                                *landed,
-                            ) {
-                                Ok(event) => Some(event),
-                                Err(error) => {
-                                    return {
-                                        reply.send(bad(error));
-                                        Ok(Vec::new())
-                                    };
-                                }
-                            }
-                        }
-                        (Took::Sealed { .. }, true) => {
-                            match held.journal_state_for_extent(&extent, true) {
-                                Ok(event) => Some(event),
-                                Err(error) => {
-                                    return {
-                                        reply.send(bad(error));
-                                        Ok(Vec::new())
-                                    };
-                                }
-                            }
-                        }
-                        _ => None,
-                    };
-                    let seal_gate = if matches!(&took, Took::Sealed { closing: true, .. }) {
-                        let gate = Arc::clone(&extent.localflags);
-                        gate.fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
-                        Some(gate)
+                    if fake {
+                        Ok((took, None, None, None))
                     } else {
-                        None
-                    };
-                    Ok((took, event, append_scn, seal_gate))
+                        let append_scn =
+                            if let Took::Landed(landed) = &took { landed.scn } else { None };
+                        let event = match (&took, storage.is_some()) {
+                            (Took::Landed(landed), true) => {
+                                match held.journal_append_for_extent(
+                                    &self.daily_cache,
+                                    &self.extent_cache,
+                                    process,
+                                    &extent,
+                                    *landed,
+                                ) {
+                                    Ok(event) => Some(event),
+                                    Err(error) => {
+                                        return {
+                                            reply.send(bad(error));
+                                            Ok(Vec::new())
+                                        };
+                                    }
+                                }
+                            }
+                            (Took::Sealed { .. }, true) => {
+                                match held.journal_state_for_extent(&extent, true) {
+                                    Ok(event) => Some(event),
+                                    Err(error) => {
+                                        return {
+                                            reply.send(bad(error));
+                                            Ok(Vec::new())
+                                        };
+                                    }
+                                }
+                            }
+                            _ => None,
+                        };
+                        let seal_gate = if matches!(&took, Took::Sealed { closing: true, .. }) {
+                            let gate = Arc::clone(&extent.localflags);
+                            gate.fetch_or(EXTENT_SEAL_IN_PROGRESS, Ordering::Release);
+                            Some(gate)
+                        } else {
+                            None
+                        };
+                        Ok((took, event, append_scn, seal_gate))
+                    }
                 }
                 Err(error) => Err(error),
             }
@@ -4543,6 +4652,79 @@ impl Disk {
                 return Ok(Vec::new());
             }
         };
+
+        if fake {
+            match &took {
+                Took::Landed(landed) => {
+                    let (sealed, ready) = if appending.seal_after {
+                        match self.fake_seal(appending.sn, appending.extent, appending.created) {
+                            Ok((filled, gate)) => {
+                                self.finish_seal_waiters(
+                                    process,
+                                    mine,
+                                    appending.sn,
+                                    appending.extent,
+                                    gate,
+                                    Ok(filled),
+                                );
+                                (Some(filled), Vec::new())
+                            }
+                            Err(error) => {
+                                reply.send(bad(error));
+                                return Ok(Vec::new());
+                            }
+                        }
+                    } else {
+                        let next_logical = landed.logical.plus(appending.holds.logical)?;
+                        let next_record = landed.first_record.plus(landed.records)?;
+                        (
+                            None,
+                            self.ready_fixed_after(
+                                appending.sn,
+                                appending.extent,
+                                next_logical,
+                                next_record,
+                            ),
+                        )
+                    };
+                    let receipt = EnReceipt {
+                        sn: appending.sn,
+                        logical: landed.logical,
+                        first_record: landed.first_record,
+                        records: landed.records,
+                        extent: appending.extent,
+                        created: appending.created,
+                        length: appending.holds.logical,
+                    };
+                    fake_replies.push((
+                        reply,
+                        Resp::from_args(Status::Ok, receipt.write_with_seal(sealed)).id(0),
+                    ));
+                    return Ok(ready);
+                }
+                Took::Sealed { came_to, .. } => {
+                    match self.fake_seal(appending.sn, appending.extent, appending.created) {
+                        Ok((filled, gate)) => {
+                            self.finish_seal_waiters(
+                                process,
+                                mine,
+                                appending.sn,
+                                appending.extent,
+                                gate,
+                                Ok(filled),
+                            );
+                            fake_replies.push((
+                                reply,
+                                Resp::from_args(Status::Sealed, came_to.args()).id(0),
+                            ));
+                        }
+                        Err(error) => reply.send(bad(error)),
+                    }
+                    return Ok(Vec::new());
+                }
+                Took::Queued => {}
+            }
+        }
 
         let landed = match took {
             Took::Landed(landed) => landed,
@@ -4600,21 +4782,59 @@ impl Disk {
                     return Ok(vec![((appending, reply), true)]);
                 }
                 let record = appending.record_offset;
-                let key = (lo, record);
+                let logical_end = match lo.plus(appending.holds.logical) {
+                    Ok(end) => end,
+                    Err(error) => {
+                        drop(queue);
+                        reply.send(bad(error));
+                        return Ok(Vec::new());
+                    }
+                };
+                let record_end =
+                    match record.map(|start| start.plus(appending.holds.records)).transpose() {
+                        Ok(end) => end,
+                        Err(error) => {
+                            drop(queue);
+                            reply.send(bad(error));
+                            return Ok(Vec::new());
+                        }
+                    };
                 let waiting = queue.entry((appending.sn, appending.extent)).or_default();
-                if waiting.len() >= self.max_pending_fixed_appends_per_extent {
+                let order = self.pending_fixed_order.fetch_add(1, Ordering::Relaxed);
+                let key = (lo, record, order);
+                let conflicts = {
+                    let mut conflicts = false;
+                    if let Some((previous_key, previous)) = waiting.range(..key).next_back() {
+                        conflicts = match previous_key.0.plus(previous.appending.holds.logical) {
+                            Ok(previous_end) => previous_end > lo,
+                            // An unrepresentable end extends past every legal offset.
+                            Err(_) => true,
+                        };
+                        if !conflicts
+                            && let (Some(previous_record), Some(record)) = (previous_key.1, record)
+                        {
+                            conflicts = match previous_record.plus(previous.appending.holds.records) {
+                                Ok(previous_end) => previous_end > record,
+                                Err(_) => true,
+                            };
+                        }
+                    }
+                    if !conflicts && let Some((next_key, _)) = waiting.range(key..).next() {
+                        conflicts = logical_end > next_key.0;
+                        if !conflicts
+                            && let (Some(record_end), Some(next_record)) = (record_end, next_key.1)
+                        {
+                            conflicts = record_end > next_record;
+                        }
+                    }
+                    conflicts
+                };
+                if conflicts {
                     drop(queue);
-                    reply.send(bad(format!(
-                        "too many fixed-offset appends are waiting for this extent (limit {})",
-                        self.max_pending_fixed_appends_per_extent
-                    )));
+                    reply.send(bad("fixed-offset append overlaps a queued append"));
                     return Ok(Vec::new());
                 }
-                let at = waiting
-                    .iter()
-                    .position(|pending| (pending.logical, pending.record) > key)
-                    .unwrap_or(waiting.len());
-                waiting.insert(at, PendingFixedAppend { logical: lo, record, appending, reply });
+                waiting.insert(key, PendingFixedAppend { appending, reply });
                 return Ok(Vec::new());
             }
             Took::Sealed { came_to, closing } => {
@@ -4842,54 +5062,7 @@ impl Disk {
         // Requests overtaken by an append must wake too, to receive a conflict.
         let next_lo = landed.logical.plus(appending.holds.logical)?;
         let next_record = landed.first_record.plus(landed.records)?;
-        let (ready, stale) = {
-            let mut queue = self.pending_fixed.lock().expect("queue");
-            if queue.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let mut ready = Vec::new();
-                let mut stale = Vec::new();
-                let extent_key = (appending.sn, appending.extent);
-                let mut remove_extent = false;
-                if let Some(waiting) = queue.get_mut(&extent_key) {
-                    // Scan this small per-extent list from its lowest requested
-                    // offset. Passed requests fail; an exact next-boundary waiter
-                    // is handed the offset before later appends can take it.
-                    loop {
-                        let Some(first) = waiting.front() else { break };
-                        let logical = first.logical;
-                        let records = first.record;
-                        let is_ready = logical < next_lo
-                            || records.is_some_and(|n| n < next_record)
-                            || (logical == next_lo && records.is_none_or(|n| n == next_record));
-                        if !is_ready {
-                            break;
-                        }
-                        if let Some(PendingFixedAppend { appending, reply, .. }) =
-                            waiting.pop_front()
-                        {
-                            if logical < next_lo || records.is_some_and(|n| n < next_record) {
-                                stale.push(reply);
-                            } else {
-                                ready.push((appending, reply));
-                            }
-                        }
-                        if logical == next_lo && records.is_none_or(|n| n == next_record) {
-                            break;
-                        }
-                    }
-                    remove_extent = waiting.is_empty();
-                }
-                if remove_extent {
-                    queue.remove(&extent_key);
-                }
-                (ready, stale)
-            }
-        };
-        for stale_reply in stale {
-            stale_reply.send(bad("fixed-offset append is behind the current extent offset"));
-        }
-        Ok(ready.into_iter().map(|queued| (queued, false)).collect())
+        Ok(self.ready_fixed_after(appending.sn, appending.extent, next_lo, next_record))
     }
 
     #[cfg(test)]
@@ -5255,7 +5428,7 @@ impl Disk {
 struct EN {
     config: ENConfig,
     disks: RwLock<Vec<Option<Arc<Disk>>>>,
-    fake_extent_fills: Option<Mutex<HashMap<(SnId, ExtentId, TimeSec), Filled>>>,
+    fake_extent_fills: bool,
     fake_append_without_fetch: bool,
     journal_extent_tree_pool: Arc<JournalExtentTreePool>,
     extent_store: Arc<ExtentStore>,
@@ -5293,15 +5466,13 @@ impl EN {
                     Arc::clone(&daily_cache),
                     Arc::clone(&journal_extent_tree_pool),
                     u64::from(id + 1) * 1024 * 1024 * 1024,
-                    config.max_pending_fixed_appends_per_extent,
                 )))
             })
             .collect();
         EN {
             config,
             disks: RwLock::new(disks),
-            fake_extent_fills: std::env::var_os("DELAWSON_FAKE_EXTENT_FILLS")
-                .map(|_| Mutex::new(HashMap::new())),
+            fake_extent_fills: std::env::var_os("DELAWSON_FAKE_EXTENT_FILLS").is_some(),
             fake_append_without_fetch: std::env::var_os("DELAWSON_FAKE_APPEND_WITHOUT_FETCH")
                 .is_some(),
             journal_extent_tree_pool,
@@ -5362,7 +5533,6 @@ impl EN {
                 Arc::clone(&self._daily_cache),
                 Arc::clone(&self.journal_extent_tree_pool),
                 configured.capacity_bytes,
-                self.config.max_pending_fixed_appends_per_extent,
             )));
         }
         *self.disks.write().expect("EN disks") = disks;
@@ -6200,13 +6370,21 @@ impl EN {
             Ok(storage_disk) => storage_disk,
             Err(error) => return reply.send(bad(error)),
         };
-        if let Some(fake_extent_fills) = &self.fake_extent_fills {
-            let Some(filled) =
-                fake_extent_fills.lock().expect("fake extent fills").remove(&(sn, extent, created))
-            else {
-                return reply.send(bad(format!("no extent {extent} of sn {sn}")));
+        if self.fake_extent_fills {
+            return match storage_disk.fake_seal(sn, extent, created) {
+                Ok((filled, gate)) => {
+                    storage_disk.finish_seal_waiters(
+                        process,
+                        (en, disk),
+                        sn,
+                        extent,
+                        gate,
+                        Ok(filled),
+                    );
+                    reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
+                }
+                Err(error) => reply.send(bad(error)),
             };
-            return reply.send(Resp::from_args(Status::Ok, filled.args()).id(0));
         }
         storage_disk.seal_wait(process, (en, disk), sn, extent, created, reply);
     }
@@ -6244,7 +6422,7 @@ impl EN {
             Ok(()) => {
                 let mut queued = disk.pending_fixed.lock().unwrap();
                 if let Some(waiting) = queued.remove(&(sn, extent)) {
-                    for pending in waiting {
+                    for (_, pending) in waiting {
                         pending.reply.send(bad("extent was deleted"));
                     }
                 }
@@ -6273,7 +6451,7 @@ impl EN {
                 format!("append aimed at EN{en} reached EN{mine}"),
             ));
         }
-        if self.fake_append_without_fetch && self.fake_extent_fills.is_some() {
+        if self.fake_append_without_fetch && self.fake_extent_fills {
             let fake_append = appending.request(en, disk, Op::AppendExtent);
             return self.append(process, fake_append, reply);
         }
@@ -6356,41 +6534,11 @@ impl EN {
                 format!("append aimed at EN{en} reached EN{mine}"),
             ));
         }
-        if let Some(fake_extent_fills) = &self.fake_extent_fills {
-            if let Err(error) = self.disk(disk_id) {
-                return reply.send(Resp::error(Status::BadRequest, error.to_string()));
-            }
-            let filled = Filled {
-                records: appending.holds.records,
-                logical: appending.holds.logical,
-                compressed: appending.holds.compressed,
-            };
-            if !appending.seal_after {
-                fake_extent_fills
-                    .lock()
-                    .expect("fake extent fills")
-                    .insert((appending.sn, appending.extent, appending.created), filled);
-            }
-            let receipt = EnReceipt {
-                sn: appending.sn,
-                logical: ELoff::ZERO,
-                first_record: ERoff::ZERO,
-                records: appending.holds.records,
-                extent: appending.extent,
-                created: appending.created,
-                length: appending.holds.logical,
-            };
-            return reply.send(
-                Resp::from_args(
-                    Status::Ok,
-                    receipt.write_with_seal(appending.seal_after.then_some(filled)),
-                )
-                .id(0),
-            );
-        }
         match self.disk(disk_id) {
             Ok(disk) => {
-                if let Err(error) = disk.append(process, (en, disk_id), appending, reply) {
+                if let Err(error) =
+                    disk.append(process, (en, disk_id), appending, self.fake_extent_fills, reply)
+                {
                     logw!("append failed", "disk {disk_id},{error}");
                 }
             }
@@ -6837,6 +6985,7 @@ mod tests {
             (EnId::FIRST, DiskId::FIRST),
             block(0, 1, b"two\n"),
             Vec::new(),
+            false,
             reply,
         )
         .unwrap();
@@ -6969,10 +7118,17 @@ mod tests {
         let mut later = block(0, 1, b"\n");
         later.logical_offset = Some(ELoff::ZERO);
         later.record_offset = Some(ERoff::new(1));
-        disk.append(&process, (EnId::FIRST, DiskId::FIRST), later, testing::reply()).unwrap();
-        assert_eq!(disk.pending_fixed.lock().unwrap().len(), 1);
-        disk.append(&process, (EnId::FIRST, DiskId::FIRST), block(0, 1, b"\n"), testing::reply())
+        disk.append(&process, (EnId::FIRST, DiskId::FIRST), later, false, testing::reply())
             .unwrap();
+        assert_eq!(disk.pending_fixed.lock().unwrap().len(), 1);
+        disk.append(
+            &process,
+            (EnId::FIRST, DiskId::FIRST),
+            block(0, 1, b"\n"),
+            false,
+            testing::reply(),
+        )
+        .unwrap();
         assert!(disk.pending_fixed.lock().unwrap().is_empty());
         assert_eq!(disk.held.write().unwrap().extents[0].lock().unwrap().records, ERoff::new(2));
     }
@@ -7373,7 +7529,8 @@ mod tests {
         appending.stage_id = Some(StageId::new(1));
         appending.stage_members = Some(members);
         let process = testing::process();
-        disk.append(&process, (EnId::new(0), DiskId::FIRST), appending, testing::reply()).unwrap();
+        disk.append(&process, (EnId::new(0), DiskId::FIRST), appending, false, testing::reply())
+            .unwrap();
     }
 
     #[test]
@@ -7477,6 +7634,7 @@ mod tests {
             &testing::process(),
             (EnId::new(0), DiskId::FIRST),
             appending,
+            false,
             testing::reply(),
         )
         .unwrap();
