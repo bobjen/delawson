@@ -73,6 +73,7 @@ const STREAM_NAME_BYTES: usize = 20;
 const STREAM_SEAL_IN_PROGRESS: u8 = 0x1;
 // FLAG GROUP: Extent.localflags
 const EXTENT_SEAL_IN_PROGRESS: u8 = 0x1;
+const EXTENT_RETIRED: u8 = 0x2;
 
 fn stream_name(payload: &mut StructReader<'_>) -> common::Result<StreamName> {
     Ok(StreamName {
@@ -684,21 +685,17 @@ type StagePool = pool::DelayedPool<Stage, { align_of::<Stage>() }>;
 #[repr(C)]
 #[derive(Debug)]
 struct Extent {
-    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
-    deletion: Flags,
-    /// Finalized independently of any stream that references this extent.
-    sealed: bool,
-    /// Primary-local admission gate, absent from Raft state and checkpoints.
-    /// Bit definitions are tagged `FLAG GROUP: Extent.localflags` near module constants.
-    localflags: AtomicU8,
+    /// Intrusive next index; its meaning depends on the extent's pool lifecycle.
+    next: AtomicU32,
+    /// Pairs with `next` so the 64-bit timestamp starts at an 8-byte boundary.
+    id: ExtentId,
+    created: TimeSec,
     logical: ELoff,
     compressed: ECoff,
-    id: ExtentId,
     /// The staging area that owns the staged instances of this extent; its primary is first
     /// in `disks` below, matching the Stage's primary.
     stage: StageId,
     records: ERoff,
-    created: TimeSec,
     /// Four common instances inline; overflow lives in this extent's EXTRA sidecar.
     /// Stage instance disks in primary-first order, so FE routes staged reads and appends to [0].
     disks: [SnDiskId; INLINE_EXTENT_INSTANCES],
@@ -706,11 +703,16 @@ struct Extent {
     instance_flags: [u8; INLINE_EXTENT_INSTANCES],
     /// Total instance count, including any overflow instances.
     instance_count: u8,
-    /// The delayed ID pool's intrusive retirement link and duplicate-retire guard.
-    /// This is process-local and occupies padding at the end of the fixed-size row.
-    retired: AtomicBool,
-    retired_next: AtomicU32,
+    /// Bit definitions are in `common::deletion::Flags` (`common/src/deletion.rs`).
+    deletion: Flags,
+    /// Finalized independently of any stream that references this extent.
+    sealed: bool,
+    /// Primary-local seal admission and delayed-ID retirement bits, absent from
+    /// Raft state and checkpoints. Definitions are tagged `FLAG GROUP: Extent.localflags`.
+    localflags: AtomicU8,
 }
+
+const _: () = assert!(std::mem::size_of::<Extent>() == 56);
 
 struct ExtentInstances<'a> {
     disks: &'a [SnDiskId; INLINE_EXTENT_INSTANCES],
@@ -771,20 +773,19 @@ fn encode_instance_overflow(
 impl Extent {
     fn blank() -> Self {
         Self {
-            deletion: Flags::default(),
-            sealed: false,
-            localflags: AtomicU8::new(0),
+            next: AtomicU32::new(u32::MAX),
+            id: ExtentId::NONE,
+            created: TimeSec::EPOCH,
             logical: ELoff::ZERO,
             compressed: ECoff::ZERO,
-            id: ExtentId::NONE,
             stage: StageId::NONE,
             records: ERoff::ZERO,
-            created: TimeSec::EPOCH,
             disks: [SnDiskId::NONE; INLINE_EXTENT_INSTANCES],
             instance_flags: [0; INLINE_EXTENT_INSTANCES],
             instance_count: 0,
-            retired_next: AtomicU32::new(u32::MAX),
-            retired: AtomicBool::new(false),
+            deletion: Flags::default(),
+            sealed: false,
+            localflags: AtomicU8::new(0),
         }
     }
 
@@ -843,20 +844,19 @@ impl Extent {
         }
         Ok((
             Self {
-                deletion,
-                sealed: data.sealed,
-                localflags: AtomicU8::new(0),
+                next: AtomicU32::new(u32::MAX),
+                id: data.id,
+                created: data.created,
                 logical: data.logical,
                 compressed: data.compressed,
-                id: data.id,
                 stage: data.stage,
                 records: data.records,
-                created: data.created,
                 disks,
                 instance_flags,
                 instance_count: count,
-                retired_next: AtomicU32::new(u32::MAX),
-                retired: AtomicBool::new(false),
+                deletion,
+                sealed: data.sealed,
+                localflags: AtomicU8::new(0),
             },
             overflow,
         ))
@@ -953,6 +953,7 @@ impl Extent {
     }
 
     fn init(&mut self) {
+        self.next.store(u32::MAX, Ordering::Release);
         self.deletion = Flags::default();
         self.sealed = false;
         self.localflags.store(0, Ordering::Release);
@@ -960,12 +961,26 @@ impl Extent {
         self.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
         self.instance_flags = [0; INLINE_EXTENT_INSTANCES];
         self.instance_count = 0;
-        self.retired_next.store(u32::MAX, Ordering::Release);
-        self.retired.store(false, Ordering::Release);
     }
 
     fn seal_in_progress(&self) -> bool {
         self.localflags.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS != 0
+    }
+
+    fn is_retired(&self) -> bool {
+        self.localflags.load(Ordering::Acquire) & EXTENT_RETIRED != 0
+    }
+
+    fn clear_retired(&self) {
+        self.localflags.fetch_and(!EXTENT_RETIRED, Ordering::Release);
+    }
+
+    fn mark_retired(&self) -> bool {
+        self.localflags
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                ((flags & EXTENT_RETIRED) == 0).then_some(flags | EXTENT_RETIRED)
+            })
+            .is_ok()
     }
 }
 
@@ -982,7 +997,7 @@ unsafe impl pool::PoolItem for Extent {
 
 impl pool::DelayedItem for Extent {
     fn retired_next(&self) -> &AtomicU32 {
-        &self.retired_next
+        &self.next
     }
 }
 
@@ -1780,7 +1795,7 @@ impl ExtentTable {
         };
         let id = ExtentId::new(raw);
         unsafe {
-            (*self.base.as_ptr().add(raw as usize)).retired.store(false, Ordering::Release);
+            (*self.base.as_ptr().add(raw as usize)).clear_retired();
         }
         Ok(id)
     }
@@ -1797,9 +1812,7 @@ impl ExtentTable {
         if !self.pool.claim_index_with_len(id.get(), &self.len)? {
             return Err(pool::Error::new("block pool index is already allocated"));
         }
-        unsafe {
-            (*self.base.as_ptr().add(id.get() as usize)).retired.store(false, Ordering::Release);
-        }
+        unsafe { (*self.base.as_ptr().add(id.get() as usize)).clear_retired() };
         Ok(())
     }
 
@@ -1839,9 +1852,9 @@ impl ExtentTable {
             return Err(pool::Error::new("block pool index is already free"));
         }
         let slot = unsafe { &*self.base.as_ptr().add(id.get() as usize) };
-        slot.retired
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| pool::Error::new("block pool index is already retired"))?;
+        if !slot.mark_retired() {
+            return Err(pool::Error::new("block pool index is already retired"));
+        }
         // SAFETY: callers hold SN's exclusive state lock and have detached the
         // reserved, non-live extent slot from all application state.
         unsafe { self.pool.retire_index(id.get()) };
@@ -1888,7 +1901,7 @@ impl ExtentTable {
         }
         let extent = &self[index];
         !extent.deletion.is_valid()
-            && !extent.retired.load(Ordering::Acquire)
+            && !extent.is_retired()
             && self.pool.is_free(id.get()).is_ok_and(|free| !free)
     }
 
