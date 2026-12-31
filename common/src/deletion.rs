@@ -177,6 +177,12 @@ impl Flags {
     pub fn set_valid(&mut self) {
         self.0 |= Self::VALID;
     }
+    pub fn set_soft_deleted(&mut self) {
+        self.0 |= Self::SOFT_DELETED;
+    }
+    pub fn set_deleted(&mut self) {
+        self.0 |= Self::DELETED;
+    }
     pub fn clear_valid(&mut self) {
         self.0 &= !Self::VALID;
     }
@@ -491,6 +497,95 @@ impl ReferenceCounts {
 }
 
 pub type SharedExtras<K> = Extras<K, ReferenceCounts>;
+
+impl Extra<ReferenceCounts> {
+    /// Add a live owner reference when the owner keeps this sidecar directly.
+    pub fn retain_reference(&mut self, flags: &mut Flags) -> Result<()> {
+        if flags.soft_deleted() || flags.deleted() {
+            return Err(Error::new("cannot retain a deleted record"));
+        }
+        self.references.retain()?;
+        flags.set_extra();
+        Ok(())
+    }
+
+    /// Record a retention promise without releasing another reference.
+    pub fn observe_retention(
+        &mut self,
+        flags: &mut Flags,
+        retention: TimeIntSec64,
+        maximum: TimeIntSec64,
+    ) -> Result<()> {
+        check_limit(retention, maximum)?;
+        if flags.retired() {
+            return Ok(());
+        }
+        let interval = TimeIntSec32::try_from(retention)?;
+        if interval == TimeIntSec32::MIN && !flags.extra() {
+            return Ok(());
+        }
+        self.references.max_retention = self.references.max_retention.max(interval);
+        flags.set_extra();
+        Ok(())
+    }
+
+    /// Release one live reference, applying the longest observed retention if it was last.
+    pub fn release_soft(
+        &mut self,
+        flags: &mut Flags,
+        now: TimeSec,
+        retention: TimeIntSec64,
+        maximum: TimeIntSec64,
+    ) -> Result<bool> {
+        check_limit(retention, maximum)?;
+        if flags.soft_deleted() {
+            return Err(Error::new("live reference count underflow"));
+        }
+        let candidate = TimeIntSec32::try_from(retention)?;
+        let interval = self.references.max_retention.max(candidate);
+        let until = deadline(now, TimeIntSec64::from(interval))?;
+        let last = self.references.release_soft()?;
+        self.references.max_retention = interval;
+        flags.set_extra();
+        if last {
+            self.retain_until = until;
+            flags.0 |= Flags::SOFT_DELETED;
+        }
+        Ok(last)
+    }
+
+    /// Release one retained reference; hard deletion follows the last retained reference.
+    pub fn release_hard(&mut self, flags: &mut Flags) -> Result<bool> {
+        if flags.deleted() {
+            return Err(Error::new("retained reference count underflow"));
+        }
+        let (soft, hard) = self.references.counts();
+        if hard <= soft {
+            return Err(Error::new("retained reference is still live"));
+        }
+        let last = self.references.release_hard()?;
+        if last {
+            flags.0 |= Flags::DELETED;
+        }
+        Ok(last)
+    }
+
+    /// Roll back a live owning reference without starting a retention window.
+    pub fn release_reference(&mut self, flags: &mut Flags) -> Result<bool> {
+        if flags.soft_deleted() || flags.deleted() {
+            return Err(Error::new("live reference count underflow"));
+        }
+        let soft_last = self.references.release_soft()?;
+        let hard_last = self.references.release_hard()?;
+        if soft_last {
+            flags.0 |= Flags::SOFT_DELETED;
+        }
+        if hard_last {
+            flags.0 |= Flags::DELETED;
+        }
+        Ok(hard_last)
+    }
+}
 
 impl<K: Eq + Hash> SharedExtras<K> {
     /// All current reasons for a live shared record to retain an extra belong here.

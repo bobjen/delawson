@@ -145,6 +145,7 @@ id!(ObjectStreamListId, "an object stream-list sidecar");
 id!(StreamId, "a stream");
 id!(StreamExtraId, "a stream extra");
 id!(ExtentId, "an extent");
+id!(ExtentExtraId, "an extent extra");
 // A process-local EN slot for an extent instance. Checkpoints store this slot
 // beside the persistent disk/SN/extent identity, then remap it on load.
 id!(InstanceId, "an EN instance slot");

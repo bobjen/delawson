@@ -18,11 +18,10 @@ mod checkpoint;
 use common::btree::{DiskExtentTree, ExtentTreePool};
 
 use common::config::{SNConfig, ServiceKind};
-use common::deletion::{
-    Delete, Extra, Extras, Flags, SharedExtras, Target, bad, read_soft_deleted,
-};
+use common::deletion::{Delete, Extra, Flags, ReferenceCounts, Target, bad, read_soft_deleted};
 use common::ids::{
-    DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamExtraId, StreamId,
+    DiskId, EnId, ExtentExtraId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId,
+    StreamExtraId, StreamId,
 };
 use common::info::{
     ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing, StreamDone, StreamName, Totals,
@@ -34,7 +33,7 @@ use common::reference_tree::{
 };
 use common::scn::Scn;
 use common::server::{self, Process, Reply, Service};
-use common::time::{TimeIntSec64, TimeSec};
+use common::time::{TimeIntSec32, TimeIntSec64, TimeSec};
 use common::{
     AppendBlock, AppendIntent, AppendPayloadSource, Arg, EnReceipt, Op, Req, Resp, Status,
     StructReader, StructWriter, structure,
@@ -441,6 +440,309 @@ impl Drop for StreamExtraTable {
         }
     }
 }
+
+#[repr(C)]
+struct ExtentExtraSlot {
+    extra: Extra<ReferenceCounts>,
+}
+
+unsafe impl pool::PoolItem for ExtentExtraSlot {
+    unsafe fn init(slot: *mut Self) {
+        // SAFETY: the pool supplies aligned, fresh storage for one extent-extra slot.
+        unsafe { slot.write(Self { extra: Extra::default() }) };
+    }
+}
+
+type ExtentExtraPool = pool::Pool<ExtentExtraSlot, { align_of::<ExtentExtraSlot>() }>;
+
+/// Process-local extent sidecars addressed by compact IDs stored in `Extent.next` while
+/// `deletion.EXTRA` is set. A slot is retained until checkpoint replay or process restart.
+struct ExtentExtraTable {
+    slots: ExtentExtraPool,
+    base: NonNull<ExtentExtraSlot>,
+    len: AtomicUsize,
+}
+
+// SAFETY: the pool mapping is stable; global SN state locks protect slot contents.
+unsafe impl Send for ExtentExtraTable {}
+unsafe impl Sync for ExtentExtraTable {}
+
+impl ExtentExtraTable {
+    fn new() -> Result<Self> {
+        let slots = ExtentExtraPool::new(u32::MAX, 0)
+            .map_err(|error| Error::new(format!("reserve SN extent-extra pool: {error}")))?;
+        let base = slots.base_ptr();
+        let len = AtomicUsize::new(slots.issued_blocks() as usize);
+        Ok(Self { slots, base, len })
+    }
+
+    fn ptr(&self, id: ExtentExtraId) -> Option<*mut ExtentExtraSlot> {
+        if id.is_none() || id.get() as usize >= self.len.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(unsafe { self.base.as_ptr().add(id.get() as usize) })
+    }
+
+    fn get_id(&self, id: ExtentExtraId) -> Option<&Extra<ReferenceCounts>> {
+        let ptr = self.ptr(id)?;
+        if self.slots.is_free(id.get()).ok()? {
+            return None;
+        }
+        Some(unsafe { &(*ptr).extra })
+    }
+
+    fn get_id_mut(&mut self, id: ExtentExtraId) -> Option<&mut Extra<ReferenceCounts>> {
+        let ptr = self.ptr(id)?;
+        if self.slots.is_free(id.get()).ok()? {
+            return None;
+        }
+        Some(unsafe { &mut (*ptr).extra })
+    }
+
+    fn get(&self, extent: &Extent) -> Option<&Extra<ReferenceCounts>> {
+        extent.extra_id().and_then(|id| self.get_id(id))
+    }
+
+    fn get_mut(&mut self, extent: &Extent) -> Option<&mut Extra<ReferenceCounts>> {
+        if !extent.deletion.extra() {
+            return None;
+        }
+        let id = extent.extra_id()?;
+        self.get_id_mut(id)
+    }
+
+    fn auxiliary(&self, extent: &Extent) -> Option<&[u8]> {
+        self.get(extent)
+            .and_then(|extra| extra.references.auxiliary.as_deref())
+            .map(Vec::as_slice)
+    }
+
+    fn allocate(
+        &self,
+        extra: Extra<ReferenceCounts>,
+    ) -> std::result::Result<ExtentExtraId, (Error, Extra<ReferenceCounts>)> {
+        let block = match self.slots.alloc_with_len(&self.len) {
+            Ok(block) => block,
+            Err(error) => {
+                return Err((Error::new(format!("allocate SN extent-extra slot: {error}")), extra));
+            }
+        };
+        let id = ExtentExtraId::new(block.index());
+        unsafe { (*self.base.as_ptr().add(id.get() as usize)).extra = extra };
+        std::mem::forget(block);
+        Ok(id)
+    }
+
+    fn install(&self, extent: &mut Extent, extra: Extra<ReferenceCounts>) -> Result<()> {
+        if !extent.deletion.is_valid()
+            || !extent.deletion.extra()
+            || extent.extra_id().is_some()
+        {
+            return Err(Error::new("SN extent extra install has inconsistent flags or index"));
+        }
+        let id = match self.allocate(extra) {
+            Ok(id) => id,
+            Err((error, _extra)) => return Err(error),
+        };
+        extent.next.store(id.get(), Ordering::Release);
+        Ok(())
+    }
+
+    fn ensure(&self, extent: &mut Extent) -> Result<ExtentExtraId> {
+        if !extent.deletion.is_valid() {
+            return Err(Error::new("cannot add EXTRA metadata to an invalid SN extent"));
+        }
+        if extent.deletion.extra() {
+            if let Some(id) = extent.extra_id()
+                && self.get_id(id).is_some()
+            {
+                return Ok(id);
+            }
+            // `from_data_with_overflow` marks EXTRA before the just-built Extent is
+            // installed into this process-local sidecar table.
+        }
+        let id = self
+            .allocate(Extra::default())
+            .map_err(|(error, _extra)| error)?;
+        extent.next.store(id.get(), Ordering::Release);
+        extent.deletion.set_extra();
+        Ok(id)
+    }
+
+    fn drop_if_unused(&self, extent: &mut Extent) {
+        if extent.deletion.extra()
+            && !extent.deletion.soft_deleted()
+            && !extent.deletion.deleted()
+            && self.get(extent).is_some_and(|extra| {
+                extra.references.counts() == (1, 1)
+                    && extra.references.max_retention == TimeIntSec32::MIN
+                    && extra.references.auxiliary.is_none()
+            })
+        {
+            extent.deletion.clear_extra();
+            // With EXTRA clear this word is free for the delayed-pool link again.
+            extent.next.store(u32::MAX, Ordering::Release);
+        }
+    }
+
+    fn set_auxiliary(&mut self, extent: &mut Extent, payload: Vec<u8>) -> Result<()> {
+        if payload.is_empty() {
+            self.clear_auxiliary(extent);
+            return Ok(());
+        }
+        let id = self.ensure(extent)?;
+        let extra = self
+            .get_id_mut(id)
+            .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?;
+        extra.references.auxiliary = Some(Box::new(payload));
+        Ok(())
+    }
+
+    fn clear_auxiliary(&mut self, extent: &mut Extent) {
+        if let Some(extra) = self.get_mut(extent) {
+            extra.references.auxiliary = None;
+        }
+        self.drop_if_unused(extent);
+    }
+
+    fn counts(&self, extent: &Extent) -> (u32, u32) {
+        if !extent.deletion.extra() {
+            return (
+                u32::from(!extent.deletion.soft_deleted()),
+                u32::from(!extent.deletion.deleted()),
+            );
+        }
+        self.get(extent).expect("extent EXTRA flag requires an extent-extra slot").references.counts()
+    }
+
+    fn retain(&mut self, extent: &mut Extent) -> Result<()> {
+        let id = self.ensure(extent)?;
+        self.get_id_mut(id)
+            .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?
+            .retain_reference(&mut extent.deletion)
+    }
+
+    fn observe_retention(
+        &mut self,
+        extent: &mut Extent,
+        retention: TimeIntSec64,
+        maximum: TimeIntSec64,
+    ) -> Result<()> {
+        let id = self.ensure(extent)?;
+        self.get_id_mut(id)
+            .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?
+            .observe_retention(&mut extent.deletion, retention, maximum)?;
+        self.drop_if_unused(extent);
+        Ok(())
+    }
+
+    fn release_soft(
+        &mut self,
+        extent: &mut Extent,
+        now: TimeSec,
+        retention: TimeIntSec64,
+        maximum: TimeIntSec64,
+    ) -> Result<bool> {
+        let id = self.ensure(extent)?;
+        self.get_id_mut(id)
+            .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?
+            .release_soft(&mut extent.deletion, now, retention, maximum)
+    }
+
+    fn release_hard(&mut self, extent: &mut Extent) -> Result<bool> {
+        if extent.deletion.deleted() {
+            return Err(Error::new("retained reference count underflow"));
+        }
+        let (soft, hard) = self.counts(extent);
+        if hard <= soft {
+            return Err(Error::new("retained reference is still live"));
+        }
+        let last = if extent.deletion.extra() {
+            self.get_mut(extent)
+                .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?
+                .release_hard(&mut extent.deletion)?
+        } else {
+            extent.deletion.set_deleted();
+            true
+        };
+        self.drop_if_unused(extent);
+        Ok(last)
+    }
+
+    fn release_reference(&mut self, extent: &mut Extent) -> Result<bool> {
+        let (hard_last, has_auxiliary) = if extent.deletion.extra() {
+            let extra = self
+                .get_mut(extent)
+                .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?;
+            let has_auxiliary = extra.references.auxiliary.is_some();
+            (extra.release_reference(&mut extent.deletion)?, has_auxiliary)
+        } else {
+            if extent.deletion.soft_deleted() || extent.deletion.deleted() {
+                return Err(Error::new("live reference count underflow"));
+            }
+            extent.deletion.set_soft_deleted();
+            extent.deletion.set_deleted();
+            (true, false)
+        };
+        if hard_last && !has_auxiliary {
+            extent.deletion.clear_extra();
+            extent.next.store(u32::MAX, Ordering::Release);
+        } else {
+            self.drop_if_unused(extent);
+        }
+        Ok(hard_last)
+    }
+
+    fn remaining(&self, extent: &Extent, now: TimeSec) -> Result<TimeIntSec64> {
+        self.get(extent)
+            .ok_or_else(|| Error::new("missing retention metadata"))?
+            .remaining(now)
+    }
+
+    fn delete(&mut self, extent: &mut Extent, now: TimeSec) -> Result<bool> {
+        self.get_mut(extent)
+            .ok_or_else(|| Error::new("missing retention metadata"))?
+            .delete(&mut extent.deletion, now)
+    }
+
+    fn reclaimable(&self, extent: &Extent, now: TimeSec) -> bool {
+        self.get(extent).is_some_and(|extra| extra.reclaimable(extent.deletion, now))
+    }
+
+    fn reclaim(&mut self, extent: &mut Extent, now: TimeSec) -> bool {
+        if !self.reclaimable(extent, now) {
+            return false;
+        }
+        if let Some(extra) = self.get_mut(extent) {
+            extra.references.auxiliary = None;
+            extra.clear_extra(&mut extent.deletion);
+        }
+        extent.next.store(u32::MAX, Ordering::Release);
+        true
+    }
+
+    fn clear(&mut self) {
+        let len = self.len.load(Ordering::Acquire);
+        for index in 0..len {
+            let index = index as u32;
+            if !self.slots.is_free(index).expect("issued extent-extra slot") {
+                let slot = unsafe { &mut *self.base.as_ptr().add(index as usize) };
+                slot.extra = Extra::default();
+                unsafe { self.slots.release_allocated(index) }
+                    .expect("release extent-extra slot during replay");
+            }
+        }
+    }
+}
+
+impl Drop for ExtentExtraTable {
+    fn drop(&mut self) {
+        for index in 0..self.len.load(Ordering::Acquire) {
+            unsafe { std::ptr::drop_in_place(self.base.as_ptr().add(index)) };
+        }
+    }
+}
+
 type StreamTable = pool::LinearHash<
     'static,
     SnStream,
@@ -685,7 +987,8 @@ type StagePool = pool::DelayedPool<Stage, { align_of::<Stage>() }>;
 #[repr(C)]
 #[derive(Debug)]
 struct Extent {
-    /// Intrusive next index; its meaning depends on the extent's pool lifecycle.
+    /// For a valid extent with `Flags::EXTRA`, this is its ExtentExtraId; otherwise it is the
+    /// delayed-pool link or its sentinel. `Flags::EXTRA` is defined in `common::deletion::Flags`.
     next: AtomicU32,
     /// Pairs with `next` so the 64-bit timestamp starts at an 8-byte boundary.
     id: ExtentId,
@@ -771,6 +1074,16 @@ fn encode_instance_overflow(
 }
 
 impl Extent {
+    /// `next` is the delayed-pool link while invalid. For a valid extent with EXTRA set,
+    /// the same word stores its ExtentExtraId.
+    fn extra_id(&self) -> Option<ExtentExtraId> {
+        if !self.deletion.is_valid() || !self.deletion.extra() {
+            return None;
+        }
+        let id = ExtentExtraId::new(self.next.load(Ordering::Acquire));
+        (!id.is_none()).then_some(id)
+    }
+
     fn blank() -> Self {
         Self {
             next: AtomicU32::new(u32::MAX),
@@ -898,31 +1211,29 @@ impl Extent {
 
     fn replace_instances(
         &mut self,
-        extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+        extras: &mut ExtentExtraTable,
         instances: &[(SnDiskId, u8)],
     ) -> Result<()> {
-        let key = (self.id, self.created);
         let overflow = self.set_instances(instances)?;
         if overflow.is_empty() {
-            extras.clear_auxiliary(&key, &mut self.deletion);
+            extras.clear_auxiliary(self);
         } else {
-            extras.set_auxiliary(key, &mut self.deletion, overflow);
+            extras.set_auxiliary(self, overflow)?;
         }
         Ok(())
     }
 
     fn set_instance(
         &mut self,
-        extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+        extras: &mut ExtentExtraTable,
         disk: SnDiskId,
         flags: u8,
     ) -> Result<()> {
         if disk.is_none() {
             return Err(Error::new("cannot add the NONE SN disk to an extent"));
         }
-        let key = (self.id, self.created);
         let mut instances: Vec<_> = {
-            let overflow = extras.auxiliary(&key).unwrap_or(&[]);
+            let overflow = extras.auxiliary(self).unwrap_or(&[]);
             self.instances(overflow)?.collect()
         };
         if let Some((_, existing_flags)) =
@@ -937,12 +1248,11 @@ impl Extent {
 
     fn remove_instance(
         &mut self,
-        extras: &mut SharedExtras<(ExtentId, TimeSec)>,
+        extras: &mut ExtentExtraTable,
         disk: SnDiskId,
     ) -> Result<()> {
-        let key = (self.id, self.created);
         let mut instances: Vec<_> = {
-            let overflow = extras.auxiliary(&key).unwrap_or(&[]);
+            let overflow = extras.auxiliary(self).unwrap_or(&[]);
             self.instances(overflow)?.collect()
         };
         let Some(at) = instances.iter().position(|&(existing, _)| existing == disk) else {
@@ -3845,7 +4155,7 @@ struct SNState {
     /// Side metadata whose lifetime follows its owning stream or extent.
     retired_streams: std::collections::HashSet<StreamName>,
     stream_extras: StreamExtraTable,
-    extent_extras: SharedExtras<(ExtentId, TimeSec)>,
+    extent_extras: ExtentExtraTable,
     /// Primary-only waiters for an extent that is being created by Raft.
     /// The global lock protects the map; each value has a lock-free waiter stack.
     pending_opens: HashMap<StreamName, PendingOpen>,
@@ -3861,8 +4171,7 @@ struct SNState {
 
 impl SNState {
     fn extent_instances<'a>(&'a self, extent: &'a Extent) -> Result<ExtentInstances<'a>> {
-        let key = (extent.id, extent.created);
-        let overflow = self.extent_extras.auxiliary(&key).unwrap_or(&[]);
+        let overflow = self.extent_extras.auxiliary(extent).unwrap_or(&[]);
         extent.instances(overflow)
     }
 
@@ -3871,7 +4180,7 @@ impl SNState {
             .extent_table
             .get(id.get() as usize)
             .ok_or_else(|| Error::new("SN extent snapshot names an unknown extent"))?;
-        let overflow = self.extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+        let overflow = self.extent_extras.auxiliary(extent).unwrap_or(&[]);
         extent.snapshot(overflow)
     }
 
@@ -3921,7 +4230,7 @@ impl SNState {
             disk_usage_built_at: None,
             retired_streams: std::collections::HashSet::new(),
             stream_extras,
-            extent_extras: Extras::default(),
+            extent_extras: ExtentExtraTable::new()?,
             pending_opens: HashMap::new(),
             seal_gates: HashMap::new(),
             extent_seal_gates: HashMap::new(),
@@ -4539,8 +4848,7 @@ fn check_delete(
             .extent_table
             .get(id.get() as usize)
             .ok_or_else(|| Error::new("stream names an unknown extent"))?;
-        let key = (extent.id, extent.created);
-        let (soft, retained) = state.extent_extras.counts(&key, extent.deletion);
+        let (soft, retained) = state.extent_extras.counts(extent);
         let soft_after = if first_soft {
             if extent.deletion.soft_deleted() || soft < count {
                 return Err(Error::new("live reference count underflow"));
@@ -4555,13 +4863,12 @@ fn check_delete(
             }
             if retained == count {
                 let expired = if first_soft && soft_after == 0 {
-                    let previous = state
-                        .extent_extras
-                        .get(&key)
-                        .map_or(i64::MIN, |extra| i64::from(extra.references.max_retention.get()));
+                    let previous = state.extent_extras.get(extent).map_or(i64::MIN, |extra| {
+                        i64::from(extra.references.max_retention.get())
+                    });
                     previous.max(add.get()) < 0
                 } else {
-                    state.extent_extras.get(&key).is_some_and(|extra| extra.retain_until < now)
+                    state.extent_extras.get(extent).is_some_and(|extra| extra.retain_until < now)
                 };
                 if !expired {
                     return Err(Error::new(
@@ -4759,10 +5066,9 @@ fn finalize_hard_deleted_extent_if_empty(
         // A previous sync already retired this tombstone and released its Stage.
         return Ok(());
     }
-    let key = (extent.id, extent.created);
     let stage_id = extent.stage;
     let extent = &mut state.extent_table[id.get() as usize];
-    if extent.deletion.extra() && !state.extent_extras.reclaim(&key, &mut extent.deletion, now) {
+    if extent.deletion.extra() && !state.extent_extras.reclaim(extent, now) {
         return Err(Error::new("hard-deleted extent retention has not expired"));
     }
     extent.disks = [SnDiskId::NONE; INLINE_EXTENT_INSTANCES];
@@ -5079,7 +5385,10 @@ fn reconcile_reported_instance(
         let interval = if deletion.retired() {
             TimeIntSec64::MIN
         } else {
-            state.extent_extras.remaining(&(row.id, row.created), command.sync_time)?
+            state.extent_extras.remaining(
+                &state.extent_table[row.id.get() as usize],
+                command.sync_time,
+            )?
         };
         let (en, disk) = *disk_roster
             .get(sn_disk.get() as usize)
@@ -5652,8 +5961,7 @@ fn reconcile_cold_instance_sync(
         }
         let (was_sealed, became_sealed) = {
             let extent = &mut state.extent_table[row.id.get() as usize];
-            let overflow =
-                state.extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+            let overflow = state.extent_extras.auxiliary(extent).unwrap_or(&[]);
             let instances: Vec<_> = extent.instances(overflow)?.collect();
             if !instances.iter().any(|&(disk, _)| disk == sn_disk) && row.deletion.retired() {
                 continue;
@@ -6604,9 +6912,7 @@ fn apply_sn_slot_with_changes(
                 let extent = extent_table
                     .get_mut(id.get() as usize)
                     .expect("concat references were validated");
-                if let Err(error) =
-                    extent_extras.retain((extent.id, extent.created), &mut extent.deletion)
-                {
+                if let Err(error) = extent_extras.retain(extent) {
                     retain_error = Some(error);
                 } else {
                     retained += 1;
@@ -6618,7 +6924,7 @@ fn apply_sn_slot_with_changes(
                     if at < retained {
                         let extent = &mut extent_table[id.get() as usize];
                         extent_extras
-                            .release(&(extent.id, extent.created), &mut extent.deletion)
+                            .release_reference(extent)
                             .expect("rollback retained extent");
                     }
                     at += 1;
@@ -6647,7 +6953,7 @@ fn apply_sn_slot_with_changes(
                         extra.references.extents.for_each(reference_tree_pool, |id| {
                             let extent = &mut extent_table[id.get() as usize];
                             extent_extras
-                                .release(&(extent.id, extent.created), &mut extent.deletion)
+                                .release_reference(extent)
                                 .expect("rollback retained concat extent");
                         });
                         extra.references.extents.clear(reference_tree_pool);
@@ -6681,7 +6987,6 @@ fn apply_sn_slot_with_changes(
             let extent = cmd.extent.into_data(disks)?;
             let instance_disks = extent.disks.clone();
             let stage_disks = staged_instance_disks(&extent)?;
-            let extent_key = (extent.id, extent.created);
             let SNState {
                 stream_map,
                 stream_extras,
@@ -6756,15 +7061,21 @@ fn apply_sn_slot_with_changes(
                 return Err(Error::new(error.to_string()));
             }
             if !overflow.is_empty() {
-                extent_extras.set_auxiliary(
-                    extent_key,
-                    &mut extent_table[id.get() as usize].deletion,
-                    overflow,
-                );
+                if let Err(error) = extent_extras
+                    .set_auxiliary(&mut extent_table[id.get() as usize], overflow)
+                {
+                    extent_table[id.get() as usize] = Extent::blank();
+                    if local_id.is_none() {
+                        release_extent_id(extent_table, id);
+                    }
+                    if inserted_stream {
+                        assert!(stream_map.remove(&cmd.name), "rollback lost newly opened stream");
+                    }
+                    return Err(error);
+                }
             }
             if let Err(error) = disk_extent_indexes.insert_extent(id, &instance_disks, disks) {
-                extent_extras
-                    .clear_auxiliary(&extent_key, &mut extent_table[id.get() as usize].deletion);
+                extent_extras.clear_auxiliary(&mut extent_table[id.get() as usize]);
                 extent_table[id.get() as usize] = Extent::blank();
                 if local_id.is_none() {
                     release_extent_id(extent_table, id);
@@ -6781,10 +7092,7 @@ fn apply_sn_slot_with_changes(
                     disk_extent_indexes
                         .remove_extent(id, &instance_disks, disks)
                         .expect("rollback extent indexes after Stage installation failed");
-                    extent_extras.clear_auxiliary(
-                        &extent_key,
-                        &mut extent_table[id.get() as usize].deletion,
-                    );
+                    extent_extras.clear_auxiliary(&mut extent_table[id.get() as usize]);
                     extent_table[id.get() as usize] = Extent::blank();
                     if local_id.is_none() {
                         release_extent_id(extent_table, id);
@@ -6812,14 +7120,13 @@ fn apply_sn_slot_with_changes(
                     filled.compressed,
                 )?;
                 held.sealed_records = sealed_records.expect("sealed record total was checked");
-                let extent_key = {
+                {
                     let data = &mut extent_table[id.get() as usize];
                     data.records = filled.records;
                     data.logical = filled.logical;
                     data.compressed = filled.compressed;
                     data.sealed = true;
-                    (data.id, data.created)
-                };
+                }
                 let is_full = held.sealed_len(stream_extras, extent_table) as u64 >= cmd.per_stream;
                 *sealed += 1;
                 if is_full {
@@ -6827,7 +7134,9 @@ fn apply_sn_slot_with_changes(
                     *sealed_streams += 1;
                 }
                 if queue_new_extent_instance_updates {
-                    let overflow = extent_extras.auxiliary(&extent_key).unwrap_or(&[]);
+                    let overflow = extent_extras
+                        .auxiliary(&extent_table[id.get() as usize])
+                        .unwrap_or(&[]);
                     let data = &mut extent_table[id.get() as usize];
                     enqueue_seal_in_ens(
                         ens,
@@ -6842,7 +7151,7 @@ fn apply_sn_slot_with_changes(
             } else {
                 if queue_new_extent_instance_updates {
                     let data = &extent_table[id.get() as usize];
-                    let overflow = extent_extras.auxiliary(&(data.id, data.created)).unwrap_or(&[]);
+                    let overflow = extent_extras.auxiliary(data).unwrap_or(&[]);
                     enqueue_presence_in_ens(
                         ens,
                         data,
@@ -6912,7 +7221,6 @@ fn apply_sn_slot_with_changes(
                     return Err(Error::new("seal action creates an already-sealed extent"));
                 }
                 let id = next.id;
-                let extent_key = (next.id, next.created);
                 let instance_disks = next.disks.clone();
                 let stage_disks = staged_instance_disks(&next)?;
                 let (stored, overflow) = Extent::from_data_with_overflow(next)?;
@@ -6926,17 +7234,18 @@ fn apply_sn_slot_with_changes(
                     return Err(Error::new(error.to_string()));
                 }
                 if !overflow.is_empty() {
-                    extent_extras.set_auxiliary(
-                        extent_key,
-                        &mut extent_table[id.get() as usize].deletion,
-                        overflow,
-                    );
+                    if let Err(error) = extent_extras
+                        .set_auxiliary(&mut extent_table[id.get() as usize], overflow)
+                    {
+                        extent_table[id.get() as usize] = Extent::blank();
+                        if local_id.is_none() {
+                            release_extent_id(extent_table, id);
+                        }
+                        return Err(error);
+                    }
                 }
                 if let Err(error) = disk_extent_indexes.insert_extent(id, &instance_disks, disks) {
-                    extent_extras.clear_auxiliary(
-                        &extent_key,
-                        &mut extent_table[id.get() as usize].deletion,
-                    );
+                    extent_extras.clear_auxiliary(&mut extent_table[id.get() as usize]);
                     extent_table[id.get() as usize] = Extent::blank();
                     if local_id.is_none() {
                         release_extent_id(extent_table, id);
@@ -6950,10 +7259,7 @@ fn apply_sn_slot_with_changes(
                         disk_extent_indexes
                             .remove_extent(id, &instance_disks, disks)
                             .expect("rollback extent indexes after Stage installation failed");
-                        extent_extras.clear_auxiliary(
-                            &extent_key,
-                            &mut extent_table[id.get() as usize].deletion,
-                        );
+                        extent_extras.clear_auxiliary(&mut extent_table[id.get() as usize]);
                         extent_table[id.get() as usize] = Extent::blank();
                         if local_id.is_none() {
                             release_extent_id(extent_table, id);
@@ -6993,8 +7299,7 @@ fn apply_sn_slot_with_changes(
                 *extents += 1;
             }
             let extent = &mut extent_table[cmd.id.get() as usize];
-            let key = (extent.id, extent.created);
-            let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]).to_vec();
+            let overflow = extent_extras.auxiliary(extent).unwrap_or(&[]).to_vec();
             if extent.records.number() != 0 || extent.logical.number() != 0 {
                 let source = extent
                     .instances(&overflow)?
@@ -7065,8 +7370,7 @@ fn apply_sn_slot_with_changes(
             held.sealed_stream = true;
             *sealed += 1;
             *sealed_streams += 1;
-            let key = (data.id, data.created);
-            let overflow = extent_extras.auxiliary(&key).unwrap_or(&[]).to_vec();
+            let overflow = extent_extras.auxiliary(data).unwrap_or(&[]).to_vec();
             if data.records.number() != 0 || data.logical.number() != 0 {
                 let source = data
                     .instances(&overflow)?
@@ -7119,11 +7423,9 @@ fn apply_sn_slot_with_changes(
             ids.extend(open);
             for id in &ids {
                 let extent = &mut state.extent_table[id.get() as usize];
-                let key = (extent.id, extent.created);
                 if first {
                     state.extent_extras.release_soft(
-                        key,
-                        &mut extent.deletion,
+                        extent,
                         now,
                         cmd.retention.map(TimeIntSec64::new).unwrap_or(interval),
                         maximum,
@@ -7131,14 +7433,13 @@ fn apply_sn_slot_with_changes(
                 }
                 if let Some(retention) = cmd.retention {
                     state.extent_extras.observe_retention(
-                        key,
-                        &mut extent.deletion,
+                        extent,
                         TimeIntSec64::new(retention),
                         maximum,
                     )?;
                 }
                 if first_hard {
-                    state.extent_extras.release_hard(&key, &mut extent.deletion)?;
+                    state.extent_extras.release_hard(extent)?;
                 }
             }
             let mut seen = HashSet::new();
@@ -7151,18 +7452,17 @@ fn apply_sn_slot_with_changes(
                 if !extent.deletion.soft_deleted() || extent.deletion.retired() {
                     continue;
                 }
-                let key = (extent.id, extent.created);
                 let hard = cmd.hard && extent.deletion.deleted();
                 if hard {
-                    state.extent_extras.delete(&key, &mut extent.deletion, now)?;
+                    state.extent_extras.delete(extent, now)?;
                 }
-                let overflow = state.extent_extras.auxiliary(&key).unwrap_or(&[]);
+                let overflow = state.extent_extras.auxiliary(extent).unwrap_or(&[]);
                 let targets: Vec<SnDiskId> =
                     extent.instances(overflow)?.map(|(disk, _)| disk).collect();
                 work.push((
                     id,
                     extent.created,
-                    state.extent_extras.remaining(&key, now)?,
+                    state.extent_extras.remaining(extent, now)?,
                     hard,
                     targets,
                 ));
@@ -7248,7 +7548,7 @@ impl raft::execution::Application for SNState {
         self.initial_placement_level = FailureDomainLevel::Disk;
         self.disk_usage_built_at = None;
         self.retired_streams.clear();
-        self.extent_extras = Extras::default();
+        self.extent_extras.clear();
         self.seal_gates.clear();
         self.extent_seal_gates.clear();
         // pending_opens is process-local and must survive replay until SnOpen applies.
@@ -9239,8 +9539,7 @@ impl SN {
                     invalid_reference = true;
                     return;
                 }
-                let (soft, hard) =
-                    state.extent_extras.counts(&(extent.id, extent.created), extent.deletion);
+                let (soft, hard) = state.extent_extras.counts(extent);
                 maximum_references = maximum_references.max(u64::from(soft.max(hard)));
             });
         }
@@ -9257,8 +9556,7 @@ impl SN {
             }
             for (id, additional) in added {
                 let extent = &state.extent_table[id.get() as usize];
-                let (soft, hard) =
-                    state.extent_extras.counts(&(extent.id, extent.created), extent.deletion);
+                let (soft, hard) = state.extent_extras.counts(extent);
                 if u64::from(soft) + additional > u64::from(u32::MAX)
                     || u64::from(hard) + additional > u64::from(u32::MAX)
                 {
@@ -11588,12 +11886,12 @@ mod tests {
         assert_eq!(target_stage_count(0.0, 8, 100, 5, 1.0, 0.01), 1);
     }
 
-    fn counts(extras: &SharedExtras<(ExtentId, TimeSec)>, extent: &Extent) -> (u32, u32) {
-        extras.counts(&(extent.id, extent.created), extent.deletion)
+    fn counts(extras: &ExtentExtraTable, extent: &Extent) -> (u32, u32) {
+        extras.counts(extent)
     }
 
-    fn retain(extras: &mut SharedExtras<(ExtentId, TimeSec)>, extent: &mut Extent) {
-        extras.retain((extent.id, extent.created), &mut extent.deletion).unwrap();
+    fn retain(extras: &mut ExtentExtraTable, extent: &mut Extent) {
+        extras.retain(extent).unwrap();
     }
 
     fn extent_refs(state: &SNState, ids: Vec<ExtentId>) -> ExtentRefs {
@@ -11718,7 +12016,7 @@ mod tests {
             let SNState { extent_table, extent_extras, .. } = &mut *state;
             retain(extent_extras, &mut extent_table[id.get() as usize]);
             extent_extras
-                .get(&(extent_table[id.get() as usize].id, extent_table[id.get() as usize].created))
+                .get(&extent_table[id.get() as usize])
                 .unwrap()
                 .references
                 .hard
@@ -11754,7 +12052,7 @@ mod tests {
 
     #[test]
     fn extent_layout() {
-        assert_eq!(std::mem::size_of::<Extent>(), 64);
+        assert_eq!(std::mem::size_of::<Extent>(), 56);
         assert_eq!(align_of::<Extent>(), 8);
         assert!(!Flags::default().is_valid());
     }
@@ -11765,12 +12063,11 @@ mod tests {
         extent.deletion = Flags::live();
         extent.id = ExtentId::FIRST;
         extent.created = TimeSec::new(42);
-        let key = (extent.id, extent.created);
-        let mut extras = SharedExtras::default();
+        let mut extras = ExtentExtraTable::new().unwrap();
 
         assert_eq!(extent.instance_count, 0);
         assert!(!extent.deletion.extra());
-        assert!(extras.auxiliary(&key).is_none());
+        assert!(extras.auxiliary(&extent).is_none());
         assert!(extent.instances(&[]).unwrap().next().is_none());
 
         for disk in 0..4 {
@@ -11780,27 +12077,27 @@ mod tests {
         }
         assert_eq!(extent.instance_count, 4);
         assert!(!extent.deletion.extra());
-        assert!(extras.auxiliary(&key).is_none());
+        assert!(extras.auxiliary(&extent).is_none());
 
         extent.set_instance(&mut extras, SnDiskId::new(4), common::instance::STAGED).unwrap();
         assert_eq!(extent.instance_count, 5);
         assert!(extent.deletion.extra());
-        assert_eq!(extras.auxiliary(&key).unwrap().len(), EXTENT_INSTANCE_BYTES);
+        assert_eq!(extras.auxiliary(&extent).unwrap().len(), EXTENT_INSTANCE_BYTES);
 
         extent.set_instance(&mut extras, SnDiskId::new(5), common::instance::STAGED).unwrap();
         assert_eq!(extent.instance_count, 6);
         assert!(extent.deletion.extra());
-        assert_eq!(extras.auxiliary(&key).unwrap().len(), 2 * EXTENT_INSTANCE_BYTES);
+        assert_eq!(extras.auxiliary(&extent).unwrap().len(), 2 * EXTENT_INSTANCE_BYTES);
 
         extent.remove_instance(&mut extras, SnDiskId::new(5)).unwrap();
         assert_eq!(extent.instance_count, 5);
         assert!(extent.deletion.extra());
-        assert_eq!(extras.auxiliary(&key).unwrap().len(), EXTENT_INSTANCE_BYTES);
+        assert_eq!(extras.auxiliary(&extent).unwrap().len(), EXTENT_INSTANCE_BYTES);
 
         extent.remove_instance(&mut extras, SnDiskId::new(4)).unwrap();
         assert_eq!(extent.instance_count, 4);
         assert!(!extent.deletion.extra());
-        assert!(extras.auxiliary(&key).is_none());
+        assert!(extras.auxiliary(&extent).is_none());
 
         let instances: Vec<_> = extent.instances(&[]).unwrap().collect();
         assert_eq!(
@@ -13549,7 +13846,7 @@ mod tests {
         let name = named(3, 70);
         let id = ExtentId::FIRST;
         let mut deletion = Flags::live();
-        let mut extras = Extras::<_>::default();
+        let mut extras = common::deletion::Extras::<_>::default();
         extras
             .soft_delete(
                 (id, MADE),
@@ -14576,14 +14873,13 @@ mod tests {
         let extent = &mut extents[id.get() as usize];
         assert_eq!(counts(extent_extras, extent).1, 3);
         let extras = extent_extras;
-        let key = (extent.id, extent.created);
-        assert!(!extras.release(&key, &mut extent.deletion).unwrap());
-        assert!(!extras.release(&key, &mut extent.deletion).unwrap());
+        assert!(!extras.release_reference(extent).unwrap());
+        assert!(!extras.release_reference(extent).unwrap());
         assert!(!extent.deletion.extra());
-        assert!(extras.get(&key).is_none());
-        assert_eq!(extras.counts(&key, extent.deletion), (1, 1));
-        assert!(extras.release(&key, &mut extent.deletion).unwrap());
-        assert!(extras.release(&key, &mut extent.deletion).is_err());
+        assert!(extras.get(extent).is_none());
+        assert_eq!(extras.counts(extent), (1, 1));
+        assert!(extras.release_reference(extent).unwrap());
+        assert!(extras.release_reference(extent).is_err());
     }
 
     #[test]

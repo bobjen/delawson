@@ -1,11 +1,11 @@
 //! SN application checkpoint codec.
 use super::{
-    DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentTable,
+    DiskUsage, EnDiskInfo, EnDiskStatus, EnInfo, Extent, ExtentData, ExtentExtraTable, ExtentTable,
     FailureDomainLevel, FailureDomainMap, MAX_STREAMS, SNState, STAGE_INSTANCES, SnStream, Stage,
     StageTable, StreamExtra, StreamExtraTable,
 };
 use common::btree::DiskExtentTree;
-use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
+use common::deletion::{Extra, Flags, ReferenceCounts};
 use common::ids::{DiskId, EnId, ExtentId, RangeId, SnDiskId, SnEnDiskId, SnId, StageId, StreamId};
 use common::info::StreamName;
 use common::offset::{ECoff, ELoff, ERoff, SRoff};
@@ -18,7 +18,6 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const REF_CHUNK: usize = 16 * 1024;
@@ -938,10 +937,10 @@ fn remap_disks(ids: Vec<DiskIndex>, old_to_new: &[SnDiskId]) -> Result<Vec<SnDis
 }
 
 fn ext_extra(
-    extras: &SharedExtras<(ExtentId, TimeSec)>,
+    extras: &ExtentExtraTable,
     extent: &Extent,
 ) -> Result<Option<ExtExtra>> {
-    let extra = extras.get(&(extent.id, extent.created));
+    let extra = extras.get(extent);
     if extent.deletion.extra() != extra.is_some() {
         return Err(Error::new("SN extent extra flag does not match its checkpoint data"));
     }
@@ -996,13 +995,13 @@ fn write_extents(
                 .ok_or_else(|| Error::new("extent chunk exceeds the table"))?;
             let mut rows = Vec::new();
             for extent in table[first..end].iter().filter(|extent| extent.deletion.is_valid()) {
-                let extra = extras.get(&(extent.id, extent.created));
+                let extra = extras.get(extent);
                 if extent.deletion.extra() != extra.is_some() {
                     return Err(Error::new(
                         "SN extent extra flag does not match its checkpoint data",
                     ));
                 }
-                let overflow = extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+                let overflow = extras.auxiliary(extent).unwrap_or(&[]);
                 let instances: Vec<_> = extent.instances(overflow)?.collect();
                 let instance_disks: Vec<_> = instances.iter().map(|(disk, _)| *disk).collect();
                 let instance_flags: Vec<_> = instances.iter().map(|(_, flags)| *flags).collect();
@@ -1773,10 +1772,11 @@ fn read_disk_usage(
 fn restore_extent(
     table: &ExtentTable,
     stages: &StageTable,
+    extras: &ExtentExtraTable,
     row: ExtentRow,
     table_len: usize,
     old_to_new: &[SnDiskId],
-) -> Result<Option<((ExtentId, TimeSec), Extra<ReferenceCounts>)>> {
+) -> Result<()> {
     if row.id >= table_len as u64 {
         return Err(Error::new("SN checkpoint extent is beyond the table length"));
     }
@@ -1811,15 +1811,11 @@ fn restore_extent(
         .zip(&extent.instance_flags)
         .filter_map(|(&disk, &flags)| (flags & common::instance::STAGED != 0).then_some(disk))
         .collect();
-    let (restored_extent, overflow) = Extent::from_data_with_overflow(extent)?;
+    let (mut restored_extent, overflow) = Extent::from_data_with_overflow(extent)?;
     if !overflow.is_empty() && !flags.extra() {
         return Err(Error::new("SN checkpoint overflow instances have no EXTRA record"));
     }
-    table.restore(id, restored_extent)?;
-    if !stage.is_none() {
-        stages.add_extent_reference(stage, &stage_disks)?;
-    }
-    let extra = if let Some(extra) = row.extra {
+    if let Some(extra) = row.extra {
         let soft =
             u32::try_from(extra.soft).map_err(|_| Error::new("checkpoint soft refs overflow"))?;
         let hard =
@@ -1839,11 +1835,13 @@ fn restore_extent(
                 auxiliary: (!overflow.is_empty()).then(|| Box::new(overflow)),
             },
         };
-        Some(((id, created), value))
-    } else {
-        None
-    };
-    Ok(extra)
+        extras.install(&mut restored_extent, value)?;
+    }
+    table.restore(id, restored_extent)?;
+    if !stage.is_none() {
+        stages.add_extent_reference(stage, &stage_disks)?;
+    }
+    Ok(())
 }
 
 fn read_extents(
@@ -1868,9 +1866,9 @@ fn read_extents(
     if chunks.iter().any(|chunk| chunk.items > CHUNK_ITEMS as u64 && chunk.span > 1) {
         return Err(Error::new("SN checkpoint extent chunk exceeds its item limit"));
     }
-    let extras = Mutex::new(Vec::new());
     let table = &state.extent_table;
     let stages = &state.stage_table;
+    let extras = &state.extent_extras;
     raft::checkpoint::read_chunks(&*file, chunks, workers, "SN extents", |chunk, bytes| {
         let chunk_end = chunk
             .first
@@ -1878,25 +1876,14 @@ fn read_extents(
             .filter(|end| *end <= table_len as u64)
             .ok_or_else(|| Error::new("SN checkpoint extent chunk exceeds its table"))?;
         let rows: Vec<ExtentRow> = decode_chunk(chunk, &bytes, Op::SnCkExtChunk)?;
-        let mut found = Vec::new();
         for row in rows {
             if row.id < chunk.first || row.id >= chunk_end {
                 return Err(Error::new("SN checkpoint extent is outside its chunk range"));
             }
-            if let Some(extra) = restore_extent(table, stages, row, table_len, old_to_new)? {
-                found.push(extra);
-            }
+            restore_extent(table, stages, extras, row, table_len, old_to_new)?;
         }
-        extras.lock().map_err(|_| Error::new("SN checkpoint extra queue poisoned"))?.extend(found);
         Ok(())
     })?;
-    let extras =
-        extras.into_inner().map_err(|_| Error::new("SN checkpoint extra queue poisoned"))?;
-    for (key, value) in extras {
-        if state.extent_extras.restore(key, value).is_some() {
-            return Err(Error::new("duplicate SN checkpoint extent extra"));
-        }
-    }
     Ok(())
 }
 
@@ -2035,9 +2022,7 @@ fn read_disk_extent_indexes(
                                 Some(item.0),
                             )),
                             Some(extent) => {
-                                let overflow = extent_extras
-                                    .auxiliary(&(extent.id, extent.created))
-                                    .unwrap_or(&[]);
+                                let overflow = extent_extras.auxiliary(extent).unwrap_or(&[]);
                                 let has_instance =
                                     extent.instances(overflow)?.any(|(sn_disk, _)| {
                                         disk_roster
@@ -2156,8 +2141,7 @@ fn check_extent_chunks_against_disk_indexes(
                         if !extent.deletion.is_valid() {
                             continue;
                         }
-                        let overflow =
-                            extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+                        let overflow = extras.auxiliary(extent).unwrap_or(&[]);
                         for (sn_disk, _) in extent.instances(overflow)? {
                             let disk =
                                 *disk_roster.get(sn_disk.get() as usize).ok_or_else(|| {
@@ -2230,7 +2214,7 @@ fn verify_or_repair_disk_extent_indexes(
     let SNState { extent_table, disk_extent_indexes, extent_extras, .. } = state;
     disk_extent_indexes.clear();
     for extent in extent_table.iter().filter(|extent| extent.deletion.is_valid()) {
-        let overflow = extent_extras.auxiliary(&(extent.id, extent.created)).unwrap_or(&[]);
+        let overflow = extent_extras.auxiliary(extent).unwrap_or(&[]);
         for (sn_disk, _) in extent.instances(overflow)? {
             let disk = *disk_roster
                 .get(sn_disk.get() as usize)
