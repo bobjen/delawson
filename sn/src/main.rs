@@ -512,9 +512,7 @@ impl ExtentExtraTable {
     }
 
     fn auxiliary(&self, extent: &Extent) -> Option<&[u8]> {
-        self.get(extent)
-            .and_then(|extra| extra.references.auxiliary.as_deref())
-            .map(Vec::as_slice)
+        self.get(extent).and_then(|extra| extra.references.auxiliary.as_deref()).map(Vec::as_slice)
     }
 
     fn allocate(
@@ -534,10 +532,7 @@ impl ExtentExtraTable {
     }
 
     fn install(&self, extent: &mut Extent, extra: Extra<ReferenceCounts>) -> Result<()> {
-        if !extent.deletion.is_valid()
-            || !extent.deletion.extra()
-            || extent.extra_id().is_some()
-        {
+        if !extent.deletion.is_valid() || !extent.deletion.extra() || extent.extra_id().is_some() {
             return Err(Error::new("SN extent extra install has inconsistent flags or index"));
         }
         let id = match self.allocate(extra) {
@@ -561,9 +556,7 @@ impl ExtentExtraTable {
             // `from_data_with_overflow` marks EXTRA before the just-built Extent is
             // installed into this process-local sidecar table.
         }
-        let id = self
-            .allocate(Extra::default())
-            .map_err(|(error, _extra)| error)?;
+        let id = self.allocate(Extra::default()).map_err(|(error, _extra)| error)?;
         extent.next.store(id.get(), Ordering::Release);
         extent.deletion.set_extra();
         Ok(id)
@@ -591,9 +584,8 @@ impl ExtentExtraTable {
             return Ok(());
         }
         let id = self.ensure(extent)?;
-        let extra = self
-            .get_id_mut(id)
-            .ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?;
+        let extra =
+            self.get_id_mut(id).ok_or_else(|| Error::new("SN extent EXTRA index is missing"))?;
         extra.references.auxiliary = Some(Box::new(payload));
         Ok(())
     }
@@ -612,7 +604,10 @@ impl ExtentExtraTable {
                 u32::from(!extent.deletion.deleted()),
             );
         }
-        self.get(extent).expect("extent EXTRA flag requires an extent-extra slot").references.counts()
+        self.get(extent)
+            .expect("extent EXTRA flag requires an extent-extra slot")
+            .references
+            .counts()
     }
 
     fn retain(&mut self, extent: &mut Extent) -> Result<()> {
@@ -694,9 +689,7 @@ impl ExtentExtraTable {
     }
 
     fn remaining(&self, extent: &Extent, now: TimeSec) -> Result<TimeIntSec64> {
-        self.get(extent)
-            .ok_or_else(|| Error::new("missing retention metadata"))?
-            .remaining(now)
+        self.get(extent).ok_or_else(|| Error::new("missing retention metadata"))?.remaining(now)
     }
 
     fn delete(&mut self, extent: &mut Extent, now: TimeSec) -> Result<bool> {
@@ -1259,11 +1252,7 @@ impl Extent {
         self.replace_instances(extras, &instances)
     }
 
-    fn remove_instance(
-        &mut self,
-        extras: &mut ExtentExtraTable,
-        disk: SnDiskId,
-    ) -> Result<()> {
+    fn remove_instance(&mut self, extras: &mut ExtentExtraTable, disk: SnDiskId) -> Result<()> {
         let mut instances: Vec<_> = {
             let overflow = extras.auxiliary(self).unwrap_or(&[]);
             self.instances(overflow)?.collect()
@@ -4877,9 +4866,10 @@ fn check_delete(
             }
             if retained == count {
                 let expired = if first_soft && soft_after == 0 {
-                    let previous = state.extent_extras.get(extent).map_or(i64::MIN, |extra| {
-                        i64::from(extra.references.max_retention.get())
-                    });
+                    let previous = state
+                        .extent_extras
+                        .get(extent)
+                        .map_or(i64::MIN, |extra| i64::from(extra.references.max_retention.get()));
                     previous.max(add.get()) < 0
                 } else {
                     state.extent_extras.get(extent).is_some_and(|extra| extra.retain_until < now)
@@ -5399,10 +5389,9 @@ fn reconcile_reported_instance(
         let interval = if deletion.retired() {
             TimeIntSec64::MIN
         } else {
-            state.extent_extras.remaining(
-                &state.extent_table[row.id.get() as usize],
-                command.sync_time,
-            )?
+            state
+                .extent_extras
+                .remaining(&state.extent_table[row.id.get() as usize], command.sync_time)?
         };
         let (en, disk) = *disk_roster
             .get(sn_disk.get() as usize)
@@ -6937,9 +6926,7 @@ fn apply_sn_slot_with_changes(
                 new_stream_refs.for_each(|id| {
                     if at < retained {
                         let extent = &mut extent_table[id.get() as usize];
-                        extent_extras
-                            .release_reference(extent)
-                            .expect("rollback retained extent");
+                        extent_extras.release_reference(extent).expect("rollback retained extent");
                     }
                     at += 1;
                 });
@@ -7075,8 +7062,8 @@ fn apply_sn_slot_with_changes(
                 return Err(Error::new(error.to_string()));
             }
             if !overflow.is_empty() {
-                if let Err(error) = extent_extras
-                    .set_auxiliary(&mut extent_table[id.get() as usize], overflow)
+                if let Err(error) =
+                    extent_extras.set_auxiliary(&mut extent_table[id.get() as usize], overflow)
                 {
                     extent_table[id.get() as usize] = Extent::blank();
                     if local_id.is_none() {
@@ -7148,9 +7135,8 @@ fn apply_sn_slot_with_changes(
                     *sealed_streams += 1;
                 }
                 if queue_new_extent_instance_updates {
-                    let overflow = extent_extras
-                        .auxiliary(&extent_table[id.get() as usize])
-                        .unwrap_or(&[]);
+                    let overflow =
+                        extent_extras.auxiliary(&extent_table[id.get() as usize]).unwrap_or(&[]);
                     let data = &mut extent_table[id.get() as usize];
                     enqueue_seal_in_ens(
                         ens,
@@ -7248,8 +7234,8 @@ fn apply_sn_slot_with_changes(
                     return Err(Error::new(error.to_string()));
                 }
                 if !overflow.is_empty() {
-                    if let Err(error) = extent_extras
-                        .set_auxiliary(&mut extent_table[id.get() as usize], overflow)
+                    if let Err(error) =
+                        extent_extras.set_auxiliary(&mut extent_table[id.get() as usize], overflow)
                     {
                         extent_table[id.get() as usize] = Extent::blank();
                         if local_id.is_none() {

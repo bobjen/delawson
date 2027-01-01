@@ -35,7 +35,7 @@ use common::ids::{DiskId, EnId, ExtentId, InstanceId, SnId, StageId};
 use common::offset::{ECoff, ELoff, ERoff};
 use common::range::{Budget, ExtentCovered, ExtentRange, ExtentStart, Filled, Piece};
 use common::scn::Scn;
-use common::server::{self, Process, Reply, Service};
+use common::server::{self, Process, Reply, RequestTiming, Service};
 use common::time::TimeSec;
 use common::{
     AppendBlock, AppendPiece, Arg, EnKey, EnReceipt, Op, Req, Resp, SnKey, Status, StructWriter,
@@ -2401,7 +2401,8 @@ impl Extents {
             self.index_staged_append(place, stage, scn, logical, first_record)?;
         }
         let next = self.advance(place, true)?;
-        self.extents[place].lock().expect("extent").marks.written = next;
+        let mut extent = self.extents[place].lock().expect("extent");
+        extent.marks.written = extent.marks.written.max(next);
         Ok(())
     }
 
@@ -2427,8 +2428,10 @@ impl Extents {
             extent.marks.durable
         };
         let next = self.advance(place, false)?;
-        self.extents[place].lock().expect("extent").marks.durable = next;
-        Ok((next > old).then_some(next))
+        let mut extent = self.extents[place].lock().expect("extent");
+        extent.marks.durable = extent.marks.durable.max(next);
+        let current = extent.marks.durable;
+        Ok((current > old).then_some(current))
     }
 
     fn apply_durable(&self, sn: SnId, id: ExtentId, created: TimeSec, mark: Mark) -> Result<()> {
@@ -3637,8 +3640,10 @@ impl Disk {
                 }
                 if let Some((_, PendingFixedAppend { appending, reply })) = waiting.pop_first() {
                     if is_stale {
+                        reply.mark_timing("fixed-offset-rejected");
                         stale.push(reply);
                     } else {
+                        reply.mark_timing("fixed-offset-released");
                         queued = Some((appending, reply));
                     }
                 }
@@ -3691,8 +3696,10 @@ impl Disk {
                             waiting.pop_first()
                         {
                             if logical < next_logical || records.is_some_and(|n| n < next_record) {
+                                reply.mark_timing("fixed-offset-rejected");
                                 stale.push(reply);
                             } else {
+                                reply.mark_timing("fixed-offset-released");
                                 ready.push(((appending, reply), false));
                             }
                         }
@@ -3721,6 +3728,7 @@ impl Disk {
         directory: &Path,
         max_journal_bytes: u64,
         checkpoint_count: usize,
+        callback_batch_size: usize,
     ) -> Result<()> {
         let en = EnId::new(process.entry.number());
         let key_process = Arc::clone(process);
@@ -3735,6 +3743,7 @@ impl Disk {
             key_lookup,
             max_journal_bytes,
             checkpoint_count,
+            callback_batch_size,
             journal_recovery_mark,
         )?;
         self.cold_sync_required.store(storage.fresh_history(), Ordering::Release);
@@ -3846,8 +3855,9 @@ impl Disk {
                 return;
             }
         };
-        self.persist_record_at(scn, op, event, move |result| {
+        self.persist_record_at(scn, op, event, None, move |result| {
             done(result.map(|_| ()));
+            None
         });
     }
 
@@ -3856,15 +3866,22 @@ impl Disk {
         scn: Scn,
         op: Op,
         event: Option<JournalEvent>,
-        done: impl FnOnce(Result<Option<journal::StageRef>>) + Send + 'static,
+        timing: Option<RequestTiming>,
+        done: impl FnOnce(Result<Option<journal::StageRef>>) -> Option<journal::AsyncDone>
+        + Send
+        + 'static,
     ) {
         let Some(storage) = self.storage.read().expect("disk storage").clone() else {
             drop(event);
-            done(Ok(None));
+            if let Some(callback) = done(Ok(None)) {
+                callback();
+            }
             return;
         };
         let Some(event) = event else {
-            done(Err(Error::new("missing EN journal event")));
+            if let Some(callback) = done(Err(Error::new("missing EN journal event"))) {
+                callback();
+            }
             return;
         };
         let JournalEvent {
@@ -3886,9 +3903,9 @@ impl Disk {
                 Ok(stage_ref)
             });
             drop(pending);
-            done(result);
+            done(result)
         };
-        if let Err(error) = storage.submit(scn, op, metadata, stage_metadata, stage, done) {
+        if let Err(error) = storage.submit(scn, op, metadata, stage_metadata, stage, timing, done) {
             logw!("could not queue EN journal record", "{error}");
         }
     }
@@ -4323,9 +4340,11 @@ impl Disk {
         match result {
             Ok(filled) => {
                 for (_, reply) in appends {
+                    reply.mark_timing("seal-wait-ended-sealed");
                     reply.send(Resp::from_args(Status::Sealed, filled.args()).id(0));
                 }
                 for (_, reply) in fixed {
+                    reply.mark_timing("seal-wait-ended-sealed");
                     reply.send(Resp::from_args(Status::Sealed, filled.args()).id(0));
                 }
                 for reply in seals {
@@ -4334,11 +4353,13 @@ impl Disk {
             }
             Err(answer) => {
                 for (appending, reply) in appends {
+                    reply.mark_timing("seal-wait-ended-retry");
                     if let Err(error) = self.append(process, mine, appending, false, reply) {
                         logw!("could not retry append after failed seal", "{}", error);
                     }
                 }
                 for (appending, reply) in fixed {
+                    reply.mark_timing("seal-wait-ended-retry");
                     if let Err(error) = self.append(process, mine, appending, false, reply) {
                         logw!("could not retry queued append after failed seal", "{}", error);
                     }
@@ -4482,15 +4503,24 @@ impl Disk {
             }
         };
         let disk = Arc::clone(self);
-        let submit =
-            storage.submit(scn, Op::EnJStage, metadata, Vec::new(), Vec::new(), move |result| {
+        let submit = storage.submit(
+            scn,
+            Op::EnJStage,
+            metadata,
+            Vec::new(),
+            Vec::new(),
+            None,
+            move |result| {
                 let result = result
                     .and_then(|_| disk.held.read().expect("extents").mark_stage_journaled(stage));
-                reply.send(match result {
-                    Ok(()) => Resp::from_args(Status::Ok, Vec::new()),
-                    Err(error) => Resp::error(Status::Internal, error.to_string()),
-                });
-            });
+                Some(Box::new(move || {
+                    reply.send(match result {
+                        Ok(()) => Resp::from_args(Status::Ok, Vec::new()),
+                        Err(error) => Resp::error(Status::Internal, error.to_string()),
+                    })
+                }) as journal::AsyncDone)
+            },
+        );
         if let Err(error) = submit {
             logw!("could not queue EN stage journal record", "stage {},{error}", stage.id);
         }
@@ -4609,6 +4639,7 @@ impl Disk {
                 drop(extent);
                 let mut waiting = self.seal_waiting.lock().expect("seal waiters");
                 if gate.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS != 0 {
+                    reply.mark_timing("seal-in-progress-wait");
                     waiting
                         .entry((appending.sn, appending.extent))
                         .or_default()
@@ -4697,6 +4728,10 @@ impl Disk {
                 return Ok(Vec::new());
             }
         };
+
+        if matches!(&took, Took::Landed(_)) {
+            reply.mark_timing("offset-assigned");
+        }
 
         if fake {
             match &took {
@@ -4791,6 +4826,7 @@ impl Disk {
                     drop(extent);
                     let mut waiting = self.seal_waiting.lock().expect("seal waiters");
                     if gate.load(Ordering::Acquire) & EXTENT_SEAL_IN_PROGRESS != 0 {
+                        reply.mark_timing("seal-in-progress-wait");
                         waiting
                             .entry((appending.sn, appending.extent))
                             .or_default()
@@ -4858,7 +4894,8 @@ impl Disk {
                         if !conflicts
                             && let (Some(previous_record), Some(record)) = (previous_key.1, record)
                         {
-                            conflicts = match previous_record.plus(previous.appending.holds.records) {
+                            conflicts = match previous_record.plus(previous.appending.holds.records)
+                            {
                                 Ok(previous_end) => previous_end > record,
                                 Err(_) => true,
                             };
@@ -4879,6 +4916,7 @@ impl Disk {
                     reply.send(bad("fixed-offset append overlaps a queued append"));
                     return Ok(Vec::new());
                 }
+                reply.mark_timing("fixed-offset-wait");
                 waiting.insert(key, PendingFixedAppend { appending, reply });
                 return Ok(Vec::new());
             }
@@ -4954,6 +4992,7 @@ impl Disk {
         ];
 
         let quorum_wants = process.cluster.extents.quorum;
+        let timing = reply.timing();
         let sn = appending.sn;
         let extent = appending.extent;
         let created = appending.created;
@@ -5032,8 +5071,14 @@ impl Disk {
         } else {
             Box::new(move |answer| reply.send(answer))
         };
-        let pending =
-            Arc::new(Pending::new(receipt, quorum_wants, pending_reply, after_quorum, after_reply));
+        let pending = Arc::new(Pending::new(
+            receipt,
+            quorum_wants,
+            pending_reply,
+            after_quorum,
+            after_reply,
+            timing.clone(),
+        ));
         match landed.records == ERoff::ZERO {
             true => {
                 let mut waiting = self.waiting.lock().expect("waiting");
@@ -5060,7 +5105,8 @@ impl Disk {
         let local = Arc::clone(&quorum);
         let local_disk = Arc::clone(self);
         let local_key = (sn, extent, created, logical, first_record);
-        self.persist_record_at(scn, Op::EnJAppend, event, move |result| {
+        let local_timing = timing.clone();
+        self.persist_record_at(scn, Op::EnJAppend, event, timing.clone(), move |result| {
             let written = match result {
                 Ok(stage_ref) => match local_disk.held.read().expect("extents").mark_written(
                     local_key.0,
@@ -5081,7 +5127,10 @@ impl Disk {
                     false
                 }
             };
-            local.local_written(written);
+            if let Some(timing) = &local_timing {
+                timing.mark("local-persist-callback");
+            }
+            Some(Box::new(move || local.local_written(written)) as journal::AsyncDone)
         });
 
         let mut onward = appending.clone();
@@ -5091,16 +5140,26 @@ impl Disk {
             onward.stage_members = Some(stage_members.clone());
         }
 
+        if let Some(timing) = &timing {
+            timing.mark("replica-dispatch-start");
+        }
         for (en, disk) in others {
             let write_request = onward.request_with_scn(en, disk, scn);
             let identity = format!("EN{en}");
             let waiting = Arc::clone(&quorum);
+            let replica_timing = timing.clone();
             if let Err(e) = process.ask(&identity, &write_request, move |answer| {
+                if let Some(timing) = &replica_timing {
+                    timing.mark("replica-ack");
+                }
                 waiting.written(answer.status == Status::Ok);
             }) {
                 logw!("could not reach an instance", "en {identity},{e}");
                 quorum.written(false);
             }
+        }
+        if let Some(timing) = &timing {
+            timing.mark("replica-dispatch-finished");
         }
 
         // Wake both byte-only requests and requests naming this record boundary.
@@ -5212,7 +5271,7 @@ impl Disk {
         mine: (EnId, DiskId),
         appending: AppendBlock,
         scn: Scn,
-        reply: Reply,
+        mut reply: Reply,
     ) {
         if let Err(error) = Self::check_size(&appending, process.cluster.extents.max_append_bytes) {
             reply.send(bad(error));
@@ -5232,13 +5291,17 @@ impl Disk {
                 return;
             }
         };
+        let sn = appending.sn;
+        let extent = appending.extent;
+        let created = appending.created;
+        reply.about(format_args!(
+            "extent {} of sn {},offset {},records {}",
+            extent, sn, logical, first_record
+        ));
         if let Err(error) = common::scn::merge(scn) {
             reply.send(bad(error));
             return;
         }
-        let sn = appending.sn;
-        let extent = appending.extent;
-        let created = appending.created;
         let storage = self.storage.read().expect("disk storage").clone();
         let place = match self.reserve_append_extent(&appending, mine, process.cluster.stages.units)
         {
@@ -5301,38 +5364,50 @@ impl Disk {
                 return;
             }
         };
+        reply.mark_timing("replica-offset-applied");
         let disk = Arc::clone(self);
         let bytes = appending.bytes.len() as u64;
         let records = appending.holds.records;
-        self.persist_record_at(scn, Op::EnJAppend, event, move |result| match result {
-            Ok(stage_ref) => {
-                let marked = disk.held.read().expect("extents").mark_written(
-                    sn,
-                    extent,
-                    created,
-                    logical,
-                    first_record,
-                    stage_ref,
-                );
-                if let Err(error) = marked {
-                    logw!("could not advance replica EN written watermark", "{}", error);
-                    reply.send(Resp::error(Status::Internal, error.to_string()));
-                    return;
+        let timing = reply.timing();
+        self.persist_record_at(
+            scn,
+            Op::EnJAppend,
+            event,
+            timing.clone(),
+            move |result| match result {
+                Ok(stage_ref) => {
+                    if let Some(timing) = &timing {
+                        timing.mark("replica-persist-callback");
+                    }
+                    let marked = disk.held.read().expect("extents").mark_written(
+                        sn,
+                        extent,
+                        created,
+                        logical,
+                        first_record,
+                        stage_ref,
+                    );
+                    if let Err(error) = marked {
+                        logw!("could not advance replica EN written watermark", "{}", error);
+                        let response = Resp::error(Status::Internal, error.to_string());
+                        return Some(Box::new(move || reply.send(response)) as journal::AsyncDone);
+                    }
+                    if matches!(written, Written::Stored) {
+                        disk.appends.fetch_add(1, Ordering::Relaxed);
+                        disk.bytes.fetch_add(bytes, Ordering::Relaxed);
+                    }
+                    if records > ERoff::ZERO {
+                        disk.finish(sn, extent);
+                    }
+                    Some(Box::new(move || reply.send(Resp::ok())) as journal::AsyncDone)
                 }
-                if matches!(written, Written::Stored) {
-                    disk.appends.fetch_add(1, Ordering::Relaxed);
-                    disk.bytes.fetch_add(bytes, Ordering::Relaxed);
+                Err(error) => {
+                    logw!("replica EN append was not durable", "{}", error);
+                    let response = Resp::error(Status::Internal, error.to_string());
+                    Some(Box::new(move || reply.send(response)) as journal::AsyncDone)
                 }
-                if records > ERoff::ZERO {
-                    disk.finish(sn, extent);
-                }
-                reply.send(Resp::ok());
-            }
-            Err(error) => {
-                logw!("replica EN append was not durable", "{}", error);
-                reply.send(Resp::error(Status::Internal, error.to_string()));
-            }
-        });
+            },
+        );
     }
 
     #[cfg(test)]
@@ -5600,6 +5675,7 @@ impl EN {
                 &configured.path,
                 self.config.journal_file_bytes,
                 self.config.checkpoint_count,
+                self.config.journal_callback_batch_size,
             )?;
         }
 
@@ -6489,6 +6565,7 @@ impl EN {
     }
 
     fn append_from_fe(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
+        reply.mark_timing("append-from-fe-decoded");
         let (en, disk, mut appending, source) = match AppendBlock::of_from_fe(&request) {
             Ok(request) => request,
             Err(error) => {
@@ -6507,12 +6584,14 @@ impl EN {
             return self.append(process, fake_append, reply);
         }
         let fetch = Req::new(Op::FetchAppendPayload).number(source.ticket);
+        reply.mark_timing("payload-fetch-start");
         let en_node = Arc::clone(self);
         let onward = Arc::clone(process);
         let response = Arc::new(Mutex::new(Some(reply)));
         let response_on_error = Arc::clone(&response);
         if let Err(error) = process.ask(&source.fe, &fetch, move |answer| {
             let reply = response.lock().expect("append-from-FE response").take().unwrap();
+            reply.mark_timing("payload-fetched");
             if answer.status != Status::Ok {
                 return reply.send(answer);
             }
@@ -6578,6 +6657,7 @@ impl EN {
             Ok(res) => res,
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
+        reply.mark_timing("append-block-decoded");
         let mine = EnId::new(process.entry.number());
         if en != mine {
             return reply.send(Resp::error(
@@ -6782,6 +6862,7 @@ struct Pending {
     gates: Mutex<Gates>,
     receipt: Vec<Arg>,
     quorum: usize,
+    timing: Option<RequestTiming>,
 }
 
 struct Gates {
@@ -6800,6 +6881,7 @@ impl Pending {
         reply: PendingReply,
         on_quorum: QuorumHook,
         after_reply: ReplyHook,
+        timing: Option<RequestTiming>,
     ) -> Pending {
         Pending {
             gates: Mutex::new(Gates {
@@ -6812,10 +6894,14 @@ impl Pending {
             }),
             receipt,
             quorum,
+            timing,
         }
     }
 
     fn quorum_is_in(&self) {
+        if let Some(timing) = &self.timing {
+            timing.mark("quorum-reached");
+        }
         let done = {
             let mut gates = self.gates.lock().expect("pending");
             if gates.quorum {
@@ -6829,6 +6915,9 @@ impl Pending {
     }
 
     fn records_are_whole(&self) {
+        if let Some(timing) = &self.timing {
+            timing.mark("record-complete");
+        }
         let done = {
             let mut gates = self.gates.lock().expect("pending");
             gates.whole = true;

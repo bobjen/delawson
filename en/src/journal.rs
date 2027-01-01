@@ -7,6 +7,7 @@
 use common::crypto;
 use common::ids::{DiskId, EnId};
 use common::scn::Scn;
+use common::server::RequestTiming;
 use common::time::TimeSec;
 use common::{Error, Op, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -209,7 +210,11 @@ pub(crate) struct RecoveryMark {
     pub stage_metadata: Option<Vec<u8>>,
 }
 
-type Done = Box<dyn FnOnce(Result<(Option<StageRef>, u64)>) + Send + 'static>;
+pub(crate) type AsyncDone = Box<dyn FnOnce() + Send + 'static>;
+
+type Done = Box<dyn FnOnce(Result<(Option<StageRef>, u64)>) -> Option<AsyncDone> + Send + 'static>;
+
+const DURABLE_CALLBACK_WORKERS_MAX: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct JournalCursor {
@@ -259,7 +264,16 @@ struct Request {
     stage: Vec<u8>,
     stage_ref: Option<StageRef>,
     journal_frame: Option<u64>,
+    timing: Option<RequestTiming>,
     done: Done,
+}
+
+impl Request {
+    fn mark(&self, event: &'static str) {
+        if let Some(timing) = &self.timing {
+            timing.mark(event);
+        }
+    }
 }
 
 struct JournalEntry {
@@ -907,6 +921,7 @@ impl DiskFiles {
         key_lookup: KeyLookup,
         max_journal_bytes: u64,
         retention: usize,
+        callback_batch_size: usize,
         recovery_mark: impl Fn(&Record) -> Result<Option<RecoveryMark>>,
     ) -> Result<(Arc<DiskFiles>, Option<Checkpoint>, Vec<Record>)> {
         let en_number = en.get();
@@ -1064,6 +1079,7 @@ impl DiskFiles {
             disk,
             next_frame,
             Arc::clone(&progress),
+            callback_batch_size,
         )?;
         let storage = Arc::new(DiskFiles {
             stage: stage_files,
@@ -1095,7 +1111,8 @@ impl DiskFiles {
         metadata: Vec<u8>,
         stage_metadata: Vec<u8>,
         stage: Vec<u8>,
-        done: impl FnOnce(Result<(Option<StageRef>, u64)>) + Send + 'static,
+        timing: Option<RequestTiming>,
+        done: impl FnOnce(Result<(Option<StageRef>, u64)>) -> Option<AsyncDone> + Send + 'static,
     ) -> Result<()> {
         let request = Request {
             scn,
@@ -1105,13 +1122,21 @@ impl DiskFiles {
             stage,
             stage_ref: None,
             journal_frame: None,
+            timing: timing.clone(),
             done: Box::new(done),
         };
+        if let Some(timing) = &timing {
+            timing.mark("journal-submit");
+        }
         match self.tx.send(WriterMessage::Job(request)) {
             Ok(()) => Ok(()),
             Err(error) => {
                 if let WriterMessage::Job(request) = error.0 {
-                    (request.done)(Err(Error::new("EN journal writer stopped")));
+                    if let Some(callback) =
+                        (request.done)(Err(Error::new("EN journal writer stopped")))
+                    {
+                        callback();
+                    }
                 }
                 Err(Error::new("EN journal writer stopped"))
             }
@@ -1332,10 +1357,36 @@ fn start_writer(
     disk: DiskId,
     next_frame: u64,
     progress: Arc<SyncProgress>,
+    callback_batch_size: usize,
 ) -> Result<(Sender<WriterMessage>, Sender<()>, Receiver<()>)> {
     let (tx, rx) = mpsc::channel::<WriterMessage>();
     let (done_tx, done_rx) = mpsc::channel::<BatchDone>();
     let (checkpoint_signal, checkpoint_rx) = mpsc::channel();
+    let callback_workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(DURABLE_CALLBACK_WORKERS_MAX);
+    let (callback_tx, callback_rx) = mpsc::sync_channel::<Vec<AsyncDone>>(callback_workers * 2);
+    let callback_rx = Arc::new(Mutex::new(callback_rx));
+    let mut callback_threads = Vec::with_capacity(callback_workers);
+    for worker in 0..callback_workers {
+        let rx = Arc::clone(&callback_rx);
+        callback_threads.push(
+            std::thread::Builder::new().name(format!("en-journal-callback-{worker}")).spawn(
+                move || loop {
+                    let callbacks = {
+                        let rx = rx.lock().expect("EN callback worker queue");
+                        match rx.recv() {
+                            Ok(callbacks) => callbacks,
+                            Err(_) => break,
+                        }
+                    };
+                    for callback in callbacks {
+                        callback();
+                    }
+                },
+            )?,
+        );
+    }
     let stage_sync = Arc::clone(&stage.files);
     let journal_sync = Arc::clone(&journal.files);
     let sync_progress = Arc::clone(&progress);
@@ -1348,6 +1399,9 @@ fn start_writer(
             next_frame,
             sync_progress,
             sync_checkpoint_signal,
+            callback_tx,
+            callback_threads,
+            callback_batch_size,
         );
     })?;
     std::thread::Builder::new().name("en-journal-write".into()).spawn(move || {
@@ -1414,10 +1468,17 @@ impl SyncProgress {
             || state.pending_io.values().any(|started| started.elapsed() >= timeout)
     }
 
-    fn complete_through(&self, sequence: u64, error: Option<String>, journal_bytes: u64) -> bool {
+    fn complete_through(
+        &self,
+        sequence: u64,
+        error: Option<String>,
+        journal_bytes: u64,
+    ) -> (bool, usize, usize) {
         let mut state = self.state.lock().expect("journal sync progress");
+        let pending_io_count = state.pending_io.len();
         let completed_io: Vec<_> =
             state.pending_io.range(..sequence).map(|(&seq, &started)| (seq, started)).collect();
+        let completed_io_count = completed_io.len();
         // Retire only the contiguous prefix whose write_all_at calls had
         // completed before this sync_all began. A write can have been
         // dispatched earlier and still be unfinished at that boundary; those
@@ -1443,7 +1504,7 @@ impl SyncProgress {
             state.checkpoint_active = true;
         }
         self.changed.notify_all();
-        due
+        (due, pending_io_count, completed_io_count)
     }
 
     fn mark_checkpoint_due(&self) -> bool {
@@ -1514,6 +1575,7 @@ fn write_loop(
                 continue;
             }
         };
+        first.mark("writer-dequeued");
         let mut jobs = vec![first];
         // Let this disk's writer collect arrivals for a millisecond before
         // building both the staging write and its journal frame.
@@ -1524,7 +1586,10 @@ fn write_loop(
                 break;
             }
             match rx.recv_timeout(remaining) {
-                Ok(WriterMessage::Job(job)) => jobs.push(job),
+                Ok(WriterMessage::Job(job)) => {
+                    job.mark("writer-dequeued");
+                    jobs.push(job);
+                }
                 Ok(message @ WriterMessage::Checkpoint(_)) => {
                     pending = Some(message);
                     break;
@@ -1537,13 +1602,19 @@ fn write_loop(
         if pending.is_none() {
             while let Ok(message) = rx.try_recv() {
                 match message {
-                    WriterMessage::Job(job) => jobs.push(job),
+                    WriterMessage::Job(job) => {
+                        job.mark("writer-dequeued");
+                        jobs.push(job);
+                    }
                     message @ WriterMessage::Checkpoint(_) => {
                         pending = Some(message);
                         break;
                     }
                 }
             }
+        }
+        for job in &jobs {
+            job.mark("batch-ready");
         }
         let mut stage_appends = Vec::<(StageId, u32, Vec<u8>)>::new();
         let mut stage_writes = Vec::<WriteAt>::new();
@@ -1678,13 +1749,21 @@ fn write_loop(
             };
             if let Err(batch) = done.send(batch) {
                 for job in batch.0.jobs {
-                    (job.done)(Err(Error::new("EN journal sync worker stopped")));
+                    if let Some(callback) =
+                        (job.done)(Err(Error::new("EN journal sync worker stopped")))
+                    {
+                        callback();
+                    }
                 }
             }
             while let Ok(message) = rx.recv() {
                 match message {
                     WriterMessage::Job(job) => {
-                        (job.done)(Err(Error::new(format!("EN journal writer stopped: {error}"))));
+                        if let Some(callback) = (job.done)(Err(Error::new(format!(
+                            "EN journal writer stopped: {error}"
+                        )))) {
+                            callback();
+                        }
                     }
                     WriterMessage::Checkpoint(reply) => {
                         let _ = reply
@@ -1694,30 +1773,62 @@ fn write_loop(
             }
             break;
         }
-        let writes =
-            stage_writes.into_iter().chain(journal_writes.into_values()).collect::<Vec<_>>();
+        for job in &jobs {
+            job.mark("batch-built");
+        }
+        let stage_count = stage_writes.len();
+        let mut writes = stage_writes;
+        writes.extend(journal_writes.into_values());
+        let timings = jobs.iter().filter_map(|job| job.timing.clone()).collect::<Vec<_>>();
         progress.start_io(batch_seq);
         let batch_done = done.clone();
         std::thread::spawn(move || {
             let result = std::thread::scope(|scope| {
+                for timing in &timings {
+                    timing.mark("stage-write-start");
+                    timing.mark("journal-write-start");
+                }
                 let handles = writes
                     .iter()
-                    .map(|write| {
+                    .enumerate()
+                    .map(|(index, write)| {
                         scope.spawn(move || {
-                            write_all_at(&write.file, &write.bytes, u64::from(write.offset))
+                            let result =
+                                write_all_at(&write.file, &write.bytes, u64::from(write.offset));
+                            (index, result, Instant::now())
                         })
                     })
                     .collect::<Vec<_>>();
+                let mut stage_finished = None;
+                let mut journal_finished = None;
                 let mut first_error = None;
                 for handle in handles {
-                    match handle
-                        .join()
-                        .unwrap_or_else(|_| Err(io::Error::other("EN file writer panicked")))
-                    {
-                        Ok(()) => {}
-                        Err(error) if first_error.is_none() => first_error = Some(error),
+                    match handle.join() {
+                        Ok((index, result, finished)) => {
+                            let latest = if index < stage_count {
+                                &mut stage_finished
+                            } else {
+                                &mut journal_finished
+                            };
+                            if latest.is_none_or(|at| at < finished) {
+                                *latest = Some(finished);
+                            }
+                            if let Err(error) = result
+                                && first_error.is_none()
+                            {
+                                first_error = Some(error);
+                            }
+                        }
+                        Err(_) if first_error.is_none() => {
+                            first_error = Some(io::Error::other("EN file writer panicked"));
+                        }
                         Err(_) => {}
                     }
+                }
+                let now = Instant::now();
+                for timing in &timings {
+                    timing.mark_at("stage-write-finished", stage_finished.unwrap_or(now));
+                    timing.mark_at("journal-write-finished", journal_finished.unwrap_or(now));
                 }
                 first_error.map_or(Ok(()), Err)
             })
@@ -1762,12 +1873,21 @@ fn sync_loop(
     mut next: u64,
     progress: Arc<SyncProgress>,
     checkpoint_signal: Sender<()>,
+    callback_tx: mpsc::SyncSender<Vec<AsyncDone>>,
+    callback_threads: Vec<std::thread::JoinHandle<()>>,
+    callback_batch_size: usize,
 ) {
     let mut ready = BTreeMap::new();
     let mut failed: Option<String> = None;
     while let Ok(batch) = rx.recv() {
+        for job in &batch.jobs {
+            job.mark("sync-worker-received");
+        }
         ready.insert(batch.seq, batch);
         while let Ok(batch) = rx.try_recv() {
+            for job in &batch.jobs {
+                job.mark("sync-worker-received");
+            }
             ready.insert(batch.seq, batch);
         }
         let mut batches = Vec::new();
@@ -1778,6 +1898,7 @@ fn sync_loop(
         if batches.is_empty() {
             continue;
         }
+        let batch_count = batches.len();
 
         let mut stage_ids = BTreeSet::<StageId>::new();
         let mut journal_ids = BTreeSet::new();
@@ -1793,11 +1914,21 @@ fn sync_loop(
             journal_bytes = journal_bytes.saturating_add(batch.journal_bytes);
             jobs.extend(batch.jobs);
         }
+        let timings = jobs.iter().filter_map(|job| job.timing.clone()).collect::<Vec<_>>();
+        for timing in &timings {
+            timing.mark("sync-work-ready");
+            timing.mark_value("sync-batches", batch_count);
+            timing.mark_value("sync-jobs", jobs.len());
+        }
         let result = if let Some(error) = write_error {
             failed = Some(error.clone());
             Err(Error::new(format!("EN journal write failed: {error}")))
         } else {
             let sync = (|| -> io::Result<()> {
+                for timing in &timings {
+                    timing.mark("sync-start");
+                    timing.mark("stage-sync-start");
+                }
                 let stage_files = stage.read().expect("stage files");
                 for id in stage_ids {
                     stage_files
@@ -1807,12 +1938,19 @@ fn sync_loop(
                         .file
                         .sync_all()?;
                 }
+                for timing in &timings {
+                    timing.mark("stage-sync-finished");
+                    timing.mark("journal-sync-start");
+                }
                 let journal_files = journal.read().expect("journal files");
                 for id in journal_ids {
                     journal_files
                         .get(&id)
                         .ok_or_else(|| io::Error::other("missing journal segment"))?
                         .sync_all()?;
+                }
+                for timing in &timings {
+                    timing.mark("journal-sync-finished");
                 }
                 Ok(())
             })();
@@ -1825,15 +1963,36 @@ fn sync_loop(
                 }
             }
         };
-        let checkpoint_due = progress.complete_through(
+        for timing in &timings {
+            timing.mark("sync-result-ready");
+            timing.mark("sync-progress-start");
+        }
+        let (checkpoint_due, pending_io_count, completed_io_count) = progress.complete_through(
             next,
             result.as_ref().err().map(|error| error.to_string()),
             journal_bytes,
         );
-        if checkpoint_due {
-            let _ = checkpoint_signal.send(());
+        for timing in &timings {
+            timing.mark_value("sync-pending-io", pending_io_count);
+            timing.mark_value("sync-retired-io", completed_io_count);
+            timing.mark("sync-progress-finished");
         }
+        if checkpoint_due {
+            for timing in &timings {
+                timing.mark("checkpoint-signal-start");
+            }
+            let _ = checkpoint_signal.send(());
+            for timing in &timings {
+                timing.mark("checkpoint-signal-sent");
+            }
+        }
+        for timing in &timings {
+            timing.mark("callbacks-ready");
+        }
+        let mut callbacks = Vec::with_capacity(callback_batch_size);
         for job in jobs {
+            let timing = job.timing.clone();
+            job.mark("durable-callback");
             let response = result
                 .as_ref()
                 .map(|_| {
@@ -1843,7 +2002,31 @@ fn sync_loop(
                     )
                 })
                 .map_err(|error| Error::new(error.to_string()));
-            (job.done)(response);
+            if let Some(callback) = (job.done)(response) {
+                if let Some(timing) = &timing {
+                    timing.mark("callback-dispatched");
+                }
+                callbacks.push(callback);
+                if callbacks.len() == callback_batch_size {
+                    send_async_callbacks(
+                        &callback_tx,
+                        std::mem::replace(&mut callbacks, Vec::with_capacity(callback_batch_size)),
+                    );
+                }
+            }
+        }
+        send_async_callbacks(&callback_tx, callbacks);
+    }
+    drop(callback_tx);
+    for worker in callback_threads {
+        let _ = worker.join();
+    }
+}
+
+fn send_async_callbacks(tx: &mpsc::SyncSender<Vec<AsyncDone>>, callbacks: Vec<AsyncDone>) {
+    if let Err(error) = tx.send(callbacks) {
+        for callback in error.0 {
+            callback();
         }
     }
 }

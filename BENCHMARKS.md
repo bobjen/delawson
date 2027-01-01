@@ -1924,3 +1924,38 @@ the checked-in configuration was not changed for this adjustment. The detached
 runners exited 0 after cleanup. Logs and run data:
 `/tmp/delawson-object-bench-9ycr4hgy/` (unsealed) and
 `/tmp/delawson-sealed-empty-bench-foqg95oo/` (sealed).
+
+## Sealed empty-object lookup with paced message batches, 2026-12-31
+
+Ran the standard release workload on the four-instance configuration, with the
+current one-millisecond send pacing for request and reply batches enabled.
+Creation used `bench-create --seal-empty`, 20M objects, batches of 1,000,
+16 clients × depth 16, and one trial. ObjectInfo used 16 clients × depth 128;
+BatchObjectInfo used 16 × depth 16. Both used rich flags 23 and three 5-second
+trials.
+
+| Workload | Result |
+| --- | ---: |
+| Create, batch 1,000 | 20M in 15.00 s; 1,333,108 objects/s |
+| ObjectInfo, batch 1 | 330,484 names/s |
+| BatchObjectInfo, batch 1,000 | 1,318,570 names/s |
+
+ObjectInfo trials were 328,754, 330,923, and 331,775 names/s (range
+328,754–331,775; 0.9% spread). BatchObjectInfo trials were 1,318,953,
+1,314,853, and 1,321,903 names/s (range 1,314,853–1,321,903; 0.5% spread).
+Every lookup was answered and found. Sample responses were 150 bytes for one
+object and 135,053 bytes for 1,000 objects, including the four-byte frame;
+both contained zero streams, extents, and instances.
+
+Compared with the sealed-empty run on 2026-12-25, ObjectInfo was 41.5% faster
+and BatchObjectInfo was 5.5% faster, while creation was 1.8% slower. The
+2026-12-25 rates were 233,589 ObjectInfo/s, 1,250,055 BatchObjectInfo/s, and
+1,357,105 creates/s. This sequential comparison does not isolate the send
+pacing change: the sampled responses are also smaller now (162 and 147,053
+bytes previously), and other code changed between runs. This workload sends no
+append or extent requests to EN and creates no SN streams, so the EN journal
+callback batch setting does not affect it.
+
+The detached runner called `stop-laws` before startup, checked healthy known
+Raft leaders, and exited 0 after cleanup. Logs and run data:
+`/tmp/delawson-sealed-empty-20m-send-wait-jky4ldxv/`.

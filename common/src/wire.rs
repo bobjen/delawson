@@ -14,11 +14,10 @@
 //! have as many requests outstanding as it likes, and a service may answer them
 //! in whatever order it finishes them.
 //!
-//! Messages are written into a buffer and sent deliberately, so several that
-//! happen to be pending on one connection leave in one syscall. That is the only
-//! batching there is: no message means "do these N things", the transport simply
-//! carries whatever has piled up. Nagle stays off, because the decision of when
-//! to send is made here and not by the kernel.
+//! Messages are written into a buffer and sent deliberately. Senders leave at
+//! least a millisecond between segments, unless a batch exceeds 64 KiB, so
+//! several messages can share one syscall and one compression/encryption pass.
+//! Nagle stays off because the send pacing is done here, not by the kernel.
 //!
 //! **What goes on the wire is a sealed segment, not a message.** Everything a
 //! connection sends in one write is compressed and encrypted together, so a
@@ -55,7 +54,16 @@ use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub(crate) const SEND_INTERVAL: Duration = Duration::from_millis(1);
+pub(crate) const SEND_BATCH_BYTES: usize = 64 * 1024;
+
+pub(crate) fn send_delay(last_send: Option<Instant>, now: Instant) -> Duration {
+    last_send
+        .map(|last_send| (last_send + SEND_INTERVAL).saturating_duration_since(now))
+        .unwrap_or_default()
+}
 
 /// Refuse a message larger than this rather than allocating what a peer asks for.
 /// Large enough for one 32 MiB logical append plus its per-piece wire metadata.
@@ -2255,6 +2263,13 @@ pub struct Reader {
     /// honest start for a duration, being when the bytes got here rather than
     /// when a thread got to them.
     arrived: Instant,
+    /// When the sealed segment body finished arriving.
+    body_received: Instant,
+    /// When the sealed segment was opened and its messages became readable.
+    opened: Instant,
+    /// Bounds Req decoding for the most recently returned request.
+    parse_started: Instant,
+    parsed: Instant,
     may_be_raft: bool,
 }
 
@@ -2268,6 +2283,10 @@ impl Reader {
 
     pub fn arrived(&self) -> Instant {
         self.arrived
+    }
+
+    pub fn request_times(&self) -> (Instant, Instant, Instant, Instant) {
+        (self.body_received, self.opened, self.parse_started, self.parsed)
     }
 
     /// The next message, reading and opening a segment if none is in hand.
@@ -2300,6 +2319,7 @@ impl Reader {
         self.sealed
             .receive(&mut self.stream, length)
             .context(format!("reading sealed segment body ({length} bytes)"))?;
+        self.body_received = Instant::now();
         self.open.clear();
         self.at = 0;
         let first = self.sealed.bytes.chunk(0).unwrap_or(&[]);
@@ -2317,6 +2337,7 @@ impl Reader {
             self.sealed.copy_to(0..length as u64, &mut self.sealed_scratch)?;
             open(&self.sealed_scratch)
         };
+        self.opened = Instant::now();
         self.sealed.clear();
         if result.is_err() {
             self.open.clear();
@@ -2326,8 +2347,12 @@ impl Reader {
 
     pub fn request(&mut self) -> Result<Req> {
         let reader = self.next()?;
+        let parse_started = Instant::now();
         let length = reader.remaining() as usize;
         let result = Req::decode_from(reader, length);
+        let parsed = Instant::now();
+        self.parse_started = parse_started;
+        self.parsed = parsed;
         if self.may_be_raft {
             if result.as_ref().is_ok_and(|request| request.op() == Op::Raft) {
                 self.open.set_retained_leaves(RAFT_KEEP);
@@ -2397,9 +2422,9 @@ fn segment_end_with_limit(plain: &MessageBuffer, start: u64, limit: u64) -> Resu
 }
 
 /// A batching sender for one direction of one connection: producers append
-/// messages, and a thread of its own writes whatever has piled up, sealing each
-/// batch as one segment. The next batch is whatever arrived while the last one
-/// was in flight, so batch size follows load with no timer and nothing to tune.
+/// messages, and a thread writes each batch as one segment. After its first
+/// segment it follows Raft's minimum one-millisecond interval, unless the queued
+/// batch exceeds 64 KiB.
 ///
 /// Both sides of a process want this — answers to clients and requests to peers —
 /// so it lives here rather than twice.
@@ -2425,11 +2450,12 @@ impl Outbox {
     /// Append a preframed message, copying it under the lock.
     pub fn put(&self, framed: &MessageBytes) -> Result<()> {
         let mut filling = self.filling.lock().expect("outbox");
-        let woke = filling.is_empty();
+        let previous_len = filling.len();
         filling.append_payload(framed)?;
+        let wake = previous_len == 0
+            || (previous_len <= SEND_BATCH_BYTES && filling.len() > SEND_BATCH_BYTES);
         drop(filling);
-        // Waking is only needed when the sender has nothing else to find.
-        if woke {
+        if wake {
             self.ready.notify_one();
         }
         Ok(())
@@ -2439,10 +2465,12 @@ impl Outbox {
     /// The Outbox lock stays held for serialization.
     pub(crate) fn put_request(&self, request: &Req, id: u32) -> Result<()> {
         let mut filling = self.filling.lock().expect("outbox");
-        let woke = filling.is_empty();
+        let previous_len = filling.len();
         put_request_with_id(&mut *filling, request, id)?;
+        let wake = previous_len == 0
+            || (previous_len <= SEND_BATCH_BYTES && filling.len() > SEND_BATCH_BYTES);
         drop(filling);
-        if woke {
+        if wake {
             self.ready.notify_one();
         }
         Ok(())
@@ -2455,20 +2483,34 @@ impl Outbox {
 
     fn run(&self, mut wire: Wire) {
         let mut batch = wire.new_buffer();
+        let mut last_send = None;
         loop {
             {
                 let mut filling = self.filling.lock().expect("outbox");
-                while filling.is_empty() {
-                    if !self.open.load(Ordering::SeqCst) {
-                        return;
+                loop {
+                    if filling.is_empty() {
+                        if !self.open.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        filling = self.ready.wait(filling).expect("outbox");
+                        continue;
                     }
-                    filling = self.ready.wait(filling).expect("outbox");
+
+                    if !self.open.load(Ordering::SeqCst) || filling.len() > SEND_BATCH_BYTES {
+                        break;
+                    }
+                    let delay = send_delay(last_send, Instant::now());
+                    if delay.is_zero() {
+                        break;
+                    }
+                    filling = self.ready.wait_timeout(filling, delay).expect("outbox").0;
                 }
                 std::mem::swap(&mut *filling, &mut batch);
             }
             if wire.send(&mut batch).is_err() {
                 return;
             }
+            last_send = Some(Instant::now());
             batch.clear();
         }
     }
@@ -2545,6 +2587,10 @@ fn connect_with_keep(stream: TcpStream, config: &Messaging, keep: u32) -> Result
             sealed_scratch: Vec::new(),
             at: 0,
             arrived: Instant::now(),
+            body_received: Instant::now(),
+            opened: Instant::now(),
+            parse_started: Instant::now(),
+            parsed: Instant::now(),
             may_be_raft: false,
         },
         wire: Wire {
@@ -2577,6 +2623,10 @@ pub fn accept(stream: TcpStream, config: &Messaging) -> Result<(Reader, Wire)> {
             sealed_scratch: Vec::new(),
             at: 0,
             arrived: Instant::now(),
+            body_received: Instant::now(),
+            opened: Instant::now(),
+            parse_started: Instant::now(),
+            parsed: Instant::now(),
             may_be_raft: config.local_ring.is_some(),
         },
         Wire {

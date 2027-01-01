@@ -6,22 +6,10 @@
 //! let the caller sort them out, and a whole frame is written under one lock so
 //! frames never interleave.
 //!
-//! Answers are coalesced, so a connection with several requests in flight costs
-//! one read and one write rather than one of each per message. Two ways to decide
-//! when to send, chosen by configuration:
-//!
-//! - a **sender per connection**, looping: take everything queued, write it as one
-//!   batch, and let the next batch be whatever piled up while that was in flight.
-//!   Self-clocking — batch size rises with load and falls to one when idle — and it
-//!   works no matter which thread produced the answer.
-//! - **flush on the read loop**, when nothing more has arrived. Cheaper by a queue
-//!   hop, but it coalesces only what the read loop itself answered.
-//! - **adaptive**: the second until an answer is produced off the read loop, the
-//!   first from then on. The read loop knows at dispatch which it is about to do,
-//!   and it is the only thread that switches, so the switch needs no agreement.
-//!
-//! Neither waits for anything, so neither adds latency: both send at the moment
-//! the alternative would have been to block.
+//! Answers are coalesced per connection. The first queued batch can go at once;
+//! later batches wait until a millisecond after the previous send, unless they
+//! exceed 64 KiB. That matches the pacing used for outgoing peer requests and
+//! gives close-together replies one segment for compression and encryption.
 //!
 //! **A request that has to wait on another process does not hold a worker.** A
 //! handler is given a `Reply` it may keep: it asks the process it needs, hands the
@@ -634,6 +622,7 @@ fn read_loop<S: Service>(
             out.close();
             return Ok(());
         };
+        let request_times = input.request_times();
         if let Some(auth) = &process.cluster.messaging.authentication {
             let allowed = match request.op() {
                 Op::Raft => match structure(request.args(), Op::Raft, "a Raft request")
@@ -697,13 +686,15 @@ fn read_loop<S: Service>(
             // deferred answer is sent whenever it arrives, which is always a
             // moment this loop knows nothing about.
             let settled = deferred || !input.more();
-            answer_here(process, service, &out, request, settled, arrived);
+            answer_here(process, service, &out, request, settled, arrived, request_times);
             continue;
         }
         let process = Arc::clone(process);
         let service = Arc::clone(service);
         let out = Arc::clone(&out);
-        pool.run(move || answer_here(&process, &service, &out, request, true, arrived));
+        pool.run(move || {
+            answer_here(&process, &service, &out, request, true, arrived, request_times)
+        });
     }
 }
 
@@ -724,6 +715,8 @@ pub struct Reply {
     /// When the batch this request arrived in was read, if anything is going to
     /// read the answer's line. One clock read serves every request in a batch.
     started: Option<Instant>,
+    /// Opt-in detailed EN append milestones, shared with persistence callbacks.
+    timing: Option<RequestTiming>,
     /// What the line calls this request: by default whatever its first argument
     /// is, which for anything about an object is the name.
     about: String,
@@ -732,7 +725,25 @@ pub struct Reply {
 impl Reply {
     #[cfg(any(test, feature = "testing"))]
     pub fn new_test(out: Arc<Out>) -> Reply {
-        Reply { out, id: 0, op: Op::Ping, settled: true, started: None, about: String::new() }
+        Reply {
+            out,
+            id: 0,
+            op: Op::Ping,
+            settled: true,
+            started: None,
+            timing: None,
+            about: String::new(),
+        }
+    }
+
+    pub fn timing(&self) -> Option<RequestTiming> {
+        self.timing.clone()
+    }
+
+    pub fn mark_timing(&self, event: &'static str) {
+        if let Some(timing) = &self.timing {
+            timing.mark(event);
+        }
     }
 
     /// Say what this request was about, where the service knows better than its
@@ -746,8 +757,14 @@ impl Reply {
     pub fn send(self, response: Resp) {
         let status = response.status;
         let response = Resp { id: self.id, ..response };
+        if let Some(timing) = &self.timing {
+            timing.mark("response-ready");
+        }
         if let Err(e) = self.out.put(&response, self.settled) {
             logw!("could not answer", "op {},{e}", self.op);
+        }
+        if let Some(timing) = &self.timing {
+            timing.mark("response-queued");
         }
         if let Some(started) = self.started {
             let us = started.elapsed().as_micros();
@@ -757,17 +774,37 @@ impl Reply {
             // without knowing to look for it. That is what the rare end is for.
             match status {
                 Status::Ok => {
-                    logi!("answered", "op {},about {},us {us}", self.op, self.about);
+                    if let Some(timing) = &self.timing {
+                        logi!(
+                            "answered",
+                            "op {},about {},us {us},timeline {}",
+                            self.op,
+                            self.about,
+                            timing.timeline()
+                        );
+                    } else {
+                        logi!("answered", "op {},about {},us {us}", self.op, self.about);
+                    }
                 }
                 _ => {
                     // Notice, not info: it is rare, and until a histogram proves
                     // otherwise a new line belongs in both logs.
-                    logn!(
-                        "answered with a problem",
-                        "op {},status {status},about {},us {us}",
-                        self.op,
-                        self.about
-                    );
+                    if let Some(timing) = &self.timing {
+                        logn!(
+                            "answered with a problem",
+                            "op {},status {status},about {},us {us},timeline {}",
+                            self.op,
+                            self.about,
+                            timing.timeline()
+                        );
+                    } else {
+                        logn!(
+                            "answered with a problem",
+                            "op {},status {status},about {},us {us}",
+                            self.op,
+                            self.about
+                        );
+                    }
                 }
             }
         }
@@ -775,31 +812,34 @@ impl Reply {
 }
 
 /// A connection's outgoing bytes, in two buffers: producers append to one while
-/// the sender writes the other. The next batch is whatever piled up during the
-/// last write, so batch size follows load with nothing to tune and no timer.
+/// the sender writes the other. The sender follows Raft's minimum interval
+/// between batches, with a byte-size trigger to avoid holding a large batch.
 pub(crate) struct Batch {
-    pub(crate) filling: Mutex<MessageBuffer>,
+    filling: Mutex<MessageBuffer>,
     pub(crate) ready: Condvar,
     pub(crate) open: AtomicBool,
 }
 
 impl Batch {
-    fn new(buffer: MessageBuffer) -> Batch {
-        Batch { filling: Mutex::new(buffer), ready: Condvar::new(), open: AtomicBool::new(true) }
+    fn new(filling: MessageBuffer) -> Batch {
+        Batch { filling: Mutex::new(filling), ready: Condvar::new(), open: AtomicBool::new(true) }
     }
 
     /// Frame outside the lock, then hold it only for the copy. Wake the sender
-    /// only when it has something to wake for.
+    /// when data first arrives or the batch crosses the size threshold.
     fn put(&self, response: &Resp) -> Result<()> {
         SCRATCH.with(|scratch| {
             let mut framed = scratch.borrow_mut();
             framed.clear();
             put_response(&mut *framed, response)?;
             let mut filling = self.filling.lock().expect("connection");
-            let woke = filling.is_empty();
+            let previous_len = filling.len();
             filling.append_payload(&framed)?;
+            let wake = previous_len == 0
+                || (previous_len <= wire::SEND_BATCH_BYTES
+                    && filling.len() > wire::SEND_BATCH_BYTES);
             drop(filling);
-            if woke {
+            if wake {
                 self.ready.notify_one();
             }
             Ok(())
@@ -811,28 +851,42 @@ impl Batch {
         self.ready.notify_one();
     }
 
-    /// Take everything waiting, leaving the caller's empty buffer in its place.
-    /// Returns false when the connection is done.
-    fn take(&self, buf: &mut MessageBuffer) -> bool {
+    /// Take everything waiting once the send interval permits it, leaving the
+    /// caller's empty buffer in its place. Returns false when done.
+    fn take(&self, buf: &mut MessageBuffer, last_send: Option<Instant>) -> bool {
         let mut filling = self.filling.lock().expect("connection");
-        while filling.is_empty() {
-            if !self.open.load(Ordering::SeqCst) {
-                return false;
+        loop {
+            if filling.is_empty() {
+                if !self.open.load(Ordering::SeqCst) {
+                    return false;
+                }
+                filling = self.ready.wait(filling).expect("connection");
+                continue;
             }
-            filling = self.ready.wait(filling).expect("connection");
+
+            if !self.open.load(Ordering::SeqCst) || filling.len() > wire::SEND_BATCH_BYTES {
+                std::mem::swap(&mut *filling, buf);
+                return true;
+            }
+            let delay = wire::send_delay(last_send, Instant::now());
+            if delay.is_zero() {
+                std::mem::swap(&mut *filling, buf);
+                return true;
+            }
+            filling = self.ready.wait_timeout(filling, delay).expect("connection").0;
         }
-        std::mem::swap(&mut *filling, buf);
-        true
     }
 }
 
 fn run_sender(mut wire: Wire, batch: Arc<Batch>) {
     let mut buf = wire.new_buffer();
-    while batch.take(&mut buf) {
+    let mut last_send = None;
+    while batch.take(&mut buf, last_send) {
         // One segment per batch: sealing happens here, off every other thread.
         if wire.send(&mut buf).is_err() {
             return;
         }
+        last_send = Some(Instant::now());
     }
 }
 
@@ -885,29 +939,38 @@ impl Out {
     /// only before it dispatches the first answer it will not write itself, so
     /// nothing else is writing while it happens.
     fn hand_to_sender(&self) {
-        let Some(mut direct) = self.direct.lock().expect("connection").take() else {
+        let mut direct_guard = self.direct.lock().expect("connection");
+        let Some(direct) = direct_guard.take() else {
             return;
         };
-        // Anything already accumulated goes first, so the switch cannot reorder.
-        let _ = direct.wire.send(&mut direct.plain);
-        let batch = Arc::new(Batch::new(direct.wire.new_buffer()));
+        // Move accumulated replies to the sender so paced sends preserve their
+        // order with any later deferred replies.
+        let batch = Arc::new(Batch::new(direct.plain));
         let sending = Arc::clone(&batch);
-        std::thread::spawn(move || run_sender(direct.wire, sending));
         let _ = self.batch.set(batch);
+        std::thread::spawn(move || run_sender(direct.wire, sending));
     }
 
-    /// `settled` means the caller knows nothing more is coming right now, so a
-    /// direct writer should flush. It means nothing to a sender, which decides
-    /// for itself.
+    /// `settled` means the caller knows nothing more is in hand, so a direct
+    /// writer should hand its accumulated frames to the paced sender.
     fn put(&self, response: &Resp, settled: bool) -> Result<()> {
         if let Some(batch) = self.batch.get() {
             return batch.put(response);
         }
-        let mut direct = self.direct.lock().expect("connection");
-        let direct = direct.as_mut().ok_or_else(|| Error::new("the writer moved mid-answer"))?;
+        let mut direct_guard = self.direct.lock().expect("connection");
+        if let Some(batch) = self.batch.get() {
+            drop(direct_guard);
+            return batch.put(response);
+        }
+        let direct =
+            direct_guard.as_mut().ok_or_else(|| Error::new("the writer moved mid-answer"))?;
         put_response(&mut direct.plain, response)?;
         if settled {
-            direct.wire.send(&mut direct.plain)?;
+            let direct = direct_guard.take().expect("direct writer");
+            let batch = Arc::new(Batch::new(direct.plain));
+            let sending = Arc::clone(&batch);
+            let _ = self.batch.set(batch);
+            std::thread::spawn(move || run_sender(direct.wire, sending));
         }
         Ok(())
     }
@@ -935,18 +998,31 @@ fn answer_here<S: Service>(
     request: Req,
     settled: bool,
     arrived: Instant,
+    request_times: (Instant, Instant, Instant, Instant),
 ) {
     process.answered.fetch_add(1, Ordering::Relaxed);
     let op = request.op();
     // The subject is only for the answer's line, so it is not paid when the level
     // is above info. The arrival time was read once for the whole batch.
     let logging = crate::log::enabled(crate::log::Level::Info);
+    let timing = (process.entry.kind == ServiceKind::En
+        && en_append_timing_enabled()
+        && matches!(op, Op::AppendFromFe | Op::AppendExtent | Op::WriteAppend))
+    .then(|| RequestTiming::new(arrived));
+    if let Some(timing) = &timing {
+        timing.mark_at("segment-body-received", request_times.0);
+        timing.mark_at("segment-opened", request_times.1);
+        timing.mark_at("parse-start", request_times.2);
+        timing.mark_at("parsed", request_times.3);
+        timing.mark("handler-start");
+    }
     let mut reply = Reply {
         out: Arc::clone(out),
         id: request.id,
         op,
         settled,
-        started: logging.then_some(arrived),
+        started: (logging || timing.is_some()).then_some(arrived),
+        timing,
         about: String::new(),
     };
     if logging && let Some(arg) = request.args().first() {
@@ -976,6 +1052,64 @@ fn answer_here<S: Service>(
     if op == Op::Shutdown {
         logn!("shutdown requested");
         process.stop_soon();
+    }
+}
+
+static EN_APPEND_TIMING: OnceLock<bool> = OnceLock::new();
+
+fn en_append_timing_enabled() -> bool {
+    *EN_APPEND_TIMING.get_or_init(|| {
+        std::env::var_os("DELAWSON_EN_APPEND_TIMING").is_some_and(|value| value == "1")
+    })
+}
+
+/// A low-overhead, opt-in timeline for one EN append request.
+#[derive(Clone)]
+pub struct RequestTiming {
+    started: Instant,
+    events: Arc<Mutex<Vec<(&'static str, Option<u64>, Instant)>>>,
+}
+
+impl RequestTiming {
+    fn new(started: Instant) -> Self {
+        Self { started, events: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    pub fn mark(&self, event: &'static str) {
+        self.mark_at(event, Instant::now());
+    }
+
+    pub fn mark_at(&self, event: &'static str, at: Instant) {
+        self.events.lock().expect("request timing").push((event, None, at));
+    }
+
+    pub fn mark_value(&self, event: &'static str, value: usize) {
+        self.events.lock().expect("request timing").push((
+            event,
+            Some(value as u64),
+            Instant::now(),
+        ));
+    }
+
+    fn timeline(&self) -> String {
+        let mut events = self.events.lock().expect("request timing").clone();
+        events.sort_by_key(|(_, _, at)| *at);
+        let mut previous = self.started;
+        let mut timeline = String::from("segment-header+0");
+        for (event, value, at) in events {
+            let delta = at.saturating_duration_since(previous).as_micros();
+            use std::fmt::Write as _;
+            match value {
+                Some(value) => {
+                    let _ = write!(timeline, ",{event}={value}+{delta}");
+                }
+                None => {
+                    let _ = write!(timeline, ",{event}+{delta}");
+                }
+            }
+            previous = at;
+        }
+        timeline
     }
 }
 

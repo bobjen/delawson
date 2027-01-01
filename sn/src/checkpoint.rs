@@ -936,10 +936,7 @@ fn remap_disks(ids: Vec<DiskIndex>, old_to_new: &[SnDiskId]) -> Result<Vec<SnDis
         .collect()
 }
 
-fn ext_extra(
-    extras: &ExtentExtraTable,
-    extent: &Extent,
-) -> Result<Option<ExtExtra>> {
+fn ext_extra(extras: &ExtentExtraTable, extent: &Extent) -> Result<Option<ExtExtra>> {
     let extra = extras.get(extent);
     if extent.deletion.extra() != extra.is_some() {
         return Err(Error::new("SN extent extra flag does not match its checkpoint data"));

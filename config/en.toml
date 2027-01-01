@@ -11,6 +11,9 @@ journal_file_bytes = 104857600
 # Keep this many recent per-disk checkpoints and the journals needed by them.
 checkpoint_count = 2
 
+# Number of append completion actions queued together for asynchronous work.
+journal_callback_batch_size = 8
+
 # Threads answering requests off the read loop. Zero means one per core.
 [knobs]
 workers = 0

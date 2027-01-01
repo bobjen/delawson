@@ -148,14 +148,13 @@ pub struct MediaClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SendMode {
-    /// Whoever produced the answer writes it, and flushes when it knows nothing
-    /// more is in hand. Coalesces only what one thread holds.
+    /// The read loop builds a batch and hands it to the sender when it knows
+    /// nothing more is in hand. Coalesces only what the read loop holds.
     Direct,
-    /// A sender per connection loops: write everything queued, and let the next
-    /// batch be whatever piled up meanwhile. Coalesces whoever produced it.
+    /// A sender per connection writes queued batches from any producer.
     Sender,
-    /// Direct until an answer is produced off the read loop, then a sender for
-    /// the rest of that connection's life.
+    /// The read loop builds batches until an answer is produced off-loop, then
+    /// uses a sender for the rest of that connection's life.
     Adaptive,
 }
 
@@ -1156,6 +1155,10 @@ pub struct ENConfig {
     /// Number of recent per-disk checkpoints to retain.
     #[serde(default = "default_en_checkpoint_count")]
     pub checkpoint_count: usize,
+    /// Number of append completion actions queued together for asynchronous
+    /// execution after ordered journal metadata updates finish.
+    #[serde(default = "default_en_journal_callback_batch_size")]
+    pub journal_callback_batch_size: usize,
 }
 
 fn default_en_journal_file_bytes() -> u64 {
@@ -1164,6 +1167,10 @@ fn default_en_journal_file_bytes() -> u64 {
 
 fn default_en_checkpoint_count() -> usize {
     2
+}
+
+fn default_en_journal_callback_batch_size() -> usize {
+    8
 }
 
 impl ENConfig {
@@ -1175,6 +1182,9 @@ impl ENConfig {
         }
         if self.checkpoint_count == 0 {
             return Err(Error::new("EN checkpoint_count must be positive"));
+        }
+        if self.journal_callback_batch_size == 0 {
+            return Err(Error::new("EN journal_callback_batch_size must be positive"));
         }
         Ok(())
     }
