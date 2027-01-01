@@ -1849,11 +1849,12 @@ impl AppendBlock {
     }
 
     /// Ask the EN primary to fetch this append's pieces from the FE before writing.
+    /// This is still an `AppendExtent`; only the payload source differs.
     pub fn request_from_fe(&self, en: EnId, disk: DiskId, source: &AppendPayloadSource) -> Req {
         self.request_with_optional_scn(
             en,
             disk,
-            Op::AppendFromFe,
+            Op::AppendExtent,
             None,
             self.seal_after,
             Some(source),
@@ -1915,7 +1916,13 @@ impl AppendBlock {
         payload.flag(seal_after);
         payload.flag(scn.is_some());
         payload.number_u64(scn.map_or(0, Scn::number));
-        if op == Op::AppendFromFe {
+        if op == Op::AppendExtent {
+            payload.flag(source.is_some());
+            if let Some(source) = source {
+                payload.text(&source.fe);
+                payload.number_u64(source.ticket);
+            }
+        } else if op == Op::AppendFromFe {
             let source = source.expect("AppendFromFe needs a payload source");
             payload.text(&source.fe);
             payload.number_u64(source.ticket);
@@ -1937,11 +1944,23 @@ impl AppendBlock {
     }
 
     pub fn of_from_fe(request: &Req) -> Result<(EnId, DiskId, AppendBlock, AppendPayloadSource)> {
-        if request.op() != Op::AppendFromFe {
+        if request.op() != Op::AppendFromFe && request.op() != Op::AppendExtent {
             return Err(Error::new("not an append-from-FE request"));
         }
         let (en, disk, _, append, source) = Self::read_request(request)?;
         let source = source.ok_or_else(|| Error::new("an append-from-FE has no payload source"))?;
+        Ok((en, disk, append, source))
+    }
+
+    /// Decode the single append-to-primary operation. Its payload is either
+    /// inline or retained at the FE and fetched using the included ticket.
+    pub fn of_append_extent(
+        request: &Req,
+    ) -> Result<(EnId, DiskId, AppendBlock, Option<AppendPayloadSource>)> {
+        if request.op() != Op::AppendExtent {
+            return Err(Error::new("not an append-extent request"));
+        }
+        let (en, disk, _, append, source) = Self::read_request(request)?;
         Ok((en, disk, append, source))
     }
 
@@ -2005,7 +2024,14 @@ impl AppendBlock {
         let seal_after = payload.flag()?;
         let has_scn = payload.flag()?;
         let scn = Scn::new(payload.number_u64()?);
-        let source = if request.op() == Op::AppendFromFe {
+        let source = if request.op() == Op::AppendExtent {
+            // Accept the earlier inline-only shape, which ended after the SCN.
+            if payload.remaining() > 0 && payload.flag()? {
+                Some(AppendPayloadSource { fe: payload.text()?, ticket: payload.number_u64()? })
+            } else {
+                None
+            }
+        } else if request.op() == Op::AppendFromFe {
             Some(AppendPayloadSource { fe: payload.text()?, ticket: payload.number_u64()? })
         } else {
             None

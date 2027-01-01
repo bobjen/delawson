@@ -38,8 +38,8 @@ use common::scn::Scn;
 use common::server::{self, Process, Reply, RequestTiming, Service};
 use common::time::TimeSec;
 use common::{
-    AppendBlock, AppendPiece, Arg, EnKey, EnReceipt, Op, Req, Resp, SnKey, Status, StructWriter,
-    loge, logi, structure,
+    AppendBlock, AppendPayloadSource, AppendPiece, Arg, EnKey, EnReceipt, Op, Req, Resp, SnKey,
+    Status, StructWriter, loge, logi, structure,
 };
 use common::{Error, Result, logw};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -5787,7 +5787,7 @@ impl Service for EN {
             Op::SoftDeleteExtentInstance | Op::DeleteExtentInstance => {
                 self.delete_wait(process, &request, reply)
             }
-            Op::AppendExtent => self.append(process, request, reply),
+            Op::AppendExtent => self.append_extent(process, request, reply),
             Op::AppendFromFe => self.append_from_fe(process, request, reply),
             Op::WriteAppend => self.write_wait(process, request, reply),
             Op::WriteDurable => self.write_durable(process, request, reply),
@@ -6564,14 +6564,44 @@ impl EN {
         }
     }
 
-    fn append_from_fe(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
-        reply.mark_timing("append-from-fe-decoded");
-        let (en, disk, mut appending, source) = match AppendBlock::of_from_fe(&request) {
+    fn append_extent(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
+        let (en, disk, appending, source) = match AppendBlock::of_append_extent(&request) {
             Ok(request) => request,
             Err(error) => {
                 return reply.send(Resp::error(Status::BadRequest, error.to_string()));
             }
         };
+        if let Some(source) = source {
+            reply.mark_timing("append-from-fe-decoded");
+            self.fetch_append_payload(process, en, disk, appending, source, reply);
+        } else {
+            reply.mark_timing("append-block-decoded");
+            self.append_decoded(process, en, disk, appending, reply);
+        }
+    }
+
+    /// Compatibility handler for the old AppendFromFe opcode. New senders use
+    /// AppendExtent for both inline and ticketed payloads.
+    fn append_from_fe(self: &Arc<Self>, process: &Arc<Process>, request: Req, reply: Reply) {
+        reply.mark_timing("append-from-fe-decoded");
+        let (en, disk, appending, source) = match AppendBlock::of_from_fe(&request) {
+            Ok(request) => request,
+            Err(error) => {
+                return reply.send(Resp::error(Status::BadRequest, error.to_string()));
+            }
+        };
+        self.fetch_append_payload(process, en, disk, appending, source, reply);
+    }
+
+    fn fetch_append_payload(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        en: EnId,
+        disk: DiskId,
+        mut appending: AppendBlock,
+        source: AppendPayloadSource,
+        reply: Reply,
+    ) {
         let mine = EnId::new(process.entry.number());
         if en != mine {
             return reply.send(Resp::error(
@@ -6658,6 +6688,17 @@ impl EN {
             Err(e) => return reply.send(Resp::error(Status::BadRequest, e.to_string())),
         };
         reply.mark_timing("append-block-decoded");
+        self.append_decoded(process, en, disk_id, appending, reply);
+    }
+
+    fn append_decoded(
+        self: &Arc<Self>,
+        process: &Arc<Process>,
+        en: EnId,
+        disk_id: DiskId,
+        appending: AppendBlock,
+        reply: Reply,
+    ) {
         let mine = EnId::new(process.entry.number());
         if en != mine {
             return reply.send(Resp::error(

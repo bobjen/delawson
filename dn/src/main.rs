@@ -22,15 +22,17 @@ use common::deletion::{
     with_read_soft_deleted,
 };
 use common::framing::Framing;
-use common::ids::{DnId, ExtentId, ObjectId, ObjectStreamListId, RangeId, SnId, StreamId};
+use common::ids::{
+    DiskId, DnId, EnId, ExtentId, ObjectId, ObjectStreamListId, RangeId, SnId, StreamId,
+};
 use common::info::{
     AppendFlags, Batch, Described, Expecting, ExtentRow, ExtentRun, InfoMetric, InfoRange, Listing,
     ObjectName, PackedSlice, Shape, StreamDone, StreamName, StreamRow, Totals, UNKNOWN, Wanted,
     read_batch_ranges, write_batch_ranges,
 };
 use common::logw;
-use common::offset::{ECoff, ELoff, OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
-use common::range::{Detail, Start, Want};
+use common::offset::{ECoff, ELoff, ERoff, OCoff, OEoff, OLoff, ORoff, SCoff, SLoff, SRoff};
+use common::range::{Detail, Filled, Start, Want};
 use common::reference_tree::{
     DnReferenceTreePool as ReferenceTreePool, StreamRefs, StreamRefsCursor,
 };
@@ -38,8 +40,8 @@ use common::routing;
 use common::server::{self, Process, Reply, Service};
 use common::time::TimeSec;
 use common::{
-    AppendIntent, AppendPayloadMetadata, Arg, EnReceipt, Op, Req, Resp, Status, StructWriter,
-    structure,
+    AppendBlock, AppendIntent, AppendPayloadMetadata, AppendPayloadSource, Arg, EnReceipt, Op, Req,
+    Resp, Status, StructWriter, structure,
 };
 #[cfg(test)]
 use parking_lot::{
@@ -1117,6 +1119,51 @@ struct CommonStream {
     name: StreamName,
     sn: SnId,
     logical_bytes: u64,
+    /// The current extent route, learned from SN. It is process-local and can be
+    /// recovered by asking SN again after a restart.
+    route: Option<CommonExtentRoute>,
+    /// A direct append may discover that the cached extent has sealed. Keep its
+    /// final totals so the next append can tell SN which extent to seal.
+    sealed: Option<(ExtentId, Filled)>,
+}
+
+#[derive(Clone, Copy)]
+struct CommonExtentRoute {
+    extent: ExtentId,
+    created: TimeSec,
+    first_record: SRoff,
+    records: ERoff,
+    primary: (EnId, DiskId),
+}
+
+impl CommonExtentRoute {
+    fn of_arg(arg: &Arg) -> common::Result<Self> {
+        let (mut route, rest) =
+            structure(std::slice::from_ref(arg), Op::AppendRouteResp, "a packed append route")?;
+        if !rest.is_empty() {
+            return Err(common::Error::new("packed append route has trailing arguments"));
+        }
+        let result = Self {
+            extent: route.extent_id()?,
+            created: route.time_sec()?,
+            first_record: route.sroff()?,
+            records: route.eroff()?,
+            primary: (route.en_id()?, route.disk_id()?),
+        };
+        route.done()?;
+        Ok(result)
+    }
+
+    fn arg(self) -> Arg {
+        let mut route = StructWriter::new();
+        route.extent_id(self.extent);
+        route.time_sec(self.created);
+        route.sroff(self.first_record);
+        route.eroff(self.records);
+        route.en_id(self.primary.0);
+        route.disk_id(self.primary.1);
+        route.finish(Op::AppendRouteResp)
+    }
 }
 
 impl ObjectEvent {
@@ -3135,6 +3182,8 @@ impl DN {
                         },
                         sn: held.sn,
                         logical_bytes: 0,
+                        route: None,
+                        sealed: None,
                     });
                     if stream.name.stream == held.id && stream.name.created == held.created {
                         stream.logical_bytes = stream.logical_bytes.saturating_add(
@@ -3161,6 +3210,8 @@ impl DN {
             name: StreamName { range: self.mine, stream: id, created: TimeSec::now() },
             sn: sn_id,
             logical_bytes: append_bytes,
+            route: None,
+            sealed: None,
         };
         *current = Some(stream);
         Ok((stream, true, stream.logical_bytes >= self.config.common_object_bytes))
@@ -3171,6 +3222,32 @@ impl DN {
         if current.is_some_and(|stream| stream.name == name) {
             *current = None;
         }
+    }
+
+    fn remember_common_route(&self, name: StreamName, route: CommonExtentRoute) {
+        let mut current = self.common_stream.lock().expect("DN common stream");
+        let Some(stream) = current.as_mut().filter(|stream| stream.name == name) else {
+            return;
+        };
+        // An append accepted just before another request sealed this same extent
+        // must not make the cached route look open again.
+        if stream.sealed.is_some_and(|(extent, _)| extent == route.extent) {
+            return;
+        }
+        stream.route = Some(route);
+        stream.sealed = None;
+    }
+
+    fn remember_common_seal(&self, name: StreamName, route: CommonExtentRoute, filled: Filled) {
+        let mut current = self.common_stream.lock().expect("DN common stream");
+        let Some(stream) = current.as_mut().filter(|stream| stream.name == name) else {
+            return;
+        };
+        if stream.route.is_some_and(|current| current.extent != route.extent) {
+            return;
+        }
+        stream.route = Some(route);
+        stream.sealed = Some((route.extent, filled));
     }
 
     #[cfg(test)]
@@ -5341,6 +5418,18 @@ impl DN {
                         return reply.send(Resp::error(Status::Internal, error.to_string()));
                     }
                 };
+            if !seal_after {
+                match appended.args().first().and_then(|arg| CommonExtentRoute::of_arg(arg).ok()) {
+                    Some(route) => dn.remember_common_route(common.name, route),
+                    None => {
+                        dn.cancel_pending_ids(&reserved);
+                        return reply.send(Resp::error(
+                            Status::Internal,
+                            "SN append returned an invalid packed-object route",
+                        ));
+                    }
+                }
+            }
             let mut row = row;
             row.packed = Some(packed);
             let rows = vec![row];
@@ -5424,13 +5513,73 @@ impl DN {
                 }
             });
         };
-        if let Err(error) = process.ask(&identity, &intent.request(), finish_append) {
-            self.cancel_pending_ids(&reserved_on_error);
-            if new_stream {
-                self.clear_common_stream(common.name);
-                self.cancel_stream_ids(&[common.name.stream]);
+        // The first append must establish the extent at SN. Once that response
+        // supplies a route, subsequent small objects can send their payload ticket
+        // straight to the primary EN. A common-stream seal still goes through SN.
+        let direct_route = if seal_after || common.sealed.is_some() { None } else { common.route };
+        if let Some(route) = direct_route {
+            let request = match packed_append_from_fe(common, route, &intent) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.cancel_pending_ids(&reserved_on_error);
+                    return failed_reply.send(Resp::error(Status::BadRequest, error.to_string()));
+                }
+            };
+            let en_identity = format!("EN{}", route.primary.0);
+            let dn = Arc::clone(self);
+            let onward = Arc::clone(process);
+            let direct_intent = intent.clone();
+            let seal_error_dn = Arc::clone(self);
+            let seal_error_ids = reserved_on_error.clone();
+            let seal_error_reply = failed_reply.clone();
+            let en_error_ids = reserved_on_error.clone();
+            let en_error_reply = failed_reply.clone();
+            let asked = process.ask(&en_identity, &request, move |answer| match answer.status {
+                Status::Ok => {
+                    let mut args = vec![route.arg()];
+                    args.extend(answer.into_args());
+                    finish_append(Resp::from_args(Status::Ok, args).id(0));
+                }
+                Status::Sealed => {
+                    let filled = match Filled::of_args(answer.args()) {
+                        Ok((filled, [])) => filled,
+                        _ => {
+                            seal_error_dn.cancel_pending_ids(&seal_error_ids);
+                            return seal_error_reply.send(Resp::error(
+                                Status::Internal,
+                                "EN sealed a packed extent without valid totals",
+                            ));
+                        }
+                    };
+                    dn.remember_common_seal(common.name, route, filled);
+                    let retry =
+                        AppendIntent { sealed: Some((route.extent, filled)), ..direct_intent };
+                    let sn_identity = format!("SN{}", common.sn);
+                    let retry_dn = Arc::clone(&dn);
+                    let retry_ids = reserved_on_error.clone();
+                    let retry_reply_on_error = failed_reply.clone();
+                    if let Err(error) = onward.ask(&sn_identity, &retry.request(), finish_append) {
+                        retry_dn.cancel_pending_ids(&retry_ids);
+                        retry_reply_on_error.send(Resp::error(Status::Internal, error.to_string()));
+                    }
+                }
+                _ => finish_append(answer),
+            });
+            if let Err(error) = asked {
+                self.cancel_pending_ids(&en_error_ids);
+                en_error_reply.send(Resp::error(Status::Internal, error.to_string()));
             }
-            failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+        } else {
+            let mut intent = intent;
+            intent.sealed = common.sealed;
+            if let Err(error) = process.ask(&identity, &intent.request(), finish_append) {
+                self.cancel_pending_ids(&reserved_on_error);
+                if new_stream {
+                    self.clear_common_stream(common.name);
+                    self.cancel_stream_ids(&[common.name.stream]);
+                }
+                failed_reply.send(Resp::error(Status::Internal, error.to_string()));
+            }
         }
     }
 
@@ -7908,6 +8057,42 @@ fn packed_slice_of_append(
         },
         done,
     ))
+}
+
+/// Build the same append block SN sends to a primary EN, with FE's replayable
+/// payload ticket in place of the bytes. The EN response remains an `EnReceipt`.
+fn packed_append_from_fe(
+    common: CommonStream,
+    route: CommonExtentRoute,
+    intent: &AppendIntent,
+) -> common::Result<Req> {
+    let first =
+        intent.pieces.first().ok_or_else(|| common::Error::new("packed append has no pieces"))?;
+    let mut holds = first.holds;
+    for piece in &intent.pieces[1..] {
+        holds = common::block::Holds {
+            compressed: holds.compressed.plus(piece.holds.compressed)?,
+            logical: holds.logical.plus(piece.holds.logical)?,
+            records: holds.records.plus(piece.holds.records)?,
+        };
+    }
+    let append = AppendBlock {
+        sn: common.sn,
+        extent: route.extent,
+        stage_id: None,
+        stage_members: None,
+        created: route.created,
+        framing: intent.framing.storage(),
+        crc: first.crc,
+        holds,
+        logical_offset: None,
+        record_offset: None,
+        bytes: Vec::new(),
+        pieces: intent.pieces.clone(),
+        seal_after: false,
+    };
+    let source = AppendPayloadSource { fe: intent.fe.clone(), ticket: intent.ticket };
+    Ok(append.request_from_fe(route.primary.0, route.primary.1, &source))
 }
 
 fn dn_action(cmd: &DnCreateCmd) -> common::Result<raft::Action> {
