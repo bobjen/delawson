@@ -157,7 +157,7 @@ object info can do 83K/sec, and batch object info can do 525K/sec. That's parall
 not serial. 1-byte object creation/seal is currently 10K/sec, 10KB incompressible objects 
 are 5K/sec (50MB/sec logical), 1MB all-zero objects (very compressible) are 4K/sec (4GB/sec logical).
 ObjectInfo by random logical offset or record number extent number in a yottabyte object was 
-160K/sec (about 5ms latency end-to-end) (435K/sec in batches).
+160K/sec (about 7ms latency end-to-end) (435K/sec in batches).
 
 ```sh
 scripts/start-laws              # build debug, start every process in the roster
