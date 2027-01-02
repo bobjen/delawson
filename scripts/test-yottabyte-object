@@ -166,13 +166,18 @@ assert stored == extent_stored, (stored, extent_stored)
 print(f"{label}: verified one extent, 8192 records, 2^31 logical bytes, and compressed size below 2^25")
 ' "$extent_info" "$label"
 
+YOTTA_CONFIG="$cluster" YOTTA_OBJECT="$path" \
+    cargo test --release -p delawson-laws --test yottabyte_info -- \
+        --ignored --exact assert_seed_stream_is_sealed_at_sn --nocapture
+
 # Phase one repeatedly concatenates two sealed streams on the same SN ring.
-# While their combined extent count is below per_stream, DN creates one new
-# stream whose extent list is the concatenation of the two source lists.
+# SN concat creates an open destination stream, so seal each destination object
+# before using its stream as a source in the next doubling step.
 current=$path
 for ((i = 1; i <= 25; i++)); do
     next=${concat_names[i - 1]}
     "$laws" --config "$cluster" concat "$next" "$current" "$current" >/dev/null
+    "$laws" --config "$cluster" seal "$next" >/dev/null
     current=$next
     if (((i % 5) == 0)); then
         echo "$label: built stream with 2^$i extent references"
@@ -213,7 +218,8 @@ else:
     raise SystemExit("ObjectInfo did not return the seed extent")
 ' <<<"$extent_info")
     YOTTA_CONFIG="$cluster" YOTTA_OBJECT="$current" YOTTA_EXTENT_ID="$extent_id" \
-        cargo test --release -p delawson-laws --test yottabyte_info -- --ignored --nocapture
+        cargo test --release -p delawson-laws --test yottabyte_info -- \
+            --ignored --exact time_random_one_unit_object_info_and_batch_object_info_ranges --nocapture
     echo "$label: stopped with one object containing one stream of 2^25 extent references"
     exit 0
 fi
@@ -287,5 +293,6 @@ else:
     raise SystemExit("ObjectInfo did not return the seed extent")
 ' <<<"$extent_info")
 YOTTA_CONFIG="$cluster" YOTTA_OBJECT="$object3" YOTTA_EXTENT_ID="$extent_id" \
-    YOTTA_FULL_OBJECT=1 YOTTA_LOOKUPS="${YOTTA_LOOKUPS:-100000}" \
-    cargo test --release -p delawson-laws --test yottabyte_info -- --ignored --nocapture
+    YOTTA_FULL_OBJECT=1 YOTTA_RANGE_LOOKUPS="${YOTTA_RANGE_LOOKUPS:-100000}" \
+    cargo test --release -p delawson-laws --test yottabyte_info -- \
+        --ignored --exact time_random_one_unit_object_info_and_batch_object_info_ranges --nocapture

@@ -1,5 +1,8 @@
 //! DN application checkpoint codec.
-use super::{DNState, Object, ObjectStreamListTable, ObjectStreams, Stream, measure_object_stream};
+use super::{
+    DNState, Object, ObjectStreamListTable, ObjectStreams, Stream, measure_object_stream,
+    measure_object_stream_extent_count,
+};
 use common::deletion::{Extra, Flags, ReferenceCounts, SharedExtras};
 use common::framing::Framing;
 use common::ids::{ExtentId, ObjectId, RangeId, SnId, StreamId};
@@ -910,9 +913,14 @@ fn read_object(
     }
     let name = row.name.into_boxed_str();
     let mut deletion = Flags::from_bits(row.flags)?;
-    let streams = ObjectStreams::from_ids(lists, pool, &mut deletion, references, |id| {
-        measure_object_stream(id, streams, framing)
-    })?;
+    let streams = ObjectStreams::from_ids(
+        lists,
+        pool,
+        &mut deletion,
+        references,
+        |id| measure_object_stream(id, streams, framing),
+        |id| measure_object_stream_extent_count(id, streams),
+    )?;
     let object = Object {
         retired_next: std::sync::atomic::AtomicU32::new(u32::MAX),
         deletion,

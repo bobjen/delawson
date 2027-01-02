@@ -184,23 +184,13 @@ fn detailed(
             if object.packed.is_some() {
                 if range.start == 0 { 0 } else { prior_len }
             } else {
-                let mut base = 0u64;
-                let mut selected = None;
-                for (index, (_, stream)) in
-                    object.streams_from_at(table, lists, pool, 0).enumerate()
-                {
-                    if stream.extents.is_none() {
-                        selected = Some(index);
-                        break;
-                    }
-                    let count = stream.extents.number();
-                    if range.start < base.saturating_add(count) {
-                        selected = Some(index);
-                        break;
-                    }
-                    base = base.saturating_add(count);
-                }
-                selected.unwrap_or(prior_len)
+                object
+                    .streams
+                    .index_by_extent_count(object.deletion, lists, pool, range.start, |id| {
+                        measure_object_stream_extent_count(id, table)
+                    })
+                    .ok()?
+                    .unwrap_or(prior_len)
             }
         }
         (_, Start::Record(_)) if object.packed.is_some() => 0,
@@ -249,21 +239,27 @@ fn detailed(
                     .map(|cursor| cursor.reference_ordinal())
             }
             range if range.length != 0 && range.metric == InfoMetric::Extents => {
-                let mut base = 0u64;
-                let mut last = None;
-                for (index, (_, stream)) in
-                    object.streams_from_at(table, lists, pool, 0).enumerate()
-                {
-                    let count = if stream.extents.is_none() { 1 } else { stream.extents.number() };
-                    if range.end() > u128::from(base) {
-                        last = Some(index);
-                    }
-                    base = base.saturating_add(count);
-                    if base as u128 >= range.end() {
-                        break;
-                    }
+                let end = range.end();
+                if end == 0 {
+                    None
+                } else {
+                    let target = end - 1;
+                    let found = if target <= u128::from(u64::MAX) {
+                        object
+                            .streams
+                            .index_by_extent_count(
+                                object.deletion,
+                                lists,
+                                pool,
+                                target as u64,
+                                |id| measure_object_stream_extent_count(id, table),
+                            )
+                            .ok()?
+                    } else {
+                        None
+                    };
+                    found.or_else(|| object.streams.len(object.deletion, lists).checked_sub(1))
                 }
-                last
             }
             _ => None,
         }
@@ -297,16 +293,13 @@ fn detailed(
         let mut first_extent = if object.packed.is_some() {
             OEoff::ZERO
         } else {
-            object.streams_from_at(table, lists, pool, 0).take(first).fold(
-                OEoff::ZERO,
-                |total, (_, stream)| {
-                    if total.is_none() || stream.extents.is_none() {
-                        OEoff::NONE
-                    } else {
-                        total.plus(OEoff::from_stream(stream.extents)).unwrap_or(OEoff::MAX)
-                    }
-                },
-            )
+            let (known, unknown) = object
+                .streams
+                .prefix_extent_count(object.deletion, lists, pool, first, |id| {
+                    measure_object_stream_extent_count(id, table)
+                })
+                .ok()??;
+            if unknown != 0 { OEoff::NONE } else { OEoff::of_number(known).unwrap_or(OEoff::MAX) }
         };
         for (at, held) in streams {
             let packed = object.packed;
@@ -643,6 +636,74 @@ impl ObjectStreams {
         self.sidecar(flags, lists).map_or(0, |list| list.previous.len())
     }
 
+    fn extent_count_total(
+        &self,
+        flags: Flags,
+        lists: &ObjectStreamListTable,
+        _pool: &ReferenceTreePool,
+        mut measure_extent_count: impl FnMut(StreamId) -> common::Result<Option<u64>>,
+    ) -> common::Result<(u64, u32)> {
+        let (mut known, mut unknown) =
+            self.sidecar(flags, lists).map_or((0, 0), |list| list.previous.extent_count_total());
+        let tail = self.tail(flags, lists);
+        if !tail.is_none() {
+            match measure_extent_count(tail)? {
+                Some(count) => known = known.saturating_add(count),
+                None => {
+                    unknown = unknown.checked_add(1).ok_or_else(|| {
+                        common::Error::new("object stream unknown extent count exceeds u32")
+                    })?;
+                }
+            }
+        }
+        Ok((known, unknown))
+    }
+
+    fn prefix_extent_count(
+        &self,
+        flags: Flags,
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+        ordinal: usize,
+        measure_extent_count: impl FnMut(StreamId) -> common::Result<Option<u64>>,
+    ) -> common::Result<Option<(u64, u32)>> {
+        let prior_len = self.prior_len(flags, lists);
+        if ordinal > prior_len {
+            return Ok(None);
+        }
+        match self.sidecar(flags, lists) {
+            Some(list) => list.previous.prefix_extent_count(pool, ordinal, measure_extent_count),
+            None => Ok(Some((0, 0))),
+        }
+    }
+
+    fn index_by_extent_count(
+        &self,
+        flags: Flags,
+        lists: &ObjectStreamListTable,
+        pool: &ReferenceTreePool,
+        target: u64,
+        mut measure_extent_count: impl FnMut(StreamId) -> common::Result<Option<u64>>,
+    ) -> common::Result<Option<usize>> {
+        let prior_len = self.prior_len(flags, lists);
+        let mut before = 0u64;
+        if let Some(list) = self.sidecar(flags, lists) {
+            if let Some(index) =
+                list.previous.index_by_extent_count(pool, target, &mut measure_extent_count)?
+            {
+                return Ok(Some(index));
+            }
+            let (known, unknown) = list.previous.extent_count_total();
+            before = known.saturating_add(u64::from(unknown));
+        }
+        let tail = self.tail(flags, lists);
+        if tail.is_none() {
+            return Ok(None);
+        }
+        let count = measure_extent_count(tail)?.unwrap_or(1);
+        Ok((target >= before && target - before < count).then_some(prior_len))
+    }
+
     fn prior_compressed(
         &self,
         flags: Flags,
@@ -740,6 +801,7 @@ impl ObjectStreams {
         flags: &mut Flags,
         mut ids: Vec<StreamId>,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64, u64)>,
+        mut measure_extent_count: impl FnMut(StreamId) -> common::Result<Option<u64>>,
     ) -> common::Result<Self> {
         if ids.len() > 1 {
             flags.set_extra();
@@ -750,7 +812,12 @@ impl ObjectStreams {
             });
         }
         let tail = ids.pop().unwrap_or(StreamId::NONE);
-        let previous = StreamRefs::from_ids(pool, ids, &mut measure)?;
+        let previous = StreamRefs::from_ids_with_extent_count(
+            pool,
+            ids,
+            &mut measure,
+            &mut measure_extent_count,
+        )?;
         let list = ObjectStreamList { previous, tail, retention: Extra::default() };
         match lists.allocate(list) {
             Ok(id) => Ok(Self { tail_or_sidecar: id.get() }),
@@ -768,6 +835,7 @@ impl ObjectStreams {
         flags: &mut Flags,
         id: StreamId,
         mut measure: impl FnMut(StreamId) -> common::Result<(u64, u64, u64)>,
+        mut measure_extent_count: impl FnMut(StreamId) -> common::Result<Option<u64>>,
     ) -> common::Result<()> {
         if !flags.extra() && StreamId::new(self.tail_or_sidecar).is_none() {
             self.tail_or_sidecar = id.get();
@@ -776,8 +844,18 @@ impl ObjectStreams {
         if !flags.extra() {
             let old_tail = StreamId::new(self.tail_or_sidecar);
             let (records, logical, compressed) = measure(old_tail)?;
+            let extent_count = measure_extent_count(old_tail)?;
             let mut previous = StreamRefs::new();
-            previous.push(pool, old_tail, records, logical, compressed, &mut measure)?;
+            previous.push_with_extent_count(
+                pool,
+                old_tail,
+                records,
+                logical,
+                compressed,
+                extent_count,
+                &mut measure,
+                &mut measure_extent_count,
+            )?;
             let list = ObjectStreamList { previous, tail: id, retention: Extra::default() };
             self.tail_or_sidecar = match lists.allocate(list) {
                 Ok(id) => id,
@@ -791,7 +869,17 @@ impl ObjectStreams {
         } else {
             let list = self.sidecar_mut(*flags, lists).expect("object stream-list sidecar exists");
             let (records, logical, compressed) = measure(list.tail)?;
-            list.previous.push(pool, list.tail, records, logical, compressed, &mut measure)?;
+            let extent_count = measure_extent_count(list.tail)?;
+            list.previous.push_with_extent_count(
+                pool,
+                list.tail,
+                records,
+                logical,
+                compressed,
+                extent_count,
+                &mut measure,
+                &mut measure_extent_count,
+            )?;
             list.tail = id;
         }
         Ok(())
@@ -1429,6 +1517,17 @@ fn measure_object_stream(
         if logical.is_none() { u64::MAX } else { logical.number() },
         if stream.compressed.is_none() { 0 } else { stream.compressed.number() },
     ))
+}
+
+fn measure_object_stream_extent_count(
+    id: StreamId,
+    table: &[Stream],
+) -> common::Result<Option<u64>> {
+    let stream = table
+        .get(id.get() as usize)
+        .filter(|stream| stream.id == id)
+        .ok_or_else(|| common::Error::new("object references an unknown stream"))?;
+    Ok(stream.extents.is_some().then(|| stream.extents.number()))
 }
 
 // SAFETY: init gives fresh pool storage a fully initialized vacant Stream.
@@ -2126,9 +2225,14 @@ impl Object {
         id: StreamId,
     ) -> common::Result<()> {
         let framing = self.framing;
-        self.streams.push(lists, pool, &mut self.deletion, id, |id| {
-            measure_object_stream(id, table, framing)
-        })?;
+        self.streams.push(
+            lists,
+            pool,
+            &mut self.deletion,
+            id,
+            |id| measure_object_stream(id, table, framing),
+            |id| measure_object_stream_extent_count(id, table),
+        )?;
         Ok(())
     }
 
@@ -2377,16 +2481,13 @@ impl Object {
         if self.packed.is_some() {
             return OEoff::new(1);
         }
-        self.stream_ids(table, lists, pool).map(|id| &table[id.get() as usize]).fold(
-            OEoff::ZERO,
-            |total, stream| {
-                if stream.extents.is_none() {
-                    total
-                } else {
-                    total.plus(OEoff::from_stream(stream.extents)).unwrap_or(OEoff::MAX)
-                }
-            },
-        )
+        let (known, _) = self
+            .streams
+            .extent_count_total(self.deletion, lists, pool, |id| {
+                measure_object_stream_extent_count(id, table)
+            })
+            .expect("object stream extent counts refer to live streams");
+        OEoff::of_number(known).unwrap_or(OEoff::MAX)
     }
 
     fn logical(
@@ -4112,7 +4213,10 @@ impl DN {
                         stream,
                         Resp::error(
                             answer.status,
-                            format!("{named} would not concatenate streams"),
+                            format!(
+                                "{named} would not concatenate streams: {}",
+                                answer.message().unwrap_or_default()
+                            ),
                         ),
                     );
                 }
@@ -4175,6 +4279,7 @@ impl DN {
                 &mut deletion,
                 copied,
                 |id| measure_object_stream(id, stream_table, object_framing),
+                |id| measure_object_stream_extent_count(id, stream_table),
             )
             .expect("concat sources were checked as sealed DN streams");
             let object = Object {
@@ -7116,7 +7221,16 @@ impl DN {
             || held.records != cmd.done.records
             || held.logical != cmd.done.totals.logical
         {
-            return bad("sealed stream totals disagree");
+            return Resp::error(
+                Status::BadRequest,
+                format!(
+                    "sealed stream totals disagree: DN records/logical {}/{}; SN {}/{}",
+                    held.records.number(),
+                    held.logical.number(),
+                    cmd.done.records.number(),
+                    cmd.done.totals.logical.number(),
+                ),
+            );
         }
         if let Some(next) = cmd.next {
             let installed = state.stream_table.get(next.stream.get() as usize);
@@ -9115,6 +9229,7 @@ mod tests {
             &mut object.deletion,
             ids,
             |id| measure_object_stream(id, &state.stream_table, framing),
+            |id| measure_object_stream_extent_count(id, &state.stream_table),
         )
         .expect("test object sidecar belongs to the DN");
         object.streams = streams;
@@ -9185,6 +9300,7 @@ mod tests {
             flags,
             ids,
             |id| measure_object_stream(id, table, framing),
+            |id| measure_object_stream_extent_count(id, table),
         )
         .expect("test object stream references")
     }

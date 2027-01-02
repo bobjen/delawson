@@ -48,6 +48,7 @@ pub fn cluster() -> ClusterConfig {
                 .to_vec(),
         },
         extents: extents(),
+        stages: Default::default(),
         rings: Rings { members: 1 },
         messaging: messaging(),
         logging: logging(),

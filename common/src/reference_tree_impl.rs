@@ -27,6 +27,9 @@ const NONE: u32 = u32::MAX;
 struct Prefix {
     records: u64,
     logical: u64,
+    extent_count: u64,
+    unknown_extent_count: u32,
+    _extent_count_pad: u32,
 }
 
 #[repr(C)]
@@ -42,6 +45,11 @@ struct Header {
     /// Total compressed bytes in this node's subtree. This is not a
     /// searchable offset; later extent changes may leave the total stale.
     compressed: u64,
+    /// Known reference extent_count in this subtree. Each node starts at zero.
+    extent_count: u64,
+    /// References whose extent_count is not known yet. They count as one for routing.
+    unknown_extent_count: u32,
+    _extent_count_pad: u32,
 }
 
 #[repr(C)]
@@ -52,6 +60,11 @@ struct Child {
     references: u32,
     records: u64,
     logical: u64,
+    /// Cumulative known extent_count through this child, relative to its parent.
+    extent_count: u64,
+    /// Cumulative unknown-extent_count references through this child.
+    unknown_extent_count: u32,
+    _extent_count_pad: u32,
 }
 
 const NODE_ALIGNMENT_BYTES: usize = 64;
@@ -293,6 +306,9 @@ impl<
             references: header.references,
             records: header.records,
             logical: header.logical,
+            extent_count: header.extent_count,
+            unknown_extent_count: header.unknown_extent_count,
+            _extent_count_pad: 0,
         }
     }
 
@@ -393,6 +409,7 @@ impl<I: ReferenceId> SparseLeaf<I> {
         leaf_capacity: usize,
         cumulative_stride: usize,
         mut measure: impl FnMut(I) -> Result<(u64, u64, u64)>,
+        mut measure_extent_count: impl FnMut(I) -> Result<Option<u64>>,
     ) -> Result<Self> {
         let capacity = ids.len().next_power_of_two().max(1).min(leaf_capacity);
         let mut references = Vec::new();
@@ -405,19 +422,37 @@ impl<I: ReferenceId> SparseLeaf<I> {
             .try_reserve_exact(capacity.div_ceil(cumulative_stride))
             .map_err(|error| Error::new(format!("reserve sparse reference prefixes: {error}")))?;
         let (mut records, mut logical, mut compressed) = (0u64, 0u64, 0u64);
+        let (mut extent_count, mut unknown_extent_count) = (0u64, 0u32);
         for (index, id) in references.iter().copied().enumerate() {
             let (extent_records, extent_logical, extent_compressed) = measure(id)?;
             records = checked_records(records, extent_records)?;
             logical = capped_total(logical, extent_logical);
             compressed = capped_total(compressed, extent_compressed);
+            (extent_count, unknown_extent_count) = add_reference_extent_count(
+                extent_count,
+                unknown_extent_count,
+                measure_extent_count(id)?,
+            )?;
             if (index + 1).is_multiple_of(cumulative_stride) {
-                prefixes.push(Prefix { records, logical });
+                prefixes.push(Prefix {
+                    records,
+                    logical,
+                    extent_count,
+                    unknown_extent_count,
+                    _extent_count_pad: 0,
+                });
             }
         }
         if !references.len().is_multiple_of(cumulative_stride) {
             // Keep a rounded-up final prefix for the partial tail. It serves
             // as the tail's upper bound in searches and caches the leaf total.
-            prefixes.push(Prefix { records, logical });
+            prefixes.push(Prefix {
+                records,
+                logical,
+                extent_count,
+                unknown_extent_count,
+                _extent_count_pad: 0,
+            });
         }
         Ok(Self { references, prefixes, capacity, compressed })
     }
@@ -440,6 +475,8 @@ pub struct References<
     len: u32,
     records: u64,
     logical: u64,
+    extent_count: u64,
+    unknown_extent_count: u32,
 }
 
 pub type SnReferenceTreePool = ReferenceTreePool<
@@ -477,6 +514,28 @@ pub type StreamRefs = References<
     REFERENCE_LEAF_CAPACITY,
     DN_REFILL_NODES,
 >;
+
+#[cfg(test)]
+mod tests {
+    use super::{ExtentRefs, REFERENCE_LEAF_CAPACITY, SnReferenceTreePool};
+    use crate::ids::ExtentId;
+
+    #[test]
+    fn tree_prefix_visits_requested_references_across_branch_children() {
+        let pool = SnReferenceTreePool::new(64).unwrap();
+        let ids: Vec<_> = (0..(REFERENCE_LEAF_CAPACITY * 4) as u32).map(ExtentId::new).collect();
+        let references = ExtentRefs::from_ids(&pool, ids.clone(), |_| Ok((1, 2, 3))).unwrap();
+
+        for count in [REFERENCE_LEAF_CAPACITY * 3, REFERENCE_LEAF_CAPACITY * 4] {
+            let mut actual = Vec::new();
+            references.for_each_prefix(&pool, count, |id| actual.push(id));
+            assert_eq!(actual, ids[..count]);
+        }
+
+        let mut references = references;
+        references.clear(&pool);
+    }
+}
 
 impl<
     I: ReferenceId,
@@ -522,7 +581,14 @@ impl<
     >
 {
     pub fn new() -> Self {
-        Self { repr: Repr::Empty, len: 0, records: 0, logical: 0 }
+        Self {
+            repr: Repr::Empty,
+            len: 0,
+            records: 0,
+            logical: 0,
+            extent_count: 0,
+            unknown_extent_count: 0,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -539,6 +605,11 @@ impl<
 
     pub fn logical(&self) -> u64 {
         self.logical
+    }
+
+    /// Sum known reference extent_counts and count references whose extent_count is unknown.
+    pub fn extent_count_total(&self) -> (u64, u32) {
+        (self.extent_count, self.unknown_extent_count)
     }
 
     /// Compressed bytes for this stream tail. A one-reference or plain-array
@@ -583,10 +654,29 @@ impl<
         ids: Vec<I>,
         mut measure: impl FnMut(I) -> Result<(u64, u64, u64)>,
     ) -> Result<Self> {
+        Self::from_ids_with_extent_count(pool, ids, &mut measure, |_| Ok(Some(1)))
+    }
+
+    /// Build a reference sequence whose references also carry a searchable extent_count.
+    /// `None` extent_counts are counted separately and route as one reference.
+    pub fn from_ids_with_extent_count(
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        ids: Vec<I>,
+        mut measure: impl FnMut(I) -> Result<(u64, u64, u64)>,
+        mut measure_extent_count: impl FnMut(I) -> Result<Option<u64>>,
+    ) -> Result<Self> {
         let len = u32::try_from(ids.len())
             .map_err(|_| Error::new("SN stream extent-reference count exceeds u32"))?;
         let mut records = 0u64;
         let mut logical = 0u64;
+        let (mut extent_count, mut unknown_extent_count) = (0u64, 0u32);
         for &id in &ids {
             if id.is_none() {
                 return Err(Error::new("reference sequence cannot contain a NONE id"));
@@ -594,6 +684,11 @@ impl<
             let (extent_records, extent_logical, _) = measure(id)?;
             records = checked_records(records, extent_records)?;
             logical = capped_total(logical, extent_logical);
+            (extent_count, unknown_extent_count) = add_reference_extent_count(
+                extent_count,
+                unknown_extent_count,
+                measure_extent_count(id)?,
+            )?;
         }
         let repr = if ids.is_empty() {
             Repr::Empty
@@ -602,11 +697,17 @@ impl<
         } else if ids.len() <= INLINE_CAPACITY {
             Repr::Array(SmallArray::from_ids(ids, INLINE_CAPACITY)?)
         } else if ids.len() <= LEAF_CAPACITY {
-            Repr::Leaf(SparseLeaf::from_ids(ids, LEAF_CAPACITY, INLINE_CAPACITY, |id| measure(id))?)
+            Repr::Leaf(SparseLeaf::from_ids(
+                ids,
+                LEAF_CAPACITY,
+                INLINE_CAPACITY,
+                |id| measure(id),
+                |id| measure_extent_count(id),
+            )?)
         } else {
-            Repr::Tree { root: build_tree(pool, &ids, &mut measure)? }
+            Repr::Tree { root: build_tree(pool, &ids, &mut measure, &mut measure_extent_count)? }
         };
-        Ok(Self { repr, len, records, logical })
+        Ok(Self { repr, len, records, logical, extent_count, unknown_extent_count })
     }
 
     pub fn push(
@@ -625,6 +726,36 @@ impl<
         compressed: u64,
         mut measure: impl FnMut(I) -> Result<(u64, u64, u64)>,
     ) -> Result<()> {
+        self.push_with_extent_count(
+            pool,
+            id,
+            records,
+            logical,
+            compressed,
+            Some(1),
+            &mut measure,
+            |_| Ok(Some(1)),
+        )
+    }
+
+    pub fn push_with_extent_count(
+        &mut self,
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        id: I,
+        records: u64,
+        logical: u64,
+        compressed: u64,
+        extent_count: Option<u64>,
+        mut measure: impl FnMut(I) -> Result<(u64, u64, u64)>,
+        mut measure_extent_count: impl FnMut(I) -> Result<Option<u64>>,
+    ) -> Result<()> {
         if id.is_none() {
             return Err(Error::new("reference sequence cannot contain a NONE id"));
         }
@@ -632,6 +763,8 @@ impl<
         let new_logical = capped_total(self.logical, logical);
         let new_len =
             self.len.checked_add(1).ok_or_else(|| Error::new("reference count exceeds u32"))?;
+        let (new_extent_count, new_unknown_extent_count) =
+            add_reference_extent_count(self.extent_count, self.unknown_extent_count, extent_count)?;
         match &mut self.repr {
             Repr::Empty => self.repr = Repr::One(id),
             Repr::One(previous) => {
@@ -643,10 +776,13 @@ impl<
             Repr::Array(items) => {
                 let mut ids = items.references.clone();
                 ids.push(id);
-                self.repr =
-                    Repr::Leaf(SparseLeaf::from_ids(ids, LEAF_CAPACITY, INLINE_CAPACITY, |id| {
-                        measure(id)
-                    })?);
+                self.repr = Repr::Leaf(SparseLeaf::from_ids(
+                    ids,
+                    LEAF_CAPACITY,
+                    INLINE_CAPACITY,
+                    |id| measure(id),
+                    |id| measure_extent_count(id),
+                )?);
             }
             Repr::Leaf(leaf) if leaf.references.len() < LEAF_CAPACITY => {
                 if leaf.references.len() == leaf.capacity {
@@ -665,7 +801,13 @@ impl<
                 leaf.compressed = capped_total(leaf.compressed, compressed);
                 let count = leaf.references.len();
                 let prefix_index = count.div_ceil(INLINE_CAPACITY) - 1;
-                let prefix = Prefix { records: new_records, logical: new_logical };
+                let prefix = Prefix {
+                    records: new_records,
+                    logical: new_logical,
+                    extent_count: new_extent_count,
+                    unknown_extent_count: new_unknown_extent_count,
+                    _extent_count_pad: 0,
+                };
                 if prefix_index == leaf.prefixes.len() {
                     leaf.prefixes.push(prefix);
                 } else {
@@ -675,14 +817,18 @@ impl<
             Repr::Leaf(leaf) => {
                 let mut ids = leaf.references.clone();
                 ids.push(id);
-                let root = build_tree(pool, &ids, &mut measure)?;
+                let root = build_tree(pool, &ids, &mut measure, &mut measure_extent_count)?;
                 self.repr = Repr::Tree { root };
             }
-            Repr::Tree { root } => append_tree(pool, root, id.raw(), records, logical, compressed)?,
+            Repr::Tree { root } => {
+                append_tree(pool, root, id.raw(), records, logical, compressed, extent_count)?
+            }
         }
         self.len = new_len;
         self.records = new_records;
         self.logical = new_logical;
+        self.extent_count = new_extent_count;
+        self.unknown_extent_count = new_unknown_extent_count;
         Ok(())
     }
 
@@ -817,6 +963,7 @@ impl<
             Repr::Tree { root } => pop_tree_tail(pool, *root),
         }
         self.len -= 1;
+        self.extent_count -= 1;
         Some(id)
     }
 
@@ -879,6 +1026,89 @@ impl<
             )
             .map(Some),
             Repr::Tree { root } => prefix_node(pool, *root, index, &mut measure).map(Some),
+        }
+    }
+
+    /// Known cumulative extent_count and unknown-extent_count reference count before `index`.
+    /// A tree descends using its branch summaries and scans only one bounded leaf.
+    pub fn prefix_extent_count(
+        &self,
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        index: usize,
+        mut measure_extent_count: impl FnMut(I) -> Result<Option<u64>>,
+    ) -> Result<Option<(u64, u32)>> {
+        if index > self.len() {
+            return Ok(None);
+        }
+        match &self.repr {
+            Repr::Empty => Ok(Some((0, 0))),
+            Repr::One(id) => {
+                prefix_extent_count_ids(std::slice::from_ref(id), index, &mut measure_extent_count)
+                    .map(Some)
+            }
+            Repr::Array(ids) => {
+                prefix_extent_count_ids(&ids.references, index, &mut measure_extent_count).map(Some)
+            }
+            Repr::Leaf(leaf) => prefix_sparse_extent_count(
+                &leaf.references,
+                &leaf.prefixes,
+                index,
+                INLINE_CAPACITY,
+                |id| id,
+                &mut measure_extent_count,
+            )
+            .map(Some),
+            Repr::Tree { root } => {
+                prefix_extent_count_node(pool, *root, index, &mut measure_extent_count).map(Some)
+            }
+        }
+    }
+
+    /// Find the reference containing the extent-count ordinal. Unknown extent_counts route
+    /// as one so an open tail remains addressable until its final count is known.
+    pub fn index_by_extent_count(
+        &self,
+        pool: &ReferenceTreePool<
+            NODE_WORDS,
+            INLINE_CAPACITY,
+            PREFIXES_PER_NODE,
+            BRANCH_CAPACITY,
+            LEAF_CAPACITY,
+            REFILL_NODES,
+        >,
+        target: u64,
+        mut measure_extent_count: impl FnMut(I) -> Result<Option<u64>>,
+    ) -> Result<Option<usize>> {
+        match &self.repr {
+            Repr::Empty => Ok(None),
+            Repr::One(id) => find_extent_count_ids(
+                std::slice::from_ref(id),
+                target,
+                0,
+                &mut measure_extent_count,
+            ),
+            Repr::Array(ids) => {
+                find_extent_count_ids(&ids.references, target, 0, &mut measure_extent_count)
+            }
+            Repr::Leaf(leaf) => find_sparse_extent_count(
+                &leaf.references,
+                &leaf.prefixes,
+                target,
+                0,
+                INLINE_CAPACITY,
+                |id| id,
+                &mut measure_extent_count,
+            ),
+            Repr::Tree { root } => {
+                find_extent_count_node(pool, *root, target, 0, &mut measure_extent_count)
+            }
         }
     }
 
@@ -1745,6 +1975,40 @@ fn capped_total(total: u64, add: u64) -> u64 {
     total.saturating_add(add)
 }
 
+fn add_reference_extent_count(
+    known: u64,
+    unknown: u32,
+    extent_count: Option<u64>,
+) -> Result<(u64, u32)> {
+    match extent_count {
+        Some(extent_count) => Ok((capped_total(known, extent_count), unknown)),
+        None => Ok((
+            known,
+            unknown.checked_add(1).ok_or_else(|| {
+                Error::new("reference-tree unknown-extent_count count exceeds u32")
+            })?,
+        )),
+    }
+}
+
+fn add_extent_count_summaries(
+    known: u64,
+    unknown: u32,
+    add_known: u64,
+    add_unknown: u32,
+) -> Result<(u64, u32)> {
+    Ok((
+        capped_total(known, add_known),
+        unknown
+            .checked_add(add_unknown)
+            .ok_or_else(|| Error::new("reference-tree unknown-extent_count count exceeds u32"))?,
+    ))
+}
+
+fn effective_extent_count(known: u64, unknown: u32) -> u64 {
+    capped_total(known, u64::from(unknown))
+}
+
 fn advance(total: u64, add: u64, by_records: bool) -> Result<u64> {
     if by_records { checked_records(total, add) } else { Ok(capped_total(total, add)) }
 }
@@ -1761,6 +2025,209 @@ fn prefix_ids<I: ReferenceId>(
         total.logical = capped_total(total.logical, logical);
     }
     Ok((total.records, total.logical))
+}
+
+fn prefix_extent_count_ids<I: ReferenceId>(
+    ids: &[I],
+    count: usize,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
+) -> Result<(u64, u32)> {
+    let (mut known, mut unknown) = (0, 0);
+    for &id in &ids[..count] {
+        (known, unknown) = add_reference_extent_count(known, unknown, measure_extent_count(id)?)?;
+    }
+    Ok((known, unknown))
+}
+
+fn find_extent_count_ids<I: ReferenceId>(
+    ids: &[I],
+    mut target: u64,
+    base_index: usize,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
+) -> Result<Option<usize>> {
+    for (at, id) in ids.iter().copied().enumerate() {
+        let extent_count = measure_extent_count(id)?.unwrap_or(1);
+        if target < extent_count {
+            return Ok(Some(base_index + at));
+        }
+        target -= extent_count;
+    }
+    Ok(None)
+}
+
+fn prefix_sparse_extent_count<R: Copy, I: ReferenceId>(
+    ids: &[R],
+    prefixes: &[Prefix],
+    index: usize,
+    cumulative_stride: usize,
+    to_id: impl Fn(R) -> I,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
+) -> Result<(u64, u32)> {
+    if index == ids.len() && !index.is_multiple_of(cumulative_stride) {
+        let total = prefixes.last().expect("partial tail has an extent-count prefix");
+        return Ok((total.extent_count, total.unknown_extent_count));
+    }
+    let complete = index / cumulative_stride;
+    let before = if complete == 0 { Prefix::default() } else { prefixes[complete - 1] };
+    let start = complete * cumulative_stride;
+    let (mut known, mut unknown) = (0, 0);
+    for raw in ids[start..index].iter().copied() {
+        (known, unknown) =
+            add_reference_extent_count(known, unknown, measure_extent_count(to_id(raw))?)?;
+    }
+    add_extent_count_summaries(before.extent_count, before.unknown_extent_count, known, unknown)
+}
+
+fn find_sparse_extent_count<R: Copy, I: ReferenceId>(
+    ids: &[R],
+    prefixes: &[Prefix],
+    target: u64,
+    base_index: usize,
+    cumulative_stride: usize,
+    to_id: impl Fn(R) -> I,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
+) -> Result<Option<usize>> {
+    let complete = prefixes.partition_point(|prefix| {
+        effective_extent_count(prefix.extent_count, prefix.unknown_extent_count) <= target
+    });
+    let before = if complete == 0 { Prefix::default() } else { prefixes[complete - 1] };
+    let start = complete * cumulative_stride;
+    if start >= ids.len() {
+        return Ok(None);
+    }
+    let mut target = target
+        .saturating_sub(effective_extent_count(before.extent_count, before.unknown_extent_count));
+    for (at, raw) in
+        ids[start..(start + cumulative_stride).min(ids.len())].iter().copied().enumerate()
+    {
+        let extent_count = measure_extent_count(to_id(raw))?.unwrap_or(1);
+        if target < extent_count {
+            return Ok(Some(base_index + start + at));
+        }
+        target -= extent_count;
+    }
+    Ok(None)
+}
+
+fn prefix_extent_count_node<
+    I: ReferenceId,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+    ordinal: usize,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
+) -> Result<(u64, u32)> {
+    let header = pool.header(index);
+    if header.kind == LEAF_KIND as u32 {
+        let leaf = unsafe {
+            &*(&pool.node(index).leaf
+                as *const ManuallyDrop<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>)
+                .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
+        };
+        return prefix_sparse_extent_count(
+            &leaf.references[..header.count as usize],
+            &leaf.prefixes[..(header.count as usize).div_ceil(INLINE_CAPACITY)],
+            ordinal,
+            INLINE_CAPACITY,
+            I::from_raw,
+            measure_extent_count,
+        );
+    }
+    let branch = unsafe {
+        &*(&pool.node(index).branch as *const ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>()
+    };
+    let slot = branch.children[..header.count as usize]
+        .partition_point(|child| child.references as usize <= ordinal);
+    if slot == header.count as usize {
+        return Ok((header.extent_count, header.unknown_extent_count));
+    }
+    let before = if slot == 0 { Child::default() } else { branch.children[slot - 1] };
+    let sub = prefix_extent_count_node(
+        pool,
+        branch.children[slot].index,
+        ordinal - before.references as usize,
+        measure_extent_count,
+    )?;
+    add_extent_count_summaries(before.extent_count, before.unknown_extent_count, sub.0, sub.1)
+}
+
+fn find_extent_count_node<
+    I: ReferenceId,
+    const NODE_WORDS: usize,
+    const INLINE_CAPACITY: usize,
+    const PREFIXES_PER_NODE: usize,
+    const BRANCH_CAPACITY: usize,
+    const LEAF_CAPACITY: usize,
+    const REFILL_NODES: u32,
+>(
+    pool: &ReferenceTreePool<
+        NODE_WORDS,
+        INLINE_CAPACITY,
+        PREFIXES_PER_NODE,
+        BRANCH_CAPACITY,
+        LEAF_CAPACITY,
+        REFILL_NODES,
+    >,
+    index: u32,
+    target: u64,
+    base_index: usize,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
+) -> Result<Option<usize>> {
+    let header = pool.header(index);
+    if target >= effective_extent_count(header.extent_count, header.unknown_extent_count) {
+        return Ok(None);
+    }
+    if header.kind == LEAF_KIND as u32 {
+        let leaf = unsafe {
+            &*(&pool.node(index).leaf
+                as *const ManuallyDrop<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>)
+                .cast::<LeafNode<LEAF_CAPACITY, PREFIXES_PER_NODE>>()
+        };
+        return find_sparse_extent_count(
+            &leaf.references[..header.count as usize],
+            &leaf.prefixes[..(header.count as usize).div_ceil(INLINE_CAPACITY)],
+            target,
+            base_index,
+            INLINE_CAPACITY,
+            I::from_raw,
+            measure_extent_count,
+        );
+    }
+    let branch = unsafe {
+        &*(&pool.node(index).branch as *const ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
+            .cast::<BranchNode<BRANCH_CAPACITY>>()
+    };
+    let slot = branch.children[..header.count as usize].partition_point(|child| {
+        effective_extent_count(child.extent_count, child.unknown_extent_count) <= target
+    });
+    if slot == header.count as usize {
+        return Ok(None);
+    }
+    let before = if slot == 0 { Child::default() } else { branch.children[slot - 1] };
+    find_extent_count_node(
+        pool,
+        branch.children[slot].index,
+        target.saturating_sub(effective_extent_count(
+            before.extent_count,
+            before.unknown_extent_count,
+        )),
+        base_index + before.references as usize,
+        measure_extent_count,
+    )
 }
 
 fn prefix_sparse<I: ReferenceId>(
@@ -1803,6 +2270,7 @@ fn build_tree<
     >,
     ids: &[I],
     measure: &mut impl FnMut(I) -> Result<(u64, u64, u64)>,
+    measure_extent_count: &mut impl FnMut(I) -> Result<Option<u64>>,
 ) -> Result<u32> {
     let mut node_count = ids.len().div_ceil(LEAF_CAPACITY);
     let mut total_nodes = node_count;
@@ -1828,24 +2296,44 @@ fn build_tree<
                 Node::<NODE_WORDS, BRANCH_CAPACITY, LEAF_CAPACITY, PREFIXES_PER_NODE>::empty_leaf();
             let mut totals = Prefix::default();
             let mut compressed = 0u64;
+            let (mut extent_count, mut unknown_extent_count) = (0u64, 0u32);
             for (index, &id) in chunk.iter().enumerate() {
                 let (records, logical, extent_compressed) = measure(id)?;
                 totals.records = checked_records(totals.records, records)?;
                 totals.logical = capped_total(totals.logical, logical);
                 compressed = capped_total(compressed, extent_compressed);
+                (extent_count, unknown_extent_count) = add_reference_extent_count(
+                    extent_count,
+                    unknown_extent_count,
+                    measure_extent_count(id)?,
+                )?;
                 leaf.references[index] = id.raw();
                 if (index + 1).is_multiple_of(INLINE_CAPACITY) {
-                    leaf.prefixes[index / INLINE_CAPACITY] = totals;
+                    leaf.prefixes[index / INLINE_CAPACITY] = Prefix {
+                        records: totals.records,
+                        logical: totals.logical,
+                        extent_count,
+                        unknown_extent_count,
+                        _extent_count_pad: 0,
+                    };
                 }
             }
             if !chunk.len().is_multiple_of(INLINE_CAPACITY) {
-                leaf.prefixes[chunk.len().div_ceil(INLINE_CAPACITY) - 1] = totals;
+                leaf.prefixes[chunk.len().div_ceil(INLINE_CAPACITY) - 1] = Prefix {
+                    records: totals.records,
+                    logical: totals.logical,
+                    extent_count,
+                    unknown_extent_count,
+                    _extent_count_pad: 0,
+                };
             }
             leaf.header.count = chunk.len() as u32;
             leaf.header.references = chunk.len() as u32;
             leaf.header.records = totals.records;
             leaf.header.logical = totals.logical;
             leaf.header.compressed = compressed;
+            leaf.header.extent_count = extent_count;
+            leaf.header.unknown_extent_count = unknown_extent_count;
             let index = pool.allocate()?;
             allocated.push(index);
             // SAFETY: this newly allocated node is not reachable yet.
@@ -1862,6 +2350,9 @@ fn build_tree<
                 references: leaf.header.references,
                 records: totals.records,
                 logical: totals.logical,
+                extent_count,
+                unknown_extent_count,
+                _extent_count_pad: 0,
             });
         }
         while level.len() > 1 {
@@ -1886,11 +2377,20 @@ fn build_tree<
                         })?;
                     totals.records = checked_records(totals.records, child.records)?;
                     totals.logical = capped_total(totals.logical, child.logical);
+                    (totals.extent_count, totals.unknown_extent_count) =
+                        add_extent_count_summaries(
+                            totals.extent_count,
+                            totals.unknown_extent_count,
+                            child.extent_count,
+                            child.unknown_extent_count,
+                        )?;
                     compressed = capped_total(compressed, pool.header(child.index).compressed);
                     branch.children[at] = Child {
                         records: totals.records,
                         logical: totals.logical,
                         references: totals.references,
+                        extent_count: totals.extent_count,
+                        unknown_extent_count: totals.unknown_extent_count,
                         ..child
                     };
                 }
@@ -1899,6 +2399,8 @@ fn build_tree<
                 branch.header.records = totals.records;
                 branch.header.logical = totals.logical;
                 branch.header.compressed = compressed;
+                branch.header.extent_count = totals.extent_count;
+                branch.header.unknown_extent_count = totals.unknown_extent_count;
                 let index = pool.allocate()?;
                 allocated.push(index);
                 // SAFETY: this new branch is not reachable until its parent
@@ -1916,6 +2418,9 @@ fn build_tree<
                     references: totals.references,
                     records: totals.records,
                     logical: totals.logical,
+                    extent_count: totals.extent_count,
+                    unknown_extent_count: totals.unknown_extent_count,
+                    _extent_count_pad: 0,
                 });
             }
             level = parents;
@@ -1951,10 +2456,12 @@ fn append_tree<
     records: u64,
     logical: u64,
     compressed: u64,
+    extent_count: Option<u64>,
 ) -> Result<()> {
     let height = tree_height(pool, *root);
     let mut reserved = pool.reserve(height + 2)?;
-    let result = append_node(pool, *root, id, records, logical, compressed, &mut reserved);
+    let result =
+        append_node(pool, *root, id, records, logical, compressed, extent_count, &mut reserved);
     match result {
         Ok((_, Some(overflow_child))) => {
             let new_root = reserved.pop().expect("reserved root overflow node");
@@ -1968,17 +2475,32 @@ fn append_tree<
             total.references = left.references;
             total.records = left.records;
             total.logical = left.logical;
+            total.extent_count = left.extent_count;
+            total.unknown_extent_count = left.unknown_extent_count;
             branch.children[0] = Child { records: total.records, logical: total.logical, ..left };
             total.references += overflow_child.references;
             total.records = checked_records(total.records, overflow_child.records)?;
             total.logical = capped_total(total.logical, overflow_child.logical);
-            branch.children[1] =
-                Child { records: total.records, logical: total.logical, ..overflow_child };
+            (total.extent_count, total.unknown_extent_count) = add_extent_count_summaries(
+                total.extent_count,
+                total.unknown_extent_count,
+                overflow_child.extent_count,
+                overflow_child.unknown_extent_count,
+            )?;
+            branch.children[1] = Child {
+                records: total.records,
+                logical: total.logical,
+                extent_count: total.extent_count,
+                unknown_extent_count: total.unknown_extent_count,
+                ..overflow_child
+            };
             branch.header.count = 2;
             branch.header.references = total.references;
             branch.header.records = total.records;
             branch.header.logical = total.logical;
             branch.header.compressed = capped_total(left_compressed, right_compressed);
+            branch.header.extent_count = total.extent_count;
+            branch.header.unknown_extent_count = total.unknown_extent_count;
             // SAFETY: reserved node is exclusively owned and becomes the new root.
             unsafe {
                 pool.ptr(new_root).write(Node::<
@@ -2059,6 +2581,7 @@ fn append_node<
     records: u64,
     logical: u64,
     compressed: u64,
+    extent_count: Option<u64>,
     reserved: &mut Vec<u32>,
 ) -> Result<(Child, Option<Child>)> {
     let header = pool.header(index);
@@ -2077,9 +2600,20 @@ fn append_node<
             leaf.header.records = checked_records(leaf.header.records, records)?;
             leaf.header.logical = capped_total(leaf.header.logical, logical);
             leaf.header.compressed = capped_total(leaf.header.compressed, compressed);
+            (leaf.header.extent_count, leaf.header.unknown_extent_count) =
+                add_reference_extent_count(
+                    leaf.header.extent_count,
+                    leaf.header.unknown_extent_count,
+                    extent_count,
+                )?;
             let prefix_index = (at + 1).div_ceil(INLINE_CAPACITY) - 1;
-            leaf.prefixes[prefix_index] =
-                Prefix { records: leaf.header.records, logical: leaf.header.logical };
+            leaf.prefixes[prefix_index] = Prefix {
+                records: leaf.header.records,
+                logical: leaf.header.logical,
+                extent_count: leaf.header.extent_count,
+                unknown_extent_count: leaf.header.unknown_extent_count,
+                _extent_count_pad: 0,
+            };
             return Ok((pool.summary(index), None));
         }
         let overflow_child = reserved.pop().expect("reserved leaf overflow node");
@@ -2091,7 +2625,15 @@ fn append_node<
         leaf.header.records = records;
         leaf.header.logical = logical;
         leaf.header.compressed = compressed;
-        leaf.prefixes[0] = Prefix { records, logical };
+        (leaf.header.extent_count, leaf.header.unknown_extent_count) =
+            add_reference_extent_count(0, 0, extent_count)?;
+        leaf.prefixes[0] = Prefix {
+            records,
+            logical,
+            extent_count: leaf.header.extent_count,
+            unknown_extent_count: leaf.header.unknown_extent_count,
+            _extent_count_pad: 0,
+        };
         // SAFETY: reserved node is exclusively owned and will be linked by the parent.
         unsafe {
             pool.ptr(overflow_child).write(Node::<
@@ -2113,44 +2655,70 @@ fn append_node<
     let child_index = branch.children[count - 1].index;
     let previous = if count > 1 { branch.children[count - 2] } else { Child::default() };
     let (child_summary, child_overflow) =
-        append_node(pool, child_index, id, records, logical, compressed, reserved)?;
+        append_node(pool, child_index, id, records, logical, compressed, extent_count, reserved)?;
     // SAFETY: this branch remains exclusively owned by the current stream.
     let branch = unsafe {
         &mut *(&mut pool.node_mut(index).branch as *mut ManuallyDrop<BranchNode<BRANCH_CAPACITY>>)
             .cast::<BranchNode<BRANCH_CAPACITY>>()
     };
-    let mut cumulative = Prefix { records: previous.records, logical: previous.logical };
+    let mut cumulative =
+        Prefix { records: previous.records, logical: previous.logical, ..Prefix::default() };
     let mut references = previous.references;
+    let (mut cumulative_extent_count, mut cumulative_unknown_extent_count) =
+        (previous.extent_count, previous.unknown_extent_count);
     references += child_summary.references;
     cumulative.records = checked_records(cumulative.records, child_summary.records)?;
     cumulative.logical = capped_total(cumulative.logical, child_summary.logical);
+    (cumulative_extent_count, cumulative_unknown_extent_count) = add_extent_count_summaries(
+        cumulative_extent_count,
+        cumulative_unknown_extent_count,
+        child_summary.extent_count,
+        child_summary.unknown_extent_count,
+    )?;
     branch.children[count - 1] = Child {
         index: child_summary.index,
         references,
         records: cumulative.records,
         logical: cumulative.logical,
+        extent_count: cumulative_extent_count,
+        unknown_extent_count: cumulative_unknown_extent_count,
+        _extent_count_pad: 0,
     };
     if let Some(overflow_child) = child_overflow {
         if count < BRANCH_CAPACITY {
             references += overflow_child.references;
             cumulative.records = checked_records(cumulative.records, overflow_child.records)?;
             cumulative.logical = capped_total(cumulative.logical, overflow_child.logical);
+            (cumulative_extent_count, cumulative_unknown_extent_count) =
+                add_extent_count_summaries(
+                    cumulative_extent_count,
+                    cumulative_unknown_extent_count,
+                    overflow_child.extent_count,
+                    overflow_child.unknown_extent_count,
+                )?;
             branch.children[count] = Child {
                 index: overflow_child.index,
                 references,
                 records: cumulative.records,
                 logical: cumulative.logical,
+                extent_count: cumulative_extent_count,
+                unknown_extent_count: cumulative_unknown_extent_count,
+                _extent_count_pad: 0,
             };
             branch.header.count += 1;
             branch.header.references = references;
             branch.header.records = cumulative.records;
             branch.header.logical = cumulative.logical;
             branch.header.compressed = capped_total(branch.header.compressed, compressed);
+            branch.header.extent_count = cumulative_extent_count;
+            branch.header.unknown_extent_count = cumulative_unknown_extent_count;
             return Ok((pool.summary(index), None));
         }
         branch.header.references = references;
         branch.header.records = cumulative.records;
         branch.header.logical = cumulative.logical;
+        branch.header.extent_count = cumulative_extent_count;
+        branch.header.unknown_extent_count = cumulative_unknown_extent_count;
         let overflow_index = reserved.pop().expect("reserved branch overflow node");
         let mut new_branch =
             Node::<NODE_WORDS, BRANCH_CAPACITY, LEAF_CAPACITY, PREFIXES_PER_NODE>::empty_branch();
@@ -2159,11 +2727,16 @@ fn append_node<
             references: overflow_child.references,
             records: overflow_child.records,
             logical: overflow_child.logical,
+            extent_count: overflow_child.extent_count,
+            unknown_extent_count: overflow_child.unknown_extent_count,
+            _extent_count_pad: 0,
         };
         new_branch.header.count = 1;
         new_branch.header.references = overflow_child.references;
         new_branch.header.records = overflow_child.records;
         new_branch.header.logical = overflow_child.logical;
+        new_branch.header.extent_count = overflow_child.extent_count;
+        new_branch.header.unknown_extent_count = overflow_child.unknown_extent_count;
         new_branch.header.compressed = pool.header(overflow_child.index).compressed;
         // SAFETY: reserved node is exclusively owned and will be linked by the parent.
         unsafe {
@@ -2267,13 +2840,18 @@ fn visit_prefix_node<
             .cast::<BranchNode<BRANCH_CAPACITY>>()
     };
     let mut remaining = count;
+    let mut previous_references = 0usize;
     for child in branch.children[..header.count as usize].iter() {
         if remaining == 0 {
             break;
         }
-        let take = remaining.min(child.references as usize);
+        // Branch entries store a cumulative reference count, so recover this
+        // child's own subtree size before deciding how much of it to visit.
+        let child_references = child.references as usize - previous_references;
+        let take = remaining.min(child_references);
         visit_prefix_node(pool, child.index, take, visit);
         remaining -= take;
+        previous_references = child.references as usize;
     }
 }
 fn increase_tree_last<
@@ -2329,15 +2907,26 @@ fn increase_tree_last<
     let cumulative_records = checked_records(previous.records, child.records)?;
     let cumulative_logical = capped_total(previous.logical, child.logical);
     let cumulative_references = previous.references + child.references;
+    let (cumulative_extent_count, cumulative_unknown_extent_count) = add_extent_count_summaries(
+        previous.extent_count,
+        previous.unknown_extent_count,
+        child.extent_count,
+        child.unknown_extent_count,
+    )?;
     branch.children[count - 1] = Child {
         index: child_index,
         references: cumulative_references,
         records: cumulative_records,
         logical: cumulative_logical,
+        extent_count: cumulative_extent_count,
+        unknown_extent_count: cumulative_unknown_extent_count,
+        _extent_count_pad: 0,
     };
     branch.header.references = cumulative_references;
     branch.header.records = cumulative_records;
     branch.header.logical = cumulative_logical;
+    branch.header.extent_count = cumulative_extent_count;
+    branch.header.unknown_extent_count = cumulative_unknown_extent_count;
     branch.header.compressed = capped_total(branch.header.compressed, compressed);
     Ok(())
 }
@@ -2369,6 +2958,7 @@ fn pop_tree_tail<
         assert!(leaf.header.count != 0);
         leaf.header.count -= 1;
         leaf.header.references -= 1;
+        leaf.header.extent_count -= 1;
         return;
     }
     let count = header.count as usize;
@@ -2385,6 +2975,8 @@ fn pop_tree_tail<
     };
     branch.header.references -= 1;
     branch.children[count - 1].references -= 1;
+    branch.header.extent_count -= 1;
+    branch.children[count - 1].extent_count -= 1;
 }
 
 fn get_node<
