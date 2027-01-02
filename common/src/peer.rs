@@ -13,12 +13,12 @@
 
 use crate::config::Messaging;
 use crate::wire::{self, Outbox, Req, Resp, put_request};
-use crate::{Error, Result};
+use crate::{Error, Op, Result};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Slot {
     answer: Mutex<Option<Resp>>,
@@ -106,7 +106,18 @@ impl Peer {
             return Err(Error::new("the connection to that process has ended"));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.waiting.lock().expect("peer").insert(id, Box::new(then));
+        let op = request.op();
+        let started = Instant::now();
+        self.waiting.lock().expect("peer").insert(
+            id,
+            Box::new(move |response| {
+                let elapsed = started.elapsed();
+                then(response);
+                if op == Op::ObjectInfo {
+                    crate::logsec!("ObjectInfo client latency", "us {}", elapsed.as_micros());
+                }
+            }),
+        );
 
         // Raft entries can be large. Encode them directly into the reusable
         // Outbox buffer rather than cloning the request and copying a frame.

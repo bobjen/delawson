@@ -11,7 +11,7 @@ use common::{Op, Req, Status, StructWriter};
 use random::Rng;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 
 const EXTENTS: u64 = 1 << 25;
@@ -25,7 +25,9 @@ const DEFAULT_LOOKUPS: usize = 10_000;
 const DEFAULT_PIPELINE: usize = 256;
 const DEFAULT_RANGE_LOOKUPS: usize = 1_000_000;
 const RANGE_BATCH_SIZE: usize = 1_000;
-const BATCH_INFO_PIPELINE: usize = 16;
+const BATCH_INFO_PIPELINE: usize = 64;
+const OBJECT_INFO_CLIENTS: usize = 16;
+const OBJECT_INFO_PIPELINE: usize = 64;
 
 #[test]
 #[ignore = "requires the detached yottabyte-stream end-to-end runner"]
@@ -196,6 +198,11 @@ fn time_random_one_unit_object_info_and_batch_object_info_ranges() {
         .identity
         .clone();
     let peer = connect_peer(&cluster, &fe, timeout);
+    let mut object_info_peers = Vec::with_capacity(OBJECT_INFO_CLIENTS);
+    object_info_peers.push(Arc::clone(&peer));
+    object_info_peers.extend(
+        (1..OBJECT_INFO_CLIENTS).map(|_| connect_peer(&cluster, &fe, timeout)),
+    );
 
     let full_object = std::env::var_os("YOTTA_FULL_OBJECT").is_some();
     let mut rng = Rng::from_seed(0x796f_7474_6162_7974);
@@ -222,7 +229,7 @@ fn time_random_one_unit_object_info_and_batch_object_info_ranges() {
         verify_one_unit_range_response(preflight.args(), ranges[0], expected_extent, full_object);
 
         time_and_verify_object_info_range_batches(
-            &peer,
+            &object_info_peers,
             &object_requests,
             &ranges,
             expected_extent,
@@ -354,7 +361,7 @@ fn batch_object_info_ranges_request(path: &str, ranges: &[InfoRange]) -> Req {
 }
 
 fn time_and_verify_object_info_range_batches(
-    peer: &Peer,
+    peers: &[Arc<Peer>],
     requests: &[Req],
     ranges: &[InfoRange],
     expected_extent: ExtentId,
@@ -362,24 +369,21 @@ fn time_and_verify_object_info_range_batches(
     description: &str,
     timeout: Duration,
 ) {
-    let mut elapsed = Duration::ZERO;
-    for start in (0..requests.len()).step_by(RANGE_BATCH_SIZE) {
-        let end = (start + RANGE_BATCH_SIZE).min(requests.len());
-        let (batch_elapsed, responses) =
-            send_and_collect(peer, &requests[start..end], timeout, RANGE_BATCH_SIZE);
-        elapsed += batch_elapsed;
-        for (range, response) in ranges[start..end].iter().zip(responses) {
-            assert_eq!(response.status, Status::Ok, "ObjectInfo: {:?}", response.message());
-            verify_one_unit_range_response(response.args(), *range, expected_extent, full_object);
-        }
+    let (elapsed, responses) =
+        send_and_collect_clients(peers, requests, timeout, OBJECT_INFO_PIPELINE);
+    for (range, response) in ranges.iter().zip(responses) {
+        assert_eq!(response.status, Status::Ok, "ObjectInfo: {:?}", response.message());
+        verify_one_unit_range_response(response.args(), *range, expected_extent, full_object);
     }
     print_range_benchmark(
         "ObjectInfo",
         requests.len(),
         elapsed,
-        RANGE_BATCH_SIZE,
         description,
-        "single requests per wave",
+        &format!(
+            "{} clients × {} single requests in flight each",
+            OBJECT_INFO_CLIENTS, OBJECT_INFO_PIPELINE
+        ),
     );
 }
 
@@ -410,9 +414,11 @@ fn time_and_verify_batch_object_info_ranges(
         "BatchObjectInfo",
         ranges.len(),
         elapsed,
-        RANGE_BATCH_SIZE,
         description,
-        "ranges per request",
+        &format!(
+            "one client, {} requests in flight, 1,000 ranges per request",
+            BATCH_INFO_PIPELINE
+        ),
     );
 }
 
@@ -420,13 +426,12 @@ fn print_range_benchmark(
     label: &str,
     ranges: usize,
     elapsed: Duration,
-    batch_size: usize,
     description: &str,
-    batch_description: &str,
+    concurrency: &str,
 ) {
     let seconds = elapsed.as_secs_f64();
     println!(
-        "FE {label}: {ranges} random {description} ranges in {seconds:.3}s, {:.0} ranges/s, {:.1} us/range ({batch_size} {batch_description})",
+        "FE {label}: {ranges} random {description} ranges in {seconds:.3}s, {:.0} ranges/s, {:.1} us/range ({concurrency})",
         ranges as f64 / seconds,
         seconds * 1_000_000.0 / ranges as f64,
     );
@@ -645,22 +650,87 @@ fn send_and_collect(
     let (tx, rx) = mpsc::channel();
     let mut responses: Vec<Option<common::Resp>> = (0..count).map(|_| None).collect();
     let started = Instant::now();
-    for batch_start in (0..count).step_by(pipeline) {
-        let batch_end = (batch_start + pipeline).min(count);
-        for index in batch_start..batch_end {
+    let mut sent = 0;
+    let mut in_flight = 0;
+    while sent < count && in_flight < pipeline {
+        let tx = tx.clone();
+        let index = sent;
+        peer.ask(&requests[sent], move |response| {
+            let _ = tx.send((index, response));
+        })
+        .expect("send lookup request");
+        sent += 1;
+        in_flight += 1;
+    }
+    while in_flight > 0 {
+        let (index, response) = rx.recv_timeout(timeout).expect("receive lookup response");
+        responses[index] = Some(response);
+        in_flight -= 1;
+        if sent < count {
             let tx = tx.clone();
+            let index = sent;
             peer.ask(&requests[index], move |response| {
                 let _ = tx.send((index, response));
             })
             .expect("send lookup request");
-        }
-        for _ in batch_start..batch_end {
-            let (index, response) = rx.recv_timeout(timeout).expect("receive lookup response");
-            responses[index] = Some(response);
+            sent += 1;
+            in_flight += 1;
         }
     }
     drop(tx);
     let elapsed = started.elapsed();
+    (
+        elapsed,
+        responses.into_iter().map(|response| response.expect("every request replied")).collect(),
+    )
+}
+
+fn send_and_collect_clients(
+    peers: &[Arc<Peer>],
+    requests: &[Req],
+    timeout: Duration,
+    pipeline: usize,
+) -> (Duration, Vec<common::Resp>) {
+    let clients = peers.len().min(requests.len());
+    assert!(clients > 0, "at least one client and request are required");
+    let requests_per_client = requests.len().div_ceil(clients);
+    let mut responses: Vec<Option<common::Resp>> =
+        (0..requests.len()).map(|_| None).collect();
+
+    let (elapsed, results) = std::thread::scope(|scope| {
+        let ready = Arc::new(Barrier::new(clients + 1));
+        let mut handles = Vec::with_capacity(clients);
+        for (client, peer) in peers.iter().take(clients).enumerate() {
+            let start = client * requests_per_client;
+            let end = (start + requests_per_client).min(requests.len());
+            let peer = Arc::clone(peer);
+            let ready = Arc::clone(&ready);
+            handles.push((
+                start,
+                scope.spawn(move || {
+                    ready.wait();
+                    send_and_collect(&peer, &requests[start..end], timeout, pipeline).1
+                }),
+            ));
+        }
+
+        let started = Instant::now();
+        ready.wait();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|(start, handle)| {
+                (start, handle.join().expect("ObjectInfo client thread panicked"))
+            })
+            .collect();
+        (started.elapsed(), results)
+    });
+
+    for (start, client_responses) in results {
+        for (offset, response) in client_responses.into_iter().enumerate() {
+            responses[start + offset] = Some(response);
+        }
+    }
+
     (
         elapsed,
         responses.into_iter().map(|response| response.expect("every request replied")).collect(),

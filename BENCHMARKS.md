@@ -1959,3 +1959,31 @@ callback batch setting does not affect it.
 The detached runner called `stop-laws` before startup, checked healthy known
 Raft leaders, and exited 0 after cleanup. Logs and run data:
 `/tmp/delawson-sealed-empty-20m-send-wait-jky4ldxv/`.
+
+## Yottabyte-object random-range lookup concurrency, 2027-01-01
+
+Release benchmark on the full yottabyte object: 2^25 references to a stream
+containing 2^25 extent references, 2^63 records, and a logical size of 2^81
+bytes. Object creation took 11.661 seconds. Each lookup phase issued and
+verified 1,000,000 random one-unit ranges for logical byte, record, or extent
+ordinal. ObjectInfo used 16 client connections with 64 requests in flight per
+client. BatchObjectInfo used one client connection with 64 requests in flight,
+with 1,000 ranges per request. Every lookup response was verified.
+
+| Range metric | ObjectInfo 16×32 | ObjectInfo 16×64 | BatchObjectInfo 1×32 | BatchObjectInfo 1×64 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 logical byte | 117,308/s | 160,665/s | 424,616/s | 435,194/s |
+| 1 record | 118,592/s | 163,386/s | 413,257/s | 426,056/s |
+| 1 extent | 120,928/s | 163,886/s | 424,536/s | 434,572/s |
+
+The 16×64 ObjectInfo run was about 36–38% faster than the earlier 16×32 run.
+BatchObjectInfo at 1×64 was about 2–3% faster than 1×32. Each setting was
+measured in one run, so the smaller BatchObjectInfo difference may be run
+variation. The client latency logger sampled ObjectInfo round-trip values once
+per second; timed samples ranged from 5.37 to 8.71 ms. These samples are not a
+latency distribution.
+
+Both runs passed the range verification and their detached runners exited 0
+after cleanup. Logs:
+`/var/tmp/delawson-yotta-16x32-1x32-1m-wgaopu8g/output.log` and
+`/var/tmp/delawson-yotta-16x64-1x64-1m-_0iwx9fj/output.log`.
